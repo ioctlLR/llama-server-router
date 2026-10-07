@@ -223,4 +223,14 @@ Configuration is passed via environment variables:
 | `ROUTER_HOST`        | `0.0.0.0`                   | API bind address                                 |
 | `HISTORY_DB_PATH`    | `/webui/monitor/history.db` | SQLite request history                           |
 
+### Ollama-compatible discovery
+
+Agents that detect a local server through Ollama's API (Cline's Ollama provider, Continue, Zed, opencode) find the router through these endpoints. They are built from the router's config and never load a model. Chat still goes through `/v1/chat/completions`; Ollama's native `/api/chat` is not implemented (see `docs/ollama-compat.md`).
+
+| Endpoint            | Returns                                                                                          |
+| ------------------- | ------------------------------------------------------------------------------------------------ |
+| `GET /api/version`  | `{"version": ...}`                                                                               |
+| `GET /api/tags`     | One entry per model in `config.json`'s `LLM` section, `parameter_size` from `param_tags` or the id |
+| `POST /api/show`    | `model_info.<arch>.context_length` (same value as `/v1/models`) and `capabilities` (`tools`, plus `thinking`/`vision` when known) |
+
 Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), plus the health-check/load/unload timings shown in `examples/config.json`.

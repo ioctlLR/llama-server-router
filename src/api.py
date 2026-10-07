@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from router import LLMRouter, Envelope, HistoryRow
 from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
+import ollama_compat
 
 app = FastAPI()
 
@@ -430,6 +431,54 @@ async def v1_models():
         context windows and reasoning_effort capabilities
     """
     return await get_router().models_report()
+
+# Ollama-compatible discovery endpoints, synthesized from router state (no replica, no GPU lock)
+
+@app.get("/api/version")
+async def ollama_version():
+    """Returns an Ollama-style version, the liveness probe many agents send first."""
+    return ollama_compat.version_report()
+
+@app.get("/api/tags")
+async def ollama_tags():
+    """Returns the configured models as Ollama's local model listing."""
+    r = get_router()
+    return ollama_compat.tags_report(list(r.router_config["LLM"]), r.models_config, r.started_at)
+
+@app.post("/api/show")
+async def ollama_show(request: Request):
+    """
+    Returns Ollama's per-model details: context length and capabilities
+
+    Accepts {"model": id} or the older {"name": id}. The context length comes
+    from the same models_report() row /v1/models serves, so the two agree.
+
+    Returns:
+        The show object, or the catch-all's model_not_found 404
+    """
+    r = get_router()
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        body = None
+    model_id = None
+    if isinstance(body, dict):
+        model_id = body.get("model") or body.get("name")
+    if not isinstance(model_id, str) or model_id not in r.router_config["LLM"]:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "message": f"The model `{model_id}` does not exist",
+                    "type": "invalid_request_error",
+                    "param": "model",
+                    "code": "model_not_found"
+                }
+            }
+        )
+    report = await r.models_report()
+    row = next((d for d in report.get("data", []) if isinstance(d, dict) and d.get("id") == model_id), None)
+    return ollama_compat.show_report(model_id, r.models_config, row, r.model_context_windows().get(model_id))
 
 @app.get("/router/gpu")
 async def router_gpu():
