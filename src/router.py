@@ -261,6 +261,7 @@ class LLMRouter:
         self.model_loaded_at: dict[str, float] = {} # model -> ts of last successful load
         self.model_last_used: dict[str, float] = {} # model -> ts of last dispatched request (or load)
         self._context_windows: dict[str, int] | None = None # cached per-model effective context (see model_context_windows)
+        self.started_at: float = time.time() # one timestamp behind /v1/models "created" and /api/tags "modified_at"
 
         self.status: Status = Status.INACTIVE
         self.processes: dict[int, subprocess.Popen[bytes]] = {} # port -> Popen
@@ -1301,7 +1302,7 @@ class LLMRouter:
             except (httpx.HTTPError, ValueError) as exc:
                 print(f"[ROUTER] models_report proxy from port {port} failed: {exc}; synthesizing", flush=True)
         if self.models_config:
-            return build_report(upstream, self.models_config)
+            return build_report(upstream, self.models_config, int(self.started_at))
         # No addon layer: filter to configured models + add context_length.
         if upstream is not None:
             upstream_rows = {row["id"]: row for row in upstream.get("data", []) if "id" in row}
@@ -1314,7 +1315,7 @@ class LLMRouter:
                 data.append(row)
             return {"object": "list", "data": data}
         # Fallback: synthesize from config + presets (no live supervisor).
-        created = int(time.time())
+        created = int(self.started_at)
         data = []
         for mid in configured:
             entry: dict[str, Any] = {"id": mid, "object": "model", "created": created, "owned_by": "llama-router"}

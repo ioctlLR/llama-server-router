@@ -219,13 +219,18 @@ def _augment_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def build_report(upstream: dict[str, Any] | None, models_config: dict[str, Any]) -> dict[str, Any]:
+def build_report(
+    upstream: dict[str, Any] | None,
+    models_config: dict[str, Any],
+    created: int | None = None,
+) -> dict[str, Any]:
     """
     Builds the addon /v1/models report (the module's single entry point)
 
     Args:
         upstream: The upstream {"object": "list", "data": [...]} response, or None
         models_config: The models.json content, mapping model id to its API addon entry
+        created: The "created" timestamp for synthesized rows (default: now)
 
     Returns:
         An OpenAI-style {"object": "list", "data": [...]} dict
@@ -235,7 +240,8 @@ def build_report(upstream: dict[str, Any] | None, models_config: dict[str, Any])
         for row in upstream.get("data", []):
             if isinstance(row, dict) and "id" in row:
                 upstream_rows[row["id"]] = row
-    created = int(time.time())
+    if created is None:
+        created = int(time.time())
     data = [
         _augment_row(
             upstream_rows.get(model_id)
