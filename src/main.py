@@ -8,7 +8,7 @@ import uvicorn
 
 import api
 from router import LLMRouter
-from monitor import GPUMonitor, StatusTimeline
+from monitor import AMDGPUMonitor, GPUMonitor, StatusTimeline
 from translate.translate import TranslationService
 
 ROUTER_CONFIG_PATH  = os.environ.get("ROUTER_CONFIG_PATH", "/configs/config.json")
@@ -59,7 +59,11 @@ async def main():
 
     # GPU + status monitoring
     try:
-        gpu_monitor = GPUMonitor()
+        try:
+            gpu_monitor = GPUMonitor()
+        except Exception as nvml_exc:
+            print(f"[main] NVML unavailable ({nvml_exc}), trying amdgpu sysfs", flush=True)
+            gpu_monitor = AMDGPUMonitor()
         api.gpu_monitor = gpu_monitor
         names = ", ".join(f"{g['index']}:{g['name']}" for g in gpu_monitor.gpus)
         print(f"[main] GPU monitor initialized ({gpu_monitor.gpu_count} GPU(s): {names})", flush=True)
