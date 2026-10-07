@@ -2,6 +2,7 @@ import asyncio
 import configparser
 import json
 import os
+import signal
 import subprocess
 import time
 from collections.abc import Iterable
@@ -26,10 +27,19 @@ class Status(Enum):
     ERROR    = "error"    # error
 
 
-class ModelCfg(TypedDict):
-    """One model's entry in the router config's LLM section."""
-    num_instance: int
-    gpus: NotRequired[list[int] | int | str]
+# One model's entry in the router config's LLM section. The optional
+# executable overrides the global one, so a model can run a different backend.
+# engine "strata" runs Strata's serve/server.py under the venv's python instead
+# of llama-server; strata-server defaults to <venv>/../serve/server.py.
+ModelCfg = TypedDict("ModelCfg", {
+    "num_instance": int,
+    "gpus": NotRequired[list[int] | int | str],
+    "llama-server-executable": NotRequired[str],
+    "engine": NotRequired[str],
+    "venv": NotRequired[str],
+    "strata-server": NotRequired[str],
+    "strata-config": NotRequired[str],
+})
 
 
 class RouterSettings(TypedDict, total=False):
@@ -254,6 +264,7 @@ class LLMRouter:
 
         self.status: Status = Status.INACTIVE
         self.processes: dict[int, subprocess.Popen[bytes]] = {} # port -> Popen
+        self._group_pids: set[int] = set() # pids that lead their own process group (Strata), see _signal
         # Bare metadata supervisor, alive only while zero replicas are loaded, so /v1/models always has a real process to proxy.
         self._idle_port: int = self.router_config["LLM-base-port"] - 1
         self._idle_proc: subprocess.Popen[bytes] | None = None
@@ -573,6 +584,9 @@ class LLMRouter:
             if self.processes[port].poll() is not None:
                 mid = self.port_model.get(port, "<none>")
                 print(f"[ROUTER] replica on port {port} (model {mid}) died, reaping", flush=True)
+                proc = self.processes[port]
+                self._signal(proc, signal.SIGKILL) # an orphaned Strata engine would still hold VRAM
+                self._group_pids.discard(proc.pid)
                 del self.processes[port]
                 self.port_model.pop(port, None)
                 self.inflight.pop(port, None)
@@ -767,30 +781,53 @@ class LLMRouter:
             The process pid if it became healthy, otherwise None
         """
         print(f"[ROUTER] starting instance for {model_id} at port {port}...")
-        exe = self.router_config["llama-server-executable"]
+        self._last_load_fatal = False
+        model_cfg = self.router_config["LLM"].get(model_id) or {}
+        strata = self._is_strata(model_id)
         env = dict(os.environ)
         gpus = self.model_gpus.get(model_id, [0])
         mask = ",".join(str(g) for g in gpus)
         # Set both so the mask is backend-agnostic across CUDA and ROCm.
         env["CUDA_VISIBLE_DEVICES"] = mask
         env["HIP_VISIBLE_DEVICES"] = mask
+        if strata:
+            # Strata re-sets the device mask itself from --gpu, so hand it the same
+            # GPUs. It loads before it listens, so health covers the whole load, and
+            # its own session lets a kill reach the engine process it spawns.
+            venv = model_cfg.get("venv")
+            python = os.path.join(venv, "bin", "python") if venv else "python3"
+            server = model_cfg.get("strata-server") or os.path.join(
+                os.path.dirname(os.path.normpath(venv or ".")), "serve", "server.py")
+            cmd = [python, server, "--engine", "strata", "--config", model_cfg["strata-config"],
+                   "--host", "127.0.0.1", "--port", str(port), "--gpu", mask]
+            timeout = self.HEALTH_CHECK_TIMEOUT + self.LOAD_POLL_TIMEOUT
+        else:
+            exe = model_cfg.get("llama-server-executable") or self.router_config["llama-server-executable"]
+            cmd = [exe, "--host", "0.0.0.0", "--port", str(port),
+                   "--models-preset", self.llama_presets_path, "--metrics"]
+            timeout = self.HEALTH_CHECK_TIMEOUT
         proc = subprocess.Popen(
-            [exe, "--host", "0.0.0.0", "--port", str(port),
-             "--models-preset", self.llama_presets_path, "--metrics"],
+            cmd,
             stdout=None, # inherit router's fds -> journald
             stderr=None, # inherit router's fds -> journald
             env=env,
+            start_new_session=strata,
         )
+        if strata:
+            self._group_pids.add(proc.pid)
         self.processes[port] = proc
-        deadline = asyncio.get_event_loop().time() + self.HEALTH_CHECK_TIMEOUT
+        deadline = asyncio.get_event_loop().time() + timeout
         async with httpx.AsyncClient() as client:
             while asyncio.get_event_loop().time() < deadline:
                 # Fail fast if the process died before it ever went healthy.
                 code = self._replica_exited(port)
                 if code is not None:
-                    self._last_load_error = (f"{model_id} llama-server on port {port} exited "
+                    self._last_load_error = (f"{model_id} {cmd[0]} on port {port} exited "
                                              f"(code {code}) before becoming healthy")
+                    # Strata loads during startup, so an exit here is a load failure (e.g. OOM).
+                    self._last_load_fatal = strata
                     print(f"[ROUTER] {self._last_load_error}; aborting start", flush=True)
+                    self._signal(proc, signal.SIGKILL)
                     del self.processes[port]
                     return None
                 try:
@@ -800,11 +837,32 @@ class LLMRouter:
                 except (httpx.ConnectError, httpx.TimeoutException):
                     pass
                 await asyncio.sleep(self.HEALTH_CHECK_INTERVAL)
-        self._last_load_error = f"{model_id} llama-server on port {port} never became healthy within {self.HEALTH_CHECK_TIMEOUT}s"
+        self._last_load_error = f"{model_id} {cmd[0]} on port {port} never became healthy within {timeout}s"
         print(f"[ROUTER] {self._last_load_error}; killing", flush=True)
-        proc.kill()
+        self._signal(proc, signal.SIGKILL)
         del self.processes[port]
         return None
+
+    def _is_strata(self, model_id: str) -> bool:
+        """Whether model_id runs on Strata's server rather than llama-server."""
+        return (self.router_config["LLM"].get(model_id) or {}).get("engine") == "strata"
+
+    def _signal(self, proc: subprocess.Popen, sig: int):
+        """
+        Sends sig to proc, or to its whole process group if it leads one
+
+        A Strata server spawns its engine as a child, and a SIGKILL (or a SIGTERM
+        arriving before it installs its handler) would orphan that engine with
+        the model still in VRAM, so those processes get their own session and
+        are signalled as a group.
+        """
+        try:
+            if proc.pid in self._group_pids:
+                os.killpg(proc.pid, sig)
+            else:
+                proc.send_signal(sig)
+        except ProcessLookupError:
+            pass
 
     async def _load_into(self, port: int, model_id: str) -> bool:
         """
@@ -875,8 +933,11 @@ class LLMRouter:
         for attempt in range(self.START_RETRIES):
             pid = await self._start_instance(port, model_id)
             if pid is None:
+                if self._last_load_fatal:
+                    break
                 continue
-            if await self._load_into(port, model_id):
+            # Strata has no /models/load: it loaded its one model before going healthy.
+            if self._is_strata(model_id) or await self._load_into(port, model_id):
                 self.port_model[port] = model_id
                 print(f"[ROUTER] replica for {model_id} up on port {port} (pid {pid})", flush=True)
                 return True
@@ -906,11 +967,14 @@ class LLMRouter:
             return False
         try:
             if proc.poll() is None: # still running -> SIGTERM, escalate to SIGKILL
-                proc.terminate()
+                self._signal(proc, signal.SIGTERM)
                 await asyncio.sleep(self.GRACEFUL_KILL_TIMEOUT)
                 if proc.poll() is None:
-                    proc.kill() # SIGKILL
+                    self._signal(proc, signal.SIGKILL)
             proc.wait() # reap (already-exited workers, e.g. OOM, land here too)
+            # Sweep any child the group leader left behind.
+            self._signal(proc, signal.SIGKILL)
+            self._group_pids.discard(proc.pid)
             del self.processes[port]
             self.port_model.pop(port, None)
             self.inflight.pop(port, None)
@@ -1209,7 +1273,8 @@ class LLMRouter:
             A port hosting a live llama.cpp server, or None
         """
         for port in sorted(self.processes):
-            if self.processes[port].poll() is None:
+            # A Strata replica only knows its own model, under its own name.
+            if self.processes[port].poll() is None and not self._is_strata(self.port_model.get(port, "")):
                 return port
         if self._idle_proc is not None and self._idle_proc.poll() is None:
             return self._idle_port
