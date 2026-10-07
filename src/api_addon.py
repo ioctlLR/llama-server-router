@@ -175,14 +175,14 @@ def _augment_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     row.pop("status", None)
     row.pop("source", None)
     row.pop("can_remove", None)
-    # context_length: preset wins, then models.json, then upstream.
-    # If models.json declares it, it's the mandatory floor.
+    # context_length: models.json wins, then preset, then upstream.
+    # The preset figure is c / np, which undercounts under --kv-unified.
     cfg_ctx = cfg.get("context_length")
     upstream_ctx = row.get("context_length")
-    if "context_window" in facts:
-        row["context_length"] = facts["context_window"]
-    elif isinstance(cfg_ctx, int) and cfg_ctx > 0:
+    if isinstance(cfg_ctx, int) and cfg_ctx > 0:
         row["context_length"] = cfg_ctx
+    elif "context_window" in facts:
+        row["context_length"] = facts["context_window"]
     elif isinstance(upstream_ctx, int) and upstream_ctx > 0:
         row["context_length"] = upstream_ctx
     # max_output_tokens: preset wins, then models.json, then upstream.

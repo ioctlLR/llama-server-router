@@ -178,7 +178,7 @@ createApp({
         const data = await api.getModels();
         const list = data.data || data.models || [];
         models.value = list.map(m => {
-          const parsed = parseModel(m.id);
+          const parsed = parseModel(m.id, m.param_tags || []);
           return {
             id: m.id,
             displayName: parsed.name,

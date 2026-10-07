@@ -408,6 +408,8 @@ async def router_models():
                 "status": {"value": "loaded" if mid in loaded else "unloaded"},
                 "gpus": r.model_gpus.get(mid, [0]),
                 "ports": r.model_ports(mid),
+                # models.json param_tags (e.g. ["80B", "A3B"]) for ids that carry no size
+                "param_tags": (r.models_config.get(mid) or {}).get("param_tags") or [],
             }
             for mid in r.router_config["LLM"]
         ],
