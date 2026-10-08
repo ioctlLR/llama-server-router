@@ -98,20 +98,21 @@ async def main():
 
     asyncio.create_task(_monitor_loop())
 
-    loop = asyncio.get_event_loop()
-
-    async def _signal_handler():
-        """Runs cleanup and stops the event loop on a shutdown signal."""
-        print("\n[main] received shutdown signal", flush=True)
-        await _shutdown(router)
-        loop.stop()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, lambda: asyncio.ensure_future(_signal_handler()))
-
     api_port = router.config.api_port
     config = uvicorn.Config(app=api.app, host=ROUTER_HOST, port=api_port, log_level="info")
     server = uvicorn.Server(config)
+
+    def _signal_handler():
+        """Asks uvicorn to exit; the shutdown itself runs once, in the finally below."""
+        print("\n[main] received shutdown signal", flush=True)
+        server.should_exit = True
+
+    # uvicorn captures SIGINT/SIGTERM while serve() runs and re-raises the signal
+    # after it returns, which lands here. Stopping the router or the loop from
+    # this handler would race the finally's shutdown and exit 1 under asyncio.run.
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, _signal_handler)
 
     try:
         await server.serve()
