@@ -1,0 +1,89 @@
+# Vendored slice of the OpenAI OpenAPI spec, for the /v1/models contract.
+#
+# Source:   https://github.com/openai/openai-openapi
+# File:     openapi.yaml
+# Commit:   234829e2b634b8fb159df7fcddbffad204173ffd (2026-10-07)
+# Extracted: 2026-10-08, schemas Model, ListModelsResponse, Error, ErrorResponse
+#            verbatim from components.schemas, minus the x-oaiMeta doc blocks.
+#
+# src/openai_spec.py mirrors these by hand; tests/unit/test_openai_spec.py fails
+# when the two drift, so a spec change here forces the code to catch up.
+
+components:
+  schemas:
+    Model:
+      title: Model
+      description: Describes an OpenAI model offering that can be used with the API.
+      properties:
+        id:
+          type: string
+          description: The model identifier, which can be referenced in the API endpoints.
+        created:
+          type: integer
+          format: unixtime
+          description: The Unix timestamp (in seconds) when the model was created.
+        object:
+          type: string
+          description: The object type, which is always "model".
+          enum:
+            - model
+          x-stainless-const: true
+        owned_by:
+          type: string
+          description: The organization that owns the model.
+        shutdown_date:
+          anyOf:
+            - type: string
+              format: date
+            - type: "null"
+          description: The date when the model will shut down, or null if not announced.
+      required:
+        - id
+        - object
+        - created
+        - owned_by
+
+    ListModelsResponse:
+      type: object
+      properties:
+        object:
+          type: string
+          enum:
+            - list
+          x-stainless-const: true
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Model"
+      required:
+        - object
+        - data
+
+    Error:
+      type: object
+      properties:
+        code:
+          anyOf:
+            - type: string
+            - type: "null"
+        message:
+          type: string
+        param:
+          anyOf:
+            - type: string
+            - type: "null"
+        type:
+          type: string
+      required:
+        - type
+        - message
+        - param
+        - code
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          $ref: "#/components/schemas/Error"
+      required:
+        - error
