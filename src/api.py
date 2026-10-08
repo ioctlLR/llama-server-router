@@ -12,6 +12,7 @@ from router import LLMRouter, Envelope, HistoryRow
 from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
 import ollama_compat
+import openai_spec
 
 app = FastAPI()
 
@@ -416,7 +417,7 @@ async def router_models():
         ],
     }
 
-@app.get("/v1/models")
+@app.get("/v1/models", response_model=openai_spec.ListModelsResponse)
 async def v1_models():
     """
     Returns an OpenAI-compatible model listing with per-request context windows
@@ -428,9 +429,37 @@ async def v1_models():
 
     Returns:
         An OpenAI-style {"object": "list", "data": [...]} dict with per-request
-        context windows and reasoning_effort capabilities
+        context windows and reasoning_effort capabilities, validated against
+        openai_spec.ListModelsResponse (specs/openai-models.yaml)
     """
-    return await get_router().models_report()
+    report = await get_router().models_report()
+    if get_router().STRICT_OPENAI_MODELS:
+        report = openai_spec.project_public(report)
+    return report
+
+@app.get("/v1/models/{model_id}", response_model=openai_spec.OpenAIModel)
+async def v1_model(model_id: str):
+    """
+    Returns one OpenAI-style model row by id
+
+    Serves the same models_report() row as the listing, so the two agree field
+    for field. Registered before the catch-all proxy, which would otherwise
+    forward this GET to a replica.
+
+    Args:
+        model_id (str): The model id to look up
+
+    Returns:
+        The row, or an OpenAI-style 404 error body when the id is unknown
+    """
+    r = get_router()
+    report = await r.models_report()
+    row = next((d for d in report.get("data", []) if isinstance(d, dict) and d.get("id") == model_id), None)
+    if row is None:
+        return JSONResponse(status_code=404, content=openai_spec.model_not_found(model_id))
+    if r.STRICT_OPENAI_MODELS:
+        row = {key: value for key, value in row.items() if key in openai_spec.PUBLIC_MODEL_FIELDS}
+    return row
 
 # Ollama-compatible discovery endpoints, synthesized from router state (no replica, no GPU lock)
 

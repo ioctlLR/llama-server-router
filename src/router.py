@@ -12,7 +12,7 @@ from typing import Any, NotRequired, TypedDict, cast
 import httpx
 
 import aiosqlite
-from api_addon import build_report
+from api_addon import build_models_report
 
 HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/webui/monitor/history.db")
 
@@ -57,6 +57,7 @@ class RouterSettings(TypedDict, total=False):
     QUEUE_FORCE_LOAD_TIMEOUT: float
     QUEUE_HEAD_GRACE: float
     NUM_GPUS: int
+    STRICT_OPENAI_MODELS: bool
 
 
 # Keys carry hyphens, so this TypedDict uses the functional syntax.
@@ -231,6 +232,7 @@ class LLMRouter:
             eviction_policy = str(router_settings.get("EVICTION_POLICY", "lru")).lower() # "lru" (last request) or "fifo" (load time)
             self.QUEUE_FORCE_LOAD_TIMEOUT = float(router_settings.get("QUEUE_FORCE_LOAD_TIMEOUT", 300.0)) # seconds a queued request may starve before its model is force-loaded
             self.QUEUE_HEAD_GRACE = float(router_settings.get("QUEUE_HEAD_GRACE", 0.0)) # seconds a blocked head tolerates cache hits jumping it (0 = arrival order is absolute)
+            self.STRICT_OPENAI_MODELS = bool(router_settings.get("STRICT_OPENAI_MODELS", False)) # public /v1/models rows carry only OpenAI Model fields; dashboard and Ollama compat keep the internal report
 
         if eviction_policy not in ("lru", "fifo"):
             print(f"[ROUTER] unknown EVICTION_POLICY {eviction_policy!r}, falling back to 'lru'", flush=True)
@@ -1285,12 +1287,12 @@ class LLMRouter:
         """
         Builds the /v1/models listing, proxying a live llama.cpp server when possible
 
+        The fetch lives here; the three report paths (addon, filter, synthesize)
+        are one builder in api_addon.build_models_report.
 
         Returns:
             An OpenAI-style {"object": "list", "data": [...]} dict
         """
-        windows = self.model_context_windows()
-        configured = list(self.router_config["LLM"])
         port = self._proxy_port()
         upstream: dict[str, Any] | None = None
         if port is not None:
@@ -1301,30 +1303,9 @@ class LLMRouter:
                     upstream = resp.json()
             except (httpx.HTTPError, ValueError) as exc:
                 print(f"[ROUTER] models_report proxy from port {port} failed: {exc}; synthesizing", flush=True)
-        if self.models_config:
-            return build_report(upstream, self.models_config, int(self.started_at))
-        # No addon layer: filter to configured models + add context_length.
-        if upstream is not None:
-            upstream_rows = {row["id"]: row for row in upstream.get("data", []) if "id" in row}
-            data = []
-            for mid in configured:
-                row = dict(upstream_rows.get(mid, {"id": mid, "object": "model"}))
-                ctx = windows.get(mid)
-                if ctx is not None:
-                    row["context_length"] = ctx
-                data.append(row)
-            return {"object": "list", "data": data}
-        # Fallback: synthesize from config + presets (no live supervisor).
-        created = int(self.started_at)
-        data = []
-        for mid in configured:
-            entry: dict[str, Any] = {"id": mid, "object": "model", "created": created, "owned_by": "llama-router"}
-            ctx = windows.get(mid)
-            if ctx is not None:
-                entry["context_length"] = ctx
-                entry["meta"] = {"n_ctx_train": ctx, "n_ctx": ctx}
-            data.append(entry)
-        return {"object": "list", "data": data}
+        return build_models_report(upstream, self.models_config,
+                                   list(self.router_config["LLM"]),
+                                   self.model_context_windows(), int(self.started_at))
 
     # Request handling
 

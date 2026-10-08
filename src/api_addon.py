@@ -258,3 +258,72 @@ def build_report(
         for model_id, cfg in models_config.items()
     ]
     return {"object": "list", "data": data}
+
+
+def ensure_openai_fields(row: dict[str, Any], created: int) -> dict[str, Any]:
+    """
+    Fills the four fields OpenAI's Model object requires, on a copy of a row
+
+    Args:
+        row (dict)    : Any report row (upstream, filtered, synthesized)
+        created (int) : fallback "created" stamp for rows the upstream never stamped
+
+    Returns:
+        dict: The row with id/object/created/owned_by guaranteed
+    """
+    out = dict(row)
+    out.setdefault("id", "")
+    out.setdefault("object", "model")
+    out.setdefault("created", created)
+    out.setdefault("owned_by", "llama-router")
+    return out
+
+
+def build_models_report(
+    upstream: dict[str, Any] | None,
+    models_config: dict[str, Any],
+    configured: list[str],
+    windows: dict[str, int],
+    created: int,
+) -> dict[str, Any]:
+    """
+    Builds the /v1/models report: the one builder behind all three source paths
+
+    The addon layer (models.json) wins when present; else the upstream proxy rows
+    are filtered to the configured models and overlaid with context_length; with
+    no live supervisor at all, rows are synthesized from config + preset windows.
+    Every row leaves with the four fields OpenAI's Model object requires.
+
+    Args:
+        upstream (dict | None)    : The upstream {"object": "list", "data": [...]} report, or None
+        models_config (dict)      : models.json content (addon layer), possibly empty
+        configured (list[str])    : model ids from the router config's LLM section
+        windows (dict[str, int])  : per-model effective context (c / parallel)
+        created (int)             : "created" stamp for rows this side synthesizes
+
+    Returns:
+        An OpenAI-style {"object": "list", "data": [...]} dict
+    """
+    if models_config:
+        data = build_report(upstream, models_config, created)["data"]
+    elif upstream is not None:
+        upstream_rows = {row["id"]: row for row in upstream.get("data", [])
+                         if isinstance(row, dict) and "id" in row}
+        data = []
+        for mid in configured:
+            row = dict(upstream_rows.get(mid, {"id": mid, "object": "model"}))
+            ctx = windows.get(mid)
+            if ctx is not None:
+                row["context_length"] = ctx
+            data.append(row)
+    else:
+        data = []
+        for mid in configured:
+            entry: dict[str, Any] = {"id": mid, "object": "model",
+                                     "created": created, "owned_by": "llama-router"}
+            ctx = windows.get(mid)
+            if ctx is not None:
+                entry["context_length"] = ctx
+                entry["meta"] = {"n_ctx_train": ctx, "n_ctx": ctx}
+            data.append(entry)
+    return {"object": "list", "data": [ensure_openai_fields(row, created) for row in data]}
