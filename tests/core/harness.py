@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -21,6 +22,18 @@ import httpx
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = REPO_ROOT / "tests" / "configs.toml"
+
+
+def free_port() -> int:
+    """
+    Asks the OS for a port nobody is listening on
+
+    Returns:
+        The port number, free at call time (bind-then-release).
+    """
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def load_config() -> dict[str, Any]:
