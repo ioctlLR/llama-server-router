@@ -261,6 +261,6 @@ Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PE
 | --- | --- | --- |
 | `docs/ollama-compat.md` | Ollama discovery endpoints (phase 1) and the native chat translation (phase 2) | phase 1 implemented |
 | `docs/scheduler-budgets.md` | replacing the `MAX_MODELS_PER_GPU` count cap with VRAM/RAM budgets: memory tiers, how each engine claims VRAM, load ordering, reload cost, eviction policy | design agreed |
-| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0 implemented (Vulkan mask unverified on hardware) |
+| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0 implemented on `p0-contract-tests`, unmerged: Vulkan device-index decision open |
 | `specs/openai-models.yaml` | the vendored OpenAI models API schema; `src/openai_spec.py` mirrors it and `tests/unit/test_openai_spec.py` fails on drift | active |
 

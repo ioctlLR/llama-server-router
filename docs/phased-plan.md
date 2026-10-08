@@ -1,7 +1,67 @@
 # Phased plan: spec-first hardening, then budget scheduling
 
-Status: planning. Design rationale for the scheduling half is in
-`scheduler-budgets.md`; Ollama endpoints are in `ollama-compat.md`.
+Status: P0 implemented on `p0-contract-tests`, **not merged** — blocked on the
+Vulkan device-index decision below. Design rationale for the scheduling half is
+in `scheduler-budgets.md`; Ollama endpoints are in `ollama-compat.md`.
+
+## Where we are (2026-10-08)
+
+Branches: `amd-monitoring-param-tags` has upstream `origin/main` merged (OpenRouter
+pricing field names, with our fix for float-repr strings) and these docs.
+`p0-contract-tests` is stacked on it.
+
+P0 on `p0-contract-tests`, done:
+
+- `pytest tests` runs 33 tests with no GPU (`tests/unit`: pricing, spec drift;
+  `tests/contract`: the real router booted over `tests/fake/llama_server.py`).
+  Test deps in `tests/requirements.txt`. This box has no nix: run with
+  `/opt/llama-server-router/.venv/bin/python -m pytest tests -m "not gpu"`.
+- One `/v1/models` builder (`api_addon.build_models_report`) for all three
+  paths; every row carries `id`/`object`/`created`/`owned_by`, and a row with no
+  id raises instead of going out blank.
+- `GET /v1/models/{model}` with OpenAI's 404 body; `STRICT_OPENAI_MODELS`
+  projection, with `/api/show` and the dashboard still reading the full report.
+- `specs/openai-models.yaml` vendored (openai-openapi `234829e`), mirrored by
+  `src/openai_spec.py`, drift-checked by `tests/unit/test_openai_spec.py`.
+- README / CLAUDE.md / `examples/config.json` updated.
+
+P0, **blocking the merge**: the `GGML_VK_VISIBLE_DEVICES` commit (`09a81de`) is a
+regression on this box. Measured with the Vulkan `llama-server`
+(`llama.cpp/build-vulkan`) and the 27B at `-c 4096`:
+
+| `GGML_VK_VISIBLE_DEVICES` | Vulkan devices visible | Where the model lands |
+|---|---|---|
+| unset (what `main` does today) | Vulkan0 = iGPU (Ryzen 9950X3D, RADV RAPHAEL), Vulkan1 = R9700 | R9700 only, +11.8 GiB on card1. llama.cpp skips an iGPU when a discrete GPU exists |
+| `1` | R9700 | R9700 only, +11.8 GiB on card1, iGPU unchanged |
+| `0` (what the branch sets for `gpus: [0]`) | iGPU only | the iGPU / system RAM (inferred from enumeration; not loaded) |
+| `""` (idle supervisor) | none | no GPU at all, as intended |
+
+So the mask is honored and does partition, but **the router's GPU index is not
+Vulkan's**. `gpus: [0]` means the R9700 to ROCm (`ROCR_VISIBLE_DEVICES` hides the
+iGPU), to Strata's `--gpu`, and to the monitor; to Vulkan, index 0 is the iGPU.
+The deployed router (`/opt`, on `main`) is unaffected because it never sets the
+Vulkan mask. Merging the branch as-is would move `Qwen3.8-27B` and
+`Qwen3-Coder-Next` onto the iGPU.
+
+**Open decision (owner: user):**
+
+- **(a) Explicit map — recommended.** A `ROUTER` setting `VULKAN_DEVICES`, a list
+  mapping router GPU index → Vulkan index (`[1]` on this box). The router sets
+  `GGML_VK_VISIBLE_DEVICES` only when the map is present; absent, behavior is
+  today's (unset, llama.cpp picks the dGPU). The idle supervisor always gets `""`.
+  At startup the router logs the Vulkan device list so a wrong map is visible.
+  Lands in P0 as a fix, then becomes a typed field in P1.
+- **(b) Revert the Vulkan line now**, keep only the idle supervisor's `""`, and
+  design the mapping inside P1's typed config.
+- **Later, either way (P5):** derive the map automatically by matching PCI bus
+  ids across ROCm/sysfs and Vulkan, which is robust to two identical cards where
+  name matching is not.
+
+Next after the decision: merge P0 into `amd-monitoring-param-tags`, then P1 on
+`p1-typed-config`. Working pattern so far: the local 180B MoE (~75 tok/s) did P0
+in ~31 min from a tightly scoped prompt; reviewing its output found duplicated
+fixtures, a mislabeled test dir and this hardware regression — so every phase
+gets a review pass and, where it touches placement, a real-hardware check.
 
 ## Decisions
 
@@ -279,8 +339,10 @@ everything downstream. This is the seam.
   holds render-node fds on both cards, and uses no VRAM at all — measured: 12 KiB
   moved when it exited. `rocm-smi --showpids` is the ledger; fd inspection is
   not. The empty mask is itself a tool: it keeps a llama.cpp process off a card.
-- Untested, and worth a check before the mask is trusted as a partition: does a
-  Vulkan llama.cpp build honor the CUDA/HIP mask the router sets
+- Answered 2026-10-08 (see "Where we are"): Vulkan ignores the CUDA/HIP mask,
+  honors `GGML_VK_VISIBLE_DEVICES`, but numbers devices differently (iGPU first),
+  so placement needs a router-index → per-backend-index map. Original question:
+  does a Vulkan llama.cpp build honor the CUDA/HIP mask the router sets
   (`src/router.py:790-793`)? The only llama.cpp that ran here asked for no GPUs.
 - Reload **order** is part of the plan, because evicting A and reloading it after
   B can produce a split in which neither fits.
@@ -408,7 +470,11 @@ Decided (2026-10-08):
 
 Still open:
 
+- Router GPU index → Vulkan index: explicit `VULKAN_DEVICES` map or revert and
+  defer to P1 (see "Where we are"). Blocks the P0 merge.
 - Reuse value per model or per model-per-GPU (P4).
+- Cooldown default for `EVICTION_COOLDOWN` (P4, from the thrash test).
+- n-gram table page-cache protection (`mlock` / `vmtouch`) — deferred.
 
 Deferred by decision:
 

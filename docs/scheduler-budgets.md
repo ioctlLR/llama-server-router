@@ -461,11 +461,16 @@ holding VRAM, and fd inspection is not an accounting method — `rocm-smi
 --showpids` is. The empty mask is also a usable tool: it keeps a llama.cpp
 process off the card entirely, which is what the router wanted.
 
-What remains true but **untested** is the narrower mask point: the router sets
-CUDA/HIP variables (`src/router.py:790-793`), and a Vulkan llama.cpp build — what
-this box's executable is — may not honor a *real* mask. Nothing here showed that:
-the only llama.cpp that ran asked for no GPUs at all. It is a hazard to check, not
-a finding.
+**The Vulkan mask is now tested (2026-10-08), and the hazard was real, just not
+the one expected.** A Vulkan `llama-server` ignores `CUDA_VISIBLE_DEVICES` /
+`HIP_VISIBLE_DEVICES` and honors `GGML_VK_VISIBLE_DEVICES` as a true partition
+(`""` hides every device; `1` loaded the 27B entirely onto the R9700). But Vulkan
+enumerates the iGPU as device 0 and the R9700 as device 1, while ROCm — with
+`ROCR_VISIBLE_DEVICES` hiding the iGPU — calls the R9700 device 0. One `gpus`
+index therefore names different cards in different engines. Unmasked, llama.cpp
+skips the iGPU on its own when a discrete GPU exists, which is why `main` works
+today. Placement needs a router-index → per-backend-index map; the decision and
+measurements are in `phased-plan.md` ("Where we are").
 
 **The reserve value is derivable, not a guess.** The `LOW` line's recommendation
 is arithmetic: `reserve + 512 − free` (`generate.cpp:7157-7159`). This box's log
