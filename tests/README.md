@@ -25,6 +25,7 @@ tests/
 ├── test_concurrent_request.py  users on one model have to generate at the same time
 ├── contract/                   wire-shape pins over a fake llama-server (no GPU)
 ├── unit/                       pure unit tests (OpenAI spec mirrors, pricing)
+├── stateful/                   Hypothesis state machines over the in-process router (no GPU)
 └── fake/                       the fake llama.cpp server and its own tests
 ```
 
@@ -38,7 +39,12 @@ The `contract/`, `unit/` and `fake/` tiers need no GPU, weights, or llama.cpp
 build: they boot the real router against `fake/llama_server.py`, a FastAPI stub
 of llama.cpp's server API. `pytest tests` runs exactly that tier (pytest.ini
 defaults to `-m "not gpu"`); the repo README's "Contract and unit tests" section
-lists what each file pins.
+lists what each file pins. `stateful/` runs the real `LLMRouter` in one process
+with its children and their HTTP faked (`core/inproc.py`: each spawn becomes an
+in-process copy of the fake server, reachable through an httpx transport keyed
+by port, crashable, with held loads and generations and injected load failures)
+and lets Hypothesis order loads, evictions, crashes and cancels while checking
+the lock, lease, swap and idle-supervisor invariants after every step.
 
 The tests want the whole card to themselves: they refuse to start when GPU 0 has
 less free memory than `min_free_vram_mib`, and a model the deployed router loads

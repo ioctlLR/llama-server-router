@@ -16,11 +16,25 @@ Shapes follow what src/router.py reads, verified against it:
                         usage + timings, 400 while the model is not loaded
 - GET /props         -> llama.cpp props
 - GET /metrics       -> Prometheus text
+
+Failure and timing injection, for the router's load-failure and cancel paths:
+- a `fake-fail = <message>` key in a model's preset section makes /models/load
+  report the worker failed ("failed": true, "exit_code": 1) and prints the
+  worker's error line to stderr, the way a llama-server worker that dies
+  loading does (the router's INI loader ignores the key; llama.cpp never sees
+  this file in tests).
+- in-process users (tests/core/inproc.py) can hold a load or a generation open
+  through app.state.load_gates / app.state.chat_gates ({model: asyncio.Event};
+  a closed gate keeps the model "loading" or the completion pending), swap
+  app.state.fail_loads at runtime, and redirect the worker log through
+  app.state.log.
 """
 
 import argparse
+import asyncio
 import configparser
 import json
+import sys
 import uuid
 from typing import Any
 
@@ -47,9 +61,12 @@ def parse_preset(path: str | None) -> dict[str, dict[str, Any]]:
     parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"), strict=False)
     parser.read(path)
     for section in parser.sections():
+        if section == "*":
+            continue
         models[section] = {
             "c": parser.getint(section, "c", fallback=512),
             "model": parser.get(section, "model", fallback=f"/models/{section}.gguf"),
+            "fail": parser.get(section, "fake-fail", fallback=None),
         }
     return models
 
@@ -67,14 +84,34 @@ def create_app(preset_path: str | None) -> FastAPI:
     app = FastAPI()
     app.state.presets = parse_preset(preset_path)
     app.state.loaded: set[str] = set()
+    app.state.loading: set[str] = set()
+    # model -> exit code of the worker that failed loading it
+    app.state.failed: dict[str, int] = {}
+    # model -> the worker's error line; preset `fake-fail` seeds it, tests may edit it
+    app.state.fail_loads: dict[str, str] = {
+        mid: p["fail"] for mid, p in app.state.presets.items() if p.get("fail")}
+    # in-process hooks (unused when run as a subprocess)
+    app.state.load_gates: dict[str, asyncio.Event] = {}
+    app.state.chat_gates: dict[str, asyncio.Event] = {}
+    app.state.log = lambda line: print(line, file=sys.stderr, flush=True)
 
     def status_row(mid: str) -> dict[str, Any]:
-        return {
-            "id": mid,
-            "object": "model",
-            "status": {"value": "loaded" if mid in app.state.loaded else "not loaded",
-                       "exit_code": None, "failed": False},
-        }
+        if mid in app.state.failed:
+            status = {"value": "not loaded", "exit_code": app.state.failed[mid], "failed": True}
+        elif mid in app.state.loaded:
+            status = {"value": "loaded", "exit_code": None, "failed": False}
+        elif mid in app.state.loading:
+            status = {"value": "loading", "exit_code": None, "failed": False}
+        else:
+            status = {"value": "not loaded", "exit_code": None, "failed": False}
+        return {"id": mid, "object": "model", "status": status}
+
+    async def finish_load(mid: str, gate: asyncio.Event) -> None:
+        """Marks mid loaded once its gate opens, unless it was unloaded meanwhile"""
+        await gate.wait()
+        if mid in app.state.loading:
+            app.state.loading.discard(mid)
+            app.state.loaded.add(mid)
 
     def model_row(mid: str) -> dict[str, Any]:
         preset = app.state.presets.get(mid, {"c": 512, "model": f"/models/{mid}.gguf"})
@@ -121,6 +158,19 @@ def create_app(preset_path: str | None) -> FastAPI:
         mid = (await request.json()).get("model")
         if mid not in app.state.presets:
             return JSONResponse(status_code=404, content={"error": f"unknown model {mid!r}"})
+        error = app.state.fail_loads.get(mid)
+        if error:
+            # llama-server's supervisor answers 200 and flags the dead worker in /models;
+            # the worker's own last words go to stderr.
+            app.state.log(f"srv    load_model: error: {error}")
+            app.state.failed[mid] = 1
+            return JSONResponse(status_code=200, content={"id": mid, "status": "loading"})
+        app.state.failed.pop(mid, None)
+        gate = app.state.load_gates.get(mid)
+        if gate is not None and not gate.is_set():
+            app.state.loading.add(mid)
+            asyncio.ensure_future(finish_load(mid, gate))
+            return JSONResponse(status_code=200, content={"id": mid, "status": "loading"})
         app.state.loaded.add(mid)
         return JSONResponse(status_code=200, content={"id": mid, "status": "loaded"})
 
@@ -128,6 +178,8 @@ def create_app(preset_path: str | None) -> FastAPI:
     async def unload(request: Request) -> JSONResponse:
         mid = (await request.json()).get("model")
         app.state.loaded.discard(mid)
+        app.state.loading.discard(mid)
+        app.state.failed.pop(mid, None)
         return JSONResponse(status_code=200, content={"id": mid, "status": "not loaded"})
 
     @app.post("/v1/chat/completions")
@@ -138,6 +190,9 @@ def create_app(preset_path: str | None) -> FastAPI:
             return JSONResponse(status_code=400,
                                 content={"error": {"message": f"model {model!r} is not loaded",
                                                    "type": "model_not_loaded"}})
+        gate = app.state.chat_gates.get(model)
+        if gate is not None:
+            await gate.wait()
         prompt_n = 11
         predicted_n = 5
         usage = {"prompt_tokens": prompt_n, "completion_tokens": predicted_n,
