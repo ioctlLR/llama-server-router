@@ -145,10 +145,10 @@ def pricing_report(cfg: Any) -> dict[str, Any] | None:
     if not isinstance(cfg, dict):
         return None
     return {
-        "input": cfg.get("input", 0),
-        "output": cfg.get("output", 0),
-        "cache_read": cfg.get("cached_input", 0),
-        "cache_write": cfg.get("cache_write", 0),
+        "prompt": str(cfg.get("input", 0) / 1000000),
+        "completion": str(cfg.get("output", 0) / 1000000),
+        "input_cache_read": str(cfg.get("cached_input", 0) / 1000000),
+        "cache_write": str(cfg.get("cache_write", 0) / 1000000),
     }
 
 
