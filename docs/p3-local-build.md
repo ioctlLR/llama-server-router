@@ -54,6 +54,11 @@ separation between who specifies, who builds and who checks.
   they take the GPU from the session's own model.
 - Do not add `.hermes.md` or `AGENTS.md`: Hermes loads only one project context
   file, and these sessions rely on `CLAUDE.md` being that file.
+- A claim about this box (filesystem, user id, kernel or driver behavior) goes
+  into a test, comment or commit message only with the command that showed it
+  and its output, run with the terminal tool in this checkout. The first
+  session reported uid 0 and DONTNEED dropping pages on `/tmp`; the box runs
+  as uid 1000 and `/tmp` is tmpfs, where DONTNEED drops nothing.
 - Stay inside the card. If the spec is wrong or something outside it blocks
   you, stop and say so in the commit message (or the review file) instead of
   redesigning.
