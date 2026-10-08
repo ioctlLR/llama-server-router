@@ -270,9 +270,14 @@ def ensure_openai_fields(row: dict[str, Any], created: int) -> dict[str, Any]:
 
     Returns:
         dict: The row with id/object/created/owned_by guaranteed
+
+    Raises:
+        KeyError: The row has no id. Every report path keys rows by configured
+            model id, so this is a builder bug, never a blank row.
     """
     out = dict(row)
-    out.setdefault("id", "")
+    if not out.get("id"):
+        raise KeyError(f"report row has no id: {row!r}")
     out.setdefault("object", "model")
     out.setdefault("created", created)
     out.setdefault("owned_by", "llama-router")

@@ -6,7 +6,6 @@ like the router starts llama-server (subprocess, flags) and hands back its
 base URL.
 """
 
-import socket
 import subprocess
 import sys
 import time
@@ -15,8 +14,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-FAKE_SERVER = REPO_ROOT / "tests" / "fake" / "llama_server.py"
+from core.fake_boot import FAKE_SERVER
+from core.harness import free_port
 
 PRESET_INI = """
 [FakeModel0]
@@ -29,19 +28,6 @@ model = /models/fake1.gguf
 c = 2048
 np = 4
 """
-
-
-def free_port() -> int:
-    """
-    Asks the OS for a port nobody is listening on
-
-    Returns:
-        int: a port number free at call time (bind-then-release, so a race is
-             possible in theory and irrelevant in practice on a test box)
-    """
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def start_fake_server(preset_text: str, tmp_path: Path, port: int | None = None) -> subprocess.Popen:
