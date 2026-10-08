@@ -1,0 +1,880 @@
+"""
+The scheduler: one owner task over one state value
+
+Everything that places, serves, loads, evicts or kills reads SchedulerState and
+runs as a task of the scheduler's TaskGroup, so stop() cancels all of it at
+once and nothing outlives the owner. Operations submitted from outside (the
+/models/load and /models/unload routes) join the same group through _submit.
+
+The decisions are the ones the README describes, unchanged by this module:
+
+- The queue is served cache-hit first: a request whose model is resident is
+  dispatched as a concurrent reader on that model's GPUs. A head-of-queue
+  request for a non-resident model holds the queue once it has waited
+  QUEUE_HEAD_GRACE (default 0, so arrival order is absolute), its load is
+  deferred while its GPUs are serving or swapping, and QUEUE_FORCE_LOAD_TIMEOUT
+  force-loads past a busy GPU as the last resort.
+- Residency is per GPU, capped at MAX_MODELS_PER_GPU; a load evicts only on
+  the GPUs it needs, oldest first by last use (lru) or load time (fifo),
+  residents with queued demand last. A load's exclusive lease covers its own
+  GPUs plus the whole span of every resident it may evict.
+- A GPU is "swapping" exactly while a load or unload holds its exclusive
+  lease, "serving" while a ready replica pinned to it has a request in flight,
+  else "idle". Readers starve writers per GPU.
+- The idle metadata supervisor runs iff zero replicas are loaded, and is never
+  a replica.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import signal
+import time
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, NotRequired, TypedDict
+
+import httpx
+
+from config import ModelCfg, RouterConfig
+from procs import Exited, Probed, ProcessGroup, SignalMode, Spawner, await_probe, asyncio_spawner
+from replicas import (IdleSupervisor, LlamaCppReplica, LoadFailure, Placement, Replica, SchedulerState, StrataReplica,
+                      idle_command, llama_command, strata_command)
+from rwlock import GpuLease, GpuLocks
+
+PLAN_RETRIES = 8 # times a load re-plans when the residents it must lock changed while it waited for the lock
+
+
+# INACTIVE/STARTING/STOPPING/ERROR are router-wide lifecycle states; IDLE/SERVING/SWAPPING are per GPU.
+class Status(Enum):
+    INACTIVE = "inactive" # not running
+    STARTING = "starting" # during start()
+    IDLE     = "idle"     # running, nothing in flight
+    SERVING  = "serving"  # actively forwarding a generation
+    SWAPPING = "swapping" # loading or unloading a model (the two are merged)
+    STOPPING = "stopping" # during stop()
+    ERROR    = "error"    # error
+
+
+class Envelope(TypedDict):
+    """A request handed to add_request and forwarded to a replica."""
+    path: str
+    method: str
+    body: str | bytes
+    headers: dict[str, str]
+    # add_request pops is_streaming, and model is set only when known.
+    is_streaming: NotRequired[bool]
+    model: NotRequired[str]
+
+
+# Streaming futures resolve with a queue of chunks then a None sentinel, non-streaming with a Response.
+StreamQueue = asyncio.Queue[bytes | Exception | None]
+ForwardResult = httpx.Response | StreamQueue
+HistorySink = Callable[[str, float, float, int, int, int], Awaitable[None]]
+
+
+@dataclass(eq=False)
+class Pending:
+    """One queued request, and once dispatched, where it went."""
+    request: Envelope
+    future: asyncio.Future[ForwardResult]
+    is_streaming: bool
+    request_time: float
+    port: int | None = None
+    gpus: tuple[int, ...] = ()
+
+    @property
+    def model(self) -> str | None:
+        return self.request.get("model")
+
+
+@dataclass(frozen=True)
+class LoadPlan:
+    """
+    What a load of one model will do, computed from the state under the lock
+
+    affected is what the exclusive lease must cover; the precondition for
+    acting on a plan is that the lease held covers the plan's affected set.
+    """
+    model: str
+    gpus: tuple[int, ...]
+    affected: tuple[int, ...]
+    loaded: frozenset[str]
+    evict: frozenset[str]
+    have: tuple[int, ...] # ports already serving the model
+    target: int # num_instance
+
+    @property
+    def already_resident(self) -> bool:
+        return self.model in self.loaded and len(self.have) >= self.target
+
+    @property
+    def needed(self) -> int:
+        return self.target - len(self.have)
+
+
+def _token_counts(data: dict[str, Any]) -> tuple[int, int, int]:
+    """
+    Reads the processed, generated and reused token counts out of one reply
+
+    llama.cpp reports timings.prompt_n net of the prefix it reused from the prompt
+    cache, so the usage fallback subtracts the cached tokens to keep one meaning
+    for the stored column
+
+    Args:
+        data (dict): A parsed chat completion reply, or the final SSE chunk of one
+
+    Returns:
+        The (prompt_n, predicted_n, cache_n) triple, all zero when neither block is present
+    """
+    timings = data.get("timings") or {}
+    usage = data.get("usage") or {}
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+    cache_n = int(timings.get("cache_n", cached) or 0)
+    prompt_n = int(timings.get("prompt_n", max(int(usage.get("prompt_tokens", 0)) - cache_n, 0)) or 0)
+    predicted_n = int(timings.get("predicted_n", usage.get("completion_tokens", 0)) or 0)
+    return prompt_n, predicted_n, cache_n
+
+
+class Scheduler:
+    """
+    Process supervisor and request scheduler over one SchedulerState
+
+    Args:
+        config (RouterConfig)       : config.json, validated
+        presets_path (str)          : the presets INI handed to llama-server
+        placement (Placement)       : every model's GPUs and the masks
+        spawner (Spawner)           : the process factory (asyncio_spawner in production)
+        transport (AsyncBaseTransport | None): the httpx transport to reach children (None = network)
+        record_history (HistorySink | None) : receives (model, request_time, response_time, prompt_n, predicted_n, cache_n)
+    """
+
+    def __init__(self, config: RouterConfig, presets_path: str, placement: Placement, *,
+                 spawner: Spawner = asyncio_spawner, transport: httpx.AsyncBaseTransport | None = None,
+                 record_history: HistorySink | None = None) -> None:
+        self.config = config
+        self.settings = config.router
+        self.presets_path = presets_path
+        self.placement = placement
+        self.state = SchedulerState(placement)
+        self.locks = GpuLocks(placement.num_gpus)
+        self.status: Status = Status.INACTIVE
+        self.idle_port: int = config.llm_base_port - 1
+        self._spawner = spawner
+        self._transport = transport
+        self._record_history = record_history
+        self._queue: list[Pending] = []
+        self._wake = asyncio.Event()
+        self._request_lock = asyncio.Lock()
+        self._idle_lock = asyncio.Lock()
+        self._forwards: dict[asyncio.Future[ForwardResult], asyncio.Task[None]] = {}
+        self._running = False
+        self._run_task: asyncio.Task[None] | None = None
+        self._tg: asyncio.TaskGroup | None = None
+        self._owner_ready = asyncio.Event()
+
+    # Plumbing
+
+    def _client(self, **kwargs: Any) -> httpx.AsyncClient:
+        """An httpx client over the configured transport (the test seam)."""
+        if self._transport is not None:
+            kwargs.setdefault("transport", self._transport)
+        return httpx.AsyncClient(**kwargs)
+
+    def _model_cfg(self, model_id: str) -> ModelCfg:
+        return self.config.LLM.get(model_id) or ModelCfg()
+
+    async def _submit(self, coro: Awaitable[Any]) -> Any:
+        """
+        Runs an operation as a task of the owner's group and waits for it
+
+        The waiter is shielded, so a caller going away does not cancel a load
+        half-way; the group being cancelled (stop()) surfaces as a RuntimeError.
+        Without a running owner (router inactive) the operation runs inline,
+        as load/unload always could.
+        """
+        if self._tg is None:
+            return await coro
+        outcome: asyncio.Future[Any] = asyncio.get_event_loop().create_future()
+
+        async def runner() -> None:
+            # A task of the group must not raise, or the group would cancel the owner.
+            try:
+                outcome.set_result(await coro)
+            except asyncio.CancelledError:
+                if not outcome.done():
+                    outcome.cancel()
+                raise
+            except Exception as exc:
+                outcome.set_exception(exc)
+
+        self._tg.create_task(runner())
+        try:
+            return await asyncio.shield(outcome)
+        except asyncio.CancelledError:
+            if outcome.cancelled():
+                raise RuntimeError("Router is stopping") from None
+            raise
+
+    # Lifecycle
+
+    async def start(self) -> None:
+        """Starts the owner task; replicas spawn on demand at first request."""
+        if self.status not in (Status.INACTIVE, Status.ERROR):
+            return
+        self.status = Status.STARTING
+        self._running = True
+        self._owner_ready.clear()
+        self._run_task = asyncio.create_task(self.run(), name="scheduler")
+        await self._owner_ready.wait()
+        self.status = Status.IDLE
+        # Nothing is loaded yet, so bring up the idle metadata supervisor.
+        await self._reconcile_idle_supervisor()
+
+    async def run(self) -> None:
+        """The owner task: every forward, load and unload runs in its group."""
+        async with asyncio.TaskGroup() as tg:
+            self._tg = tg
+            self._owner_ready.set()
+            try:
+                await self._loop()
+            finally:
+                self._tg = None
+
+    async def stop(self) -> bool:
+        """
+        Kills every child and resets the state; True if every kill succeeded
+
+        Cancels the owner (and with it every forward and submitted operation),
+        rejects queued futures, stops the idle supervisor and every replica.
+        """
+        self.status = Status.STOPPING
+        self._running = False
+        self._wake.set()
+        if self._run_task is not None and not self._run_task.done():
+            self._run_task.cancel()
+            try:
+                await self._run_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._run_task = None
+        self._forwards.clear()
+        for entry in self._queue:
+            if not entry.future.done():
+                entry.future.set_exception(RuntimeError("Router is stopping"))
+        await self._kill_idle_supervisor()
+        results = await asyncio.gather(*[self._kill_replica(port) for port in self.state.ports()],
+                                       return_exceptions=True)
+        self.state.clear()
+        self._queue.clear()
+        self.locks = GpuLocks(self.placement.num_gpus)
+        self._request_lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        ok = all(r is True for r in results)
+        self.status = Status.INACTIVE if ok else Status.ERROR
+        return ok
+
+    # Per-GPU status
+
+    def gpu_status(self, gpu: int) -> Status:
+        """swapping (an exclusive lease is held) > serving (a ready replica on it has work) > idle."""
+        if self.locks.writer_held(gpu):
+            return Status.SWAPPING
+        if self.state.inflight_on(gpu) > 0:
+            return Status.SERVING
+        return Status.IDLE
+
+    def _gpus_busy(self, gpus: Iterable[int]) -> bool:
+        return any(self.gpu_status(g) is not Status.IDLE for g in gpus)
+
+    def gpu_statuses(self) -> dict[int, str]:
+        """Per-GPU status map; a lifecycle state applies to every GPU."""
+        if self.status in (Status.INACTIVE, Status.STARTING, Status.STOPPING, Status.ERROR):
+            return {g: self.status.value for g in range(self.placement.num_gpus)}
+        return {g: self.gpu_status(g).value for g in range(self.placement.num_gpus)}
+
+    def overall_status(self) -> Status:
+        """Lifecycle states pass through; while running, the busiest GPU wins."""
+        if self.status in (Status.INACTIVE, Status.STARTING, Status.STOPPING, Status.ERROR):
+            return self.status
+        per = [self.gpu_status(g) for g in range(self.placement.num_gpus)]
+        if any(s is Status.SWAPPING for s in per):
+            return Status.SWAPPING
+        if any(s is Status.SERVING for s in per):
+            return Status.SERVING
+        return Status.IDLE
+
+    # Replica pool
+
+    def _reap_dead(self) -> None:
+        """Drops replicas whose process exited; the model reloads on its next request."""
+        for replica in self.state.dead_replicas():
+            print(f"[ROUTER] replica on port {replica.port} (model {replica.model}) died, reaping", flush=True)
+            replica.proc.signal(signal.SIGKILL) # an orphaned Strata engine would still hold VRAM
+            self.state.remove(replica.port)
+
+    async def _start_replica(self, port: int, model_id: str) -> Replica | LoadFailure:
+        """
+        Spawns one replica for model_id on port and waits for /health
+
+        The replica is tracked from the moment it is spawned, so it is killed
+        with everything else on stop() whatever happens next.
+        """
+        print(f"[ROUTER] starting instance for {model_id} at port {port}...", flush=True)
+        cfg = self._model_cfg(model_id)
+        gpus = self.placement.gpus_of(model_id)
+        env = self.placement.replica_env(gpus)
+        if cfg.is_strata:
+            cmd = strata_command(cfg, port, Placement.cuda_mask(gpus))
+            mode = StrataReplica.signal_mode
+            timeout = self.settings.HEALTH_CHECK_TIMEOUT + self.settings.LOAD_POLL_TIMEOUT
+        else:
+            cmd = llama_command(cfg.llama_server_executable or self.config.llama_server_executable, port, self.presets_path)
+            mode = LlamaCppReplica.signal_mode
+            timeout = self.settings.HEALTH_CHECK_TIMEOUT
+        try:
+            proc = await ProcessGroup.spawn(cmd, env, mode, self._spawner)
+        except OSError as exc:
+            failure = LoadFailure(f"{model_id} could not be spawned ({cmd[0]}): {exc}", fatal=True)
+            print(f"[ROUTER] {failure.reason}", flush=True)
+            return failure
+        replica: Replica = (StrataReplica if cfg.is_strata else LlamaCppReplica)(port, model_id, gpus, proc)
+        self.state.replicas[port] = replica
+
+        async def healthy() -> bool | None:
+            try:
+                async with self._client() as http:
+                    resp = await http.get(f"http://0.0.0.0:{port}/health", timeout=2.0)
+                return True if resp.status_code == 200 and resp.json().get("status") == "ok" else None
+            except (httpx.HTTPError, ValueError):
+                return None
+
+        match await await_probe(proc, healthy, self.settings.HEALTH_CHECK_INTERVAL, timeout):
+            case Probed():
+                return replica
+            case Exited(code=code):
+                failure = LoadFailure(
+                    f"{model_id} {cmd[0]} on port {port} exited (code {code}) before becoming healthy: "
+                    f"{proc.last_error_line() or 'no error line on its stderr (check the logs)'}",
+                    # Strata loads during startup, so an exit here is the load failing (e.g. OOM).
+                    fatal=cfg.is_strata)
+                print(f"[ROUTER] {failure.reason}; aborting start", flush=True)
+            case _:
+                failure = LoadFailure(f"{model_id} {cmd[0]} on port {port} never became healthy within {timeout}s",
+                                      fatal=False)
+                print(f"[ROUTER] {failure.reason}; killing", flush=True)
+        proc.signal(signal.SIGKILL)
+        await proc.wait()
+        proc.signal(signal.SIGKILL) # sweep whatever a session leader left behind
+        self.state.remove(port)
+        return failure
+
+    async def _spawn_replica(self, port: int, model_id: str) -> LoadFailure | None:
+        """
+        Spawns and loads one replica hosting exactly model_id, retrying a transient stall
+
+        Returns:
+            None once the replica is ready, else the last failure
+        """
+        failure: LoadFailure | None = None
+        for _attempt in range(self.settings.START_RETRIES):
+            started = await self._start_replica(port, model_id)
+            if isinstance(started, LoadFailure):
+                failure = started
+                if failure.fatal:
+                    break
+                continue
+            replica = started
+            # Only the llama.cpp arm has a load step: Strata loaded its one model before going healthy.
+            failure = (await replica.load(self._client, self.settings.LOAD_POLL_INTERVAL, self.settings.LOAD_POLL_TIMEOUT)
+                       if isinstance(replica, LlamaCppReplica) else None)
+            if failure is None:
+                replica.ready = True
+                print(f"[ROUTER] replica for {model_id} up on port {port} (pid {replica.proc.pid})", flush=True)
+                return None
+            print(f"[ROUTER] {failure.reason}", flush=True)
+            # A deterministic load failure hits the same wall on retry, so only retry a transient stall.
+            fatal = failure.fatal or not replica.alive
+            await self._kill_replica(port)
+            if fatal:
+                break
+        return failure
+
+    async def _kill_replica(self, port: int) -> bool:
+        """Terminates the replica at port (SIGTERM, grace, SIGKILL) and drops it; False if none or on error."""
+        print(f"[ROUTER] killing instance at port {port}...", flush=True)
+        replica = self.state.replicas.get(port)
+        if replica is None:
+            return False
+        try:
+            await replica.proc.terminate(self.settings.GRACEFUL_KILL_TIMEOUT)
+            self.state.remove(port)
+            return True
+        except Exception:
+            return False
+
+    # Load / unload
+
+    def _plan_evictions(self, model_id: str, loaded: set[str]) -> set[str]:
+        """
+        Which residents must go so model_id fits under MAX_MODELS_PER_GPU on each of its GPUs
+
+        Oldest first per GPU (last request for lru, load time for fifo),
+        residents with queued demand last; models on other GPUs untouched.
+        """
+        age = self.state.ages(self.settings.EVICTION_POLICY)
+        queued = {entry.model for entry in self._queue}
+        evict: set[str] = set()
+        for gpu in self.placement.gpus_of(model_id):
+            residents = [m for m in loaded
+                         if m != model_id and m not in evict and gpu in self.placement.gpus_of(m)]
+            overflow = len(residents) - (self.settings.MAX_MODELS_PER_GPU - 1)
+            if overflow > 0:
+                residents.sort(key=lambda m: (m in queued, age.get(m, 0.0)))
+                evict.update(residents[:overflow])
+        return evict
+
+    def _load_affected_gpus(self, model_id: str, loaded: set[str]) -> tuple[int, ...]:
+        """Its own GPUs plus the full span of every resident sharing one of them (an eviction frees those too)."""
+        target = set(self.placement.gpus_of(model_id))
+        affected = set(target)
+        for m in loaded:
+            if m != model_id and target & set(self.placement.gpus_of(m)):
+                affected.update(self.placement.gpus_of(m))
+        return tuple(sorted(affected))
+
+    def _plan_load(self, model_id: str) -> LoadPlan:
+        """The load plan against the current state (reaped first)."""
+        self._reap_dead()
+        loaded = self.state.loaded_models()
+        have = tuple(self.state.model_ports(model_id))
+        evict = self._plan_evictions(model_id, loaded) if model_id not in loaded else set()
+        return LoadPlan(model=model_id, gpus=self.placement.gpus_of(model_id),
+                        affected=self._load_affected_gpus(model_id, loaded), loaded=frozenset(loaded),
+                        evict=frozenset(evict), have=have, target=self._model_cfg(model_id).num_instance)
+
+    async def _lock_for_load(self, model_id: str) -> tuple[LoadPlan, GpuLease]:
+        """
+        Takes the exclusive lease a load needs and returns the plan it was checked against
+
+        A concurrent load may have added a resident spanning more GPUs while we
+        waited, in which case the lease no longer covers everything an eviction
+        would free; the precondition is re-checked under the lease and the plan
+        rebuilt, a bounded number of times.
+
+        Raises:
+            RuntimeError: If the residents kept changing PLAN_RETRIES times
+        """
+        for _attempt in range(PLAN_RETRIES):
+            affected = self._plan_load(model_id).affected
+            lease = await self.locks.exclusive(affected)
+            plan = self._plan_load(model_id)
+            if set(plan.affected) <= set(lease.gpus):
+                return plan, lease
+            await lease.release()
+        raise RuntimeError(f"[LOAD/UNLOAD ERROR] could not settle the GPUs a load of {model_id} must lock")
+
+    async def load_model(self, model_id: str) -> bool:
+        """
+        Makes model_id resident: evicts per-GPU overflow, spawns num_instance replicas
+
+        Raises:
+            ValueError: If model_id is not configured
+            RuntimeError: If no replica could be started
+        """
+        if model_id not in self.config.LLM:
+            raise ValueError(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.LLM)}")
+        return await self._submit(self._load(model_id))
+
+    async def _load(self, model_id: str) -> bool:
+        plan, lease = await self._lock_for_load(model_id)
+        print(f"[ROUTER] initiate loading of model: {model_id} (gpus {list(lease.gpus)})...", flush=True)
+        try:
+            if plan.already_resident:
+                self.state.touch(model_id, time.time())
+                print(f"[ROUTER] models: {model_id} already present in memory", flush=True)
+                return True
+
+            # 1) evict per-GPU overflow (none when topping up lost replicas)
+            if model_id not in plan.loaded:
+                print(f"[ROUTER] models: {set(plan.loaded) or '{}'} present in memory, evicting {set(plan.evict) or 'nothing'} "
+                      f"(gpus={list(plan.gpus)}, cap={self.settings.MAX_MODELS_PER_GPU}/gpu, policy={self.settings.EVICTION_POLICY})",
+                      flush=True)
+                if plan.evict:
+                    ports = [p for mid in plan.evict for p in self.state.model_ports(mid)]
+                    async with asyncio.TaskGroup() as tg:
+                        for port in ports:
+                            tg.create_task(self._kill_replica(port))
+                    for mid in plan.evict:
+                        self.state.forget(mid)
+
+            # 2) spawn missing replicas, one process per replica
+            failures: list[LoadFailure] = []
+            if plan.needed > 0:
+                ports = self.state.alloc_ports(plan.needed, self.config.llm_base_port)
+
+                async def spawn(port: int) -> None:
+                    failure = await self._spawn_replica(port, model_id)
+                    if failure is not None:
+                        failures.append(failure)
+
+                async with asyncio.TaskGroup() as tg:
+                    for port in ports:
+                        tg.create_task(spawn(port))
+                up = plan.needed - len(failures)
+                if up == 0:
+                    reason = failures[-1].reason if failures else "no replica became healthy"
+                    raise RuntimeError(f"[LOAD/UNLOAD ERROR] Failed to start any replica for {model_id}: {reason}")
+                if up < plan.needed:
+                    print(f"[ROUTER] only {up}/{plan.needed} new replicas for {model_id} came up", flush=True)
+
+            self.state.mark_loaded(model_id, time.time())
+            print(f"[LOAD/UNLOAD SUCCESS] Successfully loaded {model_id}", flush=True)
+            print(f"[LOAD CONFIRMATION] Loaded models: {self.state.loaded_models()}", flush=True)
+            return True
+        finally:
+            await asyncio.shield(lease.release())
+            self._wake.set()
+            await self._reconcile_idle_supervisor()
+
+    async def unload_model(self, model_id: str) -> None:
+        """Unloads a model by terminating all of its replicas."""
+        await self._submit(self._unload(model_id))
+
+    async def _unload(self, model_id: str) -> None:
+        gpus = self.placement.gpus_of(model_id)
+        lease = await self.locks.exclusive(gpus)
+        print(f"[ROUTER] initiate unloading of model: {model_id} (gpus {list(gpus)})...", flush=True)
+        try:
+            ports = self.state.model_ports(model_id)
+            if ports:
+                async with asyncio.TaskGroup() as tg:
+                    for port in ports:
+                        tg.create_task(self._kill_replica(port))
+            self.state.forget(model_id)
+            print(f"[UNLOAD SUCCESS] Successfully unloaded {model_id}", flush=True)
+            print(f"[UNLOAD CONFIRMATION] Currently loaded models: {self.state.loaded_models()}", flush=True)
+        finally:
+            await asyncio.shield(lease.release())
+            self._wake.set()
+            await self._reconcile_idle_supervisor()
+
+    # Idle metadata supervisor
+
+    async def _start_idle_supervisor(self) -> bool:
+        """Spawns the bare metadata supervisor (no model, no GPU) unless one is already up."""
+        idle = self.state.idle
+        if idle is not None and idle.alive:
+            return True
+        port = self.idle_port
+        cmd = idle_command(self.config.llama_server_executable, port, self.presets_path)
+        print(f"[ROUTER] starting idle metadata supervisor at port {port} (no model, no gpu)...", flush=True)
+        proc = await ProcessGroup.spawn(cmd, Placement.idle_env(), SignalMode.LEADER, self._spawner)
+        self.state.idle = IdleSupervisor(port, proc)
+
+        async def listing() -> bool | None:
+            # Served regardless of what is loaded, so it doubles as the readiness probe.
+            try:
+                async with self._client() as http:
+                    resp = await http.get(f"http://127.0.0.1:{port}/v1/models", timeout=2.0)
+                return True if resp.status_code == 200 else None
+            except httpx.HTTPError:
+                return None
+
+        match await await_probe(proc, listing, self.settings.HEALTH_CHECK_INTERVAL, self.settings.HEALTH_CHECK_TIMEOUT):
+            case Probed():
+                print(f"[ROUTER] idle metadata supervisor ready at port {port}", flush=True)
+                return True
+            case Exited(code=code):
+                print(f"[ROUTER] idle supervisor exited (code {code}) before ready", flush=True)
+            case _:
+                print(f"[ROUTER] idle supervisor never became ready within {self.settings.HEALTH_CHECK_TIMEOUT}s; killing", flush=True)
+                proc.signal(signal.SIGKILL)
+                await proc.wait()
+        self.state.idle = None
+        return False
+
+    async def _kill_idle_supervisor(self) -> None:
+        """Stops the idle metadata supervisor if running (SIGTERM, then SIGKILL)."""
+        idle = self.state.idle
+        if idle is None:
+            return
+        self.state.idle = None
+        try:
+            if idle.alive:
+                print(f"[ROUTER] stopping idle metadata supervisor at port {idle.port}...", flush=True)
+            await idle.proc.terminate(self.settings.GRACEFUL_KILL_TIMEOUT)
+        except Exception:
+            pass
+
+    async def _reconcile_idle_supervisor(self) -> None:
+        """
+        Keeps the idle supervisor alive iff no real replica is loaded
+
+        Serialized by _idle_lock so overlapping load/unload transitions cannot
+        race it; best effort, so it never breaks a load, unload or start. A
+        stopping router spawns nothing.
+        """
+        async with self._idle_lock:
+            if not self._running:
+                return
+            self._reap_dead()
+            try:
+                if self.state.loaded_models():
+                    await self._kill_idle_supervisor()
+                else:
+                    await self._start_idle_supervisor()
+            except Exception as exc:
+                print(f"[ROUTER] idle supervisor reconcile failed: {exc}", flush=True)
+
+    # Requests
+
+    async def add_request(self, request: Envelope) -> asyncio.Future[ForwardResult]:
+        """
+        Enqueues a request; the future resolves with the response or the stream queue
+
+        Starts the scheduler if it is not running. The serving port is chosen
+        at dispatch, once the model is resident.
+        """
+        future: asyncio.Future[ForwardResult] = asyncio.get_event_loop().create_future()
+        is_streaming = bool(request.pop("is_streaming", False))
+        if not self._running:
+            await self.start()
+        async with self._request_lock:
+            self._queue.append(Pending(request=request, future=future, is_streaming=is_streaming,
+                                       request_time=time.time()))
+            self._wake.set()
+        return future
+
+    def cancel_request(self, future: asyncio.Future[ForwardResult]) -> None:
+        """
+        Drops a request whose client has gone away, queued or in flight
+
+        An in-flight forward is cancelled, which closes the upstream socket and
+        frees the replica's slot; a queued request is removed.
+        """
+        task = self._forwards.pop(future, None)
+        if task is not None:
+            if not task.done():
+                print("[ROUTER] client gone, cancelling in-flight request", flush=True)
+                task.cancel()
+            return
+        if any(entry.future is future for entry in self._queue) and self._tg is not None:
+            self._tg.create_task(self._drop_queued(future))
+
+    async def _drop_queued(self, future: asyncio.Future[ForwardResult]) -> None:
+        async with self._request_lock:
+            for i, entry in enumerate(self._queue):
+                if entry.future is future:
+                    self._queue.pop(i)
+                    print(f"[ROUTER] client gone, dropped queued request for {entry.model}", flush=True)
+                    break
+
+    async def _loop(self) -> None:
+        """
+        Picks queued requests and dispatches forwards; loads inline when it must
+
+        Prefers requests whose model is already loaded (cache hits), but only
+        until the head of the queue has waited QUEUE_HEAD_GRACE for a model that
+        is not resident. Past that the head holds the queue and the swap happens
+        as soon as the in-flight work drains, with QUEUE_FORCE_LOAD_TIMEOUT as
+        the last resort behind it.
+        """
+        assert self._tg is not None
+        settings = self.settings
+        while self._running:
+            await self._wake.wait()
+            if not self._running:
+                break
+
+            async with self._request_lock:
+                if not self._queue:
+                    self._wake.clear()
+                    continue
+                # Clear the wake flag before reading GPU state, so a racing release still re-wakes us.
+                self._wake.clear()
+                self._reap_dead()
+                loaded = self.state.loaded_models()
+                head = self._queue[0]
+                head_model = head.model
+                head_wait = time.time() - head.request_time
+                blocked = head_model is not None and head_model not in loaded
+                # Once a blocked head has waited its grace it holds the queue, so later requests
+                # for the resident model stop jumping it. At a grace of 0 arrival order is absolute.
+                holding = blocked and head_wait >= settings.QUEUE_HEAD_GRACE
+                starved = blocked and head_wait >= settings.QUEUE_FORCE_LOAD_TIMEOUT
+                chosen: int | None = None
+                if not holding:
+                    # The first request whose model is resident, or that names no model.
+                    for i, entry in enumerate(self._queue):
+                        if entry.model is None or entry.model in loaded:
+                            chosen = i
+                            break
+                if chosen is not None:
+                    entry = self._queue.pop(chosen)
+                else:
+                    # Defer the head model's load while its GPUs are busy serving or swapping.
+                    head_gpus = self.placement.gpus_of(head_model) if head_model is not None else self.placement.all_gpus()
+                    if not starved and self._gpus_busy(head_gpus):
+                        print(f"[ROUTER] deferring load of {head_model}: gpus {list(head_gpus)} busy", flush=True)
+                        continue
+                    if starved:
+                        print(f"[ROUTER] head-of-queue request for {head_model} waited "
+                              f">{settings.QUEUE_FORCE_LOAD_TIMEOUT}s, force-loading", flush=True)
+                    entry = self._queue.pop(0)
+                    try:
+                        await self._load(entry.model) # type: ignore[arg-type]  (a None model is never blocked)
+                    except Exception as exc:
+                        print(f"[ROUTER] failed to load {entry.model}: {exc}", flush=True)
+                        if not entry.future.done():
+                            entry.future.set_exception(exc)
+                        self._wake.set() # re-check the remaining queue
+                        continue
+                # Re-arm so the next iteration pipelines instead of blocking on the wake flag.
+                if self._queue:
+                    self._wake.set()
+                if entry.model is not None:
+                    self.state.touch(entry.model, time.time())
+                    candidates = [r for r in self.state.serving_replicas() if r.model == entry.model]
+                else:
+                    candidates = [self.state.replicas[p] for p in self.state.ports()]
+                if not candidates:
+                    err = RuntimeError(
+                        f"no llama-server replica available for model {entry.model!r}"
+                        if entry.model is not None else
+                        "no llama-server instance running; specify a model to load one")
+                    if not entry.future.done():
+                        entry.future.set_exception(err)
+                    continue
+                # The least-busy replica; a model-less request goes to any live instance.
+                replica = min(candidates, key=lambda r: (r.inflight, r.port))
+                entry.port = replica.port
+                # Hold the hosting replica's own GPU pins as a shared reader (every GPU for a
+                # model-less request landing on a replica that is not hosting its model yet).
+                entry.gpus = replica.gpus if replica.ready else self.placement.all_gpus()
+                replica.inflight += 1
+
+            # Dispatch forwarding as a task of the group, tracked so a dead client can cancel it.
+            if entry.is_streaming:
+                queue: StreamQueue = asyncio.Queue()
+                entry.future.set_result(queue)
+                task = self._tg.create_task(self._forward_streaming(entry, queue))
+            else:
+                task = self._tg.create_task(self._forward(entry))
+            self._forwards[entry.future] = task
+
+    def _release_port(self, port: int) -> None:
+        """Decrements the replica's in-flight count (floored at zero) and re-wakes the loop."""
+        replica = self.state.replicas.get(port)
+        if replica is not None:
+            replica.inflight = max(0, replica.inflight - 1)
+        # A freed GPU may unblock a load the scheduler deferred.
+        self._wake.set()
+
+    async def _record(self, data: dict[str, Any] | None, entry: Pending) -> None:
+        if not data or self._record_history is None:
+            return
+        try:
+            prompt_n, predicted_n, cache_n = _token_counts(data)
+            if prompt_n or predicted_n or cache_n:
+                await self._record_history(entry.model or "unknown", entry.request_time, time.time(),
+                                           prompt_n, predicted_n, cache_n)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _upstream(entry: Pending) -> tuple[str, str, bytes | str | None, dict[str, str]]:
+        req = entry.request
+        body = req.get("body")
+        content = body if isinstance(body, (bytes, str)) else json.dumps(body) if body else None
+        return (req.get("method", "POST").upper(), f"http://0.0.0.0:{entry.port}{req.get('path', '/v1/chat/completions')}",
+                content, req.get("headers", {}))
+
+    async def _forward(self, entry: Pending) -> None:
+        """
+        Forwards a non-streaming request and resolves its future with the Response
+
+        The shared lease is taken inside the try, so a cancel while waiting for
+        a writer still releases the port's in-flight count. The lease release
+        is shielded: a cancel interrupting it would leak a reader, and readers
+        starve writers.
+        """
+        lease: GpuLease | None = None
+        last_data: dict[str, Any] | None = None
+        try:
+            lease = await self.locks.shared(entry.gpus)
+            method, url, content, headers = self._upstream(entry)
+            async with self._client() as http:
+                resp = await http.request(method, url, content=content, headers=headers, timeout=300.0)
+            entry.future.set_result(resp)
+            try:
+                last_data = resp.json()
+            except Exception:
+                last_data = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not entry.future.done():
+                entry.future.set_exception(exc)
+        finally:
+            self._forwards.pop(entry.future, None)
+            self._release_port(entry.port or 0)
+            if lease is not None:
+                await asyncio.shield(lease.release())
+            await self._record(last_data, entry)
+
+    async def _forward_streaming(self, entry: Pending, queue: StreamQueue) -> None:
+        """Forwards a streaming request, pushing chunks then a None sentinel; history from the last timings chunk."""
+        lease: GpuLease | None = None
+        last_data: dict[str, Any] | None = None
+        try:
+            lease = await self.locks.shared(entry.gpus)
+            method, url, content, headers = self._upstream(entry)
+            async with self._client() as http:
+                async with http.stream(method, url, content=content, headers=headers, timeout=300.0) as resp:
+                    async for chunk in resp.aiter_bytes():
+                        await queue.put(chunk)
+                        for line in chunk.decode("utf-8", errors="ignore").split("\n"):
+                            if line.startswith("data: ") and line.strip() != "data: [DONE]":
+                                try:
+                                    last_data = json.loads(line[6:])
+                                except (json.JSONDecodeError, ValueError):
+                                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await queue.put(exc)
+        finally:
+            self._forwards.pop(entry.future, None)
+            queue.put_nowait(None)
+            self._release_port(entry.port or 0)
+            if lease is not None:
+                await asyncio.shield(lease.release())
+            await self._record(last_data, entry)
+
+    # Introspection
+
+    def inspect(self) -> dict[str, Any]:
+        """
+        The state as plain data, for the invariant tests and the dashboard
+
+        Returns:
+            gpus (readers / writer per GPU), replicas (port -> model, inflight, alive, pid, ready),
+            idle supervisor, queue depth, forwards in flight, status
+        """
+        idle = self.state.idle
+        return {
+            "gpus": {g: {"readers": self.locks.readers(g), "writer": self.locks.writer_held(g)}
+                     for g in range(self.placement.num_gpus)},
+            "replicas": {port: {"model": r.model, "ready": r.ready, "inflight": r.inflight,
+                                "alive": r.alive, "pid": r.proc.pid, "engine": r.engine}
+                         for port, r in sorted(self.state.replicas.items())},
+            "idle": {"port": self.idle_port, "pid": idle.proc.pid if idle is not None else None,
+                     "alive": idle is not None and idle.alive},
+            "queued": len(self._queue),
+            "forwarding": len(self._forwards),
+            "status": self.status.value,
+            "running": self._running,
+        }

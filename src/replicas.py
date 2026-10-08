@@ -26,12 +26,33 @@ and /props for the whole preset.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
+
+import httpx
 
 from config import ConfigError, ModelCfg, RouterConfig
-from procs import ProcessGroup, SignalMode
+from procs import Exited, Probed, ProcessGroup, SignalMode, TimedOut, await_probe
+
+ClientFactory = Callable[..., httpx.AsyncClient]
+
+
+@dataclass(frozen=True)
+class LoadFailure:
+    """
+    Why a replica did not come up hosting its model
+
+    fatal marks a deterministic failure (the worker died or rejected the load),
+    which a retry would hit again; a transient stall is retried.
+    """
+    reason: str
+    fatal: bool
+
+
+def _worker_said(proc: ProcessGroup) -> str:
+    """The worker's own error line, or a pointer to the logs when it wrote none."""
+    return proc.last_error_line() or "no error line on its stderr (check the llama-server logs)"
 
 
 def detect_num_gpus(config: RouterConfig) -> int:
@@ -221,6 +242,76 @@ class LlamaCppReplica:
     @property
     def alive(self) -> bool:
         return self.proc.alive
+
+    async def load(self, client: ClientFactory, poll_interval: float, timeout: float) -> LoadFailure | None:
+        """
+        The incremental load: POST /models/load, then poll /models until "loaded"
+
+        llama-server's supervisor stays healthy when a worker dies loading
+        (typically CUDA OOM, or a stale `device` key under the mask) and only
+        flags it inside /models as "failed": true / "exit_code"; the supervisor
+        itself exiting, or a 4xx/5xx on the POST, are the other two fatal
+        shapes. Each reports the worker's own last error line.
+
+        Args:
+            client (ClientFactory)  : builds the httpx client (the test seam)
+            poll_interval (float)   : seconds between /models polls
+            timeout (float)         : LOAD_POLL_TIMEOUT, for the POST and the polling together
+
+        Returns:
+            None once loaded, else the LoadFailure
+        """
+        base = f"http://0.0.0.0:{self.port}"
+        try:
+            async with client() as http:
+                resp = await http.post(f"{base}/models/load", json={"model": self.model}, timeout=timeout)
+        except Exception as exc:
+            return LoadFailure(f"load request to port {self.port} failed: {exc}", fatal=False)
+        if resp.status_code >= 400:
+            return LoadFailure(f"{self.model} load rejected by worker on port {self.port} "
+                               f"(HTTP {resp.status_code}): {resp.text[:200]}", fatal=True)
+
+        async def probe() -> dict[str, Any] | None:
+            try:
+                status = (await fetch_model_reports(client, self.port)).get(self.model, {})
+            except Exception:
+                return None
+            if status.get("value") == "loaded":
+                return status
+            if status.get("failed") or (status.get("exit_code") not in (None, 0)):
+                return status
+            return None
+
+        match await await_probe(self.proc, probe, poll_interval, timeout):
+            case Probed(value=status) if status.get("value") == "loaded":
+                return None
+            case Probed(value=status):
+                return LoadFailure(f"{self.model} worker on port {self.port} failed to load "
+                                   f"(exit_code {status.get('exit_code')}): {_worker_said(self.proc)}", fatal=True)
+            case Exited(code=code):
+                return LoadFailure(f"{self.model} worker on port {self.port} exited (code {code}) during load: "
+                                   f"{_worker_said(self.proc)}", fatal=True)
+            case _:
+                return LoadFailure(f"timed out after {timeout}s waiting for {self.model} to load on port {self.port}",
+                                   fatal=False)
+
+
+async def fetch_model_reports(client: ClientFactory, port: int) -> dict[str, dict[str, Any]]:
+    """
+    Queries a llama-server supervisor for the status object of every model it knows
+
+    Args:
+        client (ClientFactory)  : builds the httpx client
+        port (int)              : the supervisor's port
+
+    Returns:
+        {model_id: status} with the "value" / "failed" / "exit_code" fields the load poll reads
+    """
+    async with client() as http:
+        resp = await http.get(f"http://0.0.0.0:{port}/models", timeout=5.0)
+        resp.raise_for_status()
+        data = resp.json()
+        return {m.get("id"): (m.get("status") or {}) for m in data.get("data", [])}
 
 
 @dataclass(eq=False)

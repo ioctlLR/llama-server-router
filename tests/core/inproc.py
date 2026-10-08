@@ -140,17 +140,36 @@ class FakeChild:
     def wait(self, timeout: float | None = None) -> int | None:
         return self.returncode
 
-    def send_signal(self, sig: int) -> None:
-        """A signal ends the child at once (like a llama-server with nothing to flush)"""
+    def send_signal(self, sig: int, *, group: bool | None = None) -> None:
+        """
+        A signal ends the child at once (like a llama-server with nothing to flush)
+
+        group=True is the ProcessGroup path (os.killpg): only a child spawned in
+        its own session may be signalled that way.
+        """
+        if group:
+            assert self.session, f"killpg({self.pid}) on a child spawned without start_new_session"
+        if self.returncode is not None:
+            raise ProcessLookupError(self.pid)
         self.signals.append(sig)
-        if self.returncode is None:
-            self._exit(-int(sig))
+        self._exit(-int(sig))
+
+    async def await_exit(self) -> int:
+        """The Child protocol's wait(): resolves once the child has exited"""
+        await self.exited.wait()
+        assert self.returncode is not None
+        return self.returncode
+
+    def stderr_tail(self) -> list[str]:
+        return list(self.stderr)
 
     def terminate(self) -> None:
-        self.send_signal(signal.SIGTERM)
+        if self.returncode is None:
+            self.send_signal(signal.SIGTERM)
 
     def kill(self) -> None:
-        self.send_signal(signal.SIGKILL)
+        if self.returncode is None:
+            self.send_signal(signal.SIGKILL)
 
     def crash(self, code: int = 137) -> None:
         """The child dies on its own (OOM-killed, segfault): the router finds out by polling"""
@@ -178,6 +197,8 @@ class FakeWorld:
         self.load_gates: dict[str, asyncio.Event] = {}
         self.chat_gates: dict[str, asyncio.Event] = {}
         self.fail_loads: dict[str, str] = {}
+        # model -> (exit code, stderr line): the next child spawned for it dies at once, before it listens
+        self.die_on_spawn: dict[str, tuple[int, str]] = {}
         self.transport = PortTransport(self)
         self._next_pid = 1000
 
@@ -185,6 +206,15 @@ class FakeWorld:
 
     def alive(self) -> list[FakeChild]:
         return [c for c in self.children.values() if c.alive]
+
+    async def spawn(self, cmd: list[str], env: dict[str, str], mode: Any) -> _ChildHandle:
+        """The procs.Spawner for the new scheduler: a FakeChild behind the Child protocol"""
+        child = self.popen(cmd, env, start_new_session=(mode.value == "session-group"))
+        if child.model is not None and child.model in self.die_on_spawn:
+            code, line = self.die_on_spawn.pop(child.model)
+            child.stderr.append(line)
+            child.crash(code)
+        return _ChildHandle(child)
 
     def popen(self, cmd: list[str], env: dict[str, str] | None = None,
               start_new_session: bool = False, **_: Any) -> FakeChild:
@@ -219,6 +249,13 @@ class FakeWorld:
         self.children[pid] = child
         self.by_port[port] = child
         return child
+
+    def strata_child_for(self, model: str) -> FakeChild | None:
+        """The live Strata child hosting model, if any"""
+        for child in self.alive():
+            if child.kind == "strata" and child.model == model:
+                return child
+        return None
 
     def killpg(self, pid: int, sig: int) -> None:
         """
@@ -260,6 +297,30 @@ class FakeWorld:
         for model in list(self.chat_gates):
             self.release_chat(model)
         self.fail_loads.clear()
+
+
+class _ChildHandle:
+    """A FakeChild as procs.Child: the same object, with the protocol's async wait()"""
+
+    def __init__(self, child: FakeChild) -> None:
+        self.child = child
+
+    @property
+    def pid(self) -> int:
+        return self.child.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self.child.returncode
+
+    def send_signal(self, sig: int, *, group: bool) -> None:
+        self.child.send_signal(sig, group=group)
+
+    async def wait(self) -> int:
+        return await self.child.await_exit()
+
+    def stderr_tail(self) -> list[str]:
+        return self.child.stderr_tail()
 
 
 class PortTransport(httpx.AsyncBaseTransport):

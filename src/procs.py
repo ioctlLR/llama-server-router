@@ -23,9 +23,12 @@ import re
 import signal
 import sys
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
-from typing import Protocol
+from typing import Generic, Protocol, TypeVar
+
+T = TypeVar("T")
 
 STDERR_TAIL = 64 # lines kept per child
 _ERROR_LINE = re.compile(r"(?i)\b(error|fatal|failed|invalid|abort(?:ed|ing)?|out of memory|oom|exception|"
@@ -159,6 +162,65 @@ class ProcessGroup:
             if _ERROR_LINE.search(line):
                 return line
         return lines[-1] if lines else None
+
+
+@dataclass(frozen=True)
+class Probed(Generic[T]):
+    """The probe answered."""
+    value: T
+
+
+@dataclass(frozen=True)
+class Exited:
+    """The process ended before the probe answered."""
+    code: int
+
+
+@dataclass(frozen=True)
+class TimedOut:
+    """Neither happened within the budget."""
+
+
+ProbeOutcome = Probed[T] | Exited | TimedOut
+
+
+async def await_probe(proc: ProcessGroup, probe: Callable[[], Awaitable[T | None]],
+                      interval: float, timeout: float) -> ProbeOutcome[T]:
+    """
+    Polls probe until it answers, the process exits, or the budget runs out
+
+    The probe is the only way to ask a server whether it is ready (HTTP has no
+    push), so it is polled; the deadline is asyncio.timeout and the process's
+    exit is raced against each nap, so a child that dies is noticed at once
+    rather than at the next tick.
+
+    Args:
+        proc (ProcessGroup)  : the process whose exit ends the wait
+        probe (Callable)     : returns a value once ready, None to keep polling
+        interval (float)     : seconds between probes
+        timeout (float)      : the whole budget, in seconds
+
+    Returns:
+        Probed(value), Exited(code) or TimedOut()
+    """
+    exited = asyncio.ensure_future(proc.wait())
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                if exited.done():
+                    return Exited(exited.result())
+                value = await probe()
+                if value is not None:
+                    return Probed(value)
+                nap = asyncio.ensure_future(asyncio.sleep(interval))
+                try:
+                    await asyncio.wait({exited, nap}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    nap.cancel()
+    except TimeoutError:
+        return TimedOut()
+    finally:
+        exited.cancel()
 
 
 class AsyncioChild:
