@@ -1,14 +1,15 @@
 # Phased plan: spec-first hardening, then budget scheduling
 
-Status: P0 done and merged into `amd-monitoring-param-tags` (Vulkan device-index
-decision resolved: explicit map). P1 implemented on `p1-typed-config`, unmerged. Design rationale for the scheduling
-half is in `scheduler-budgets.md`; Ollama endpoints are in `ollama-compat.md`.
+Status: P0 and P1 done and merged into `amd-monitoring-param-tags`. P2 next, on
+`p2-state-collapse`. Design rationale for the scheduling half is in
+`scheduler-budgets.md`; Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
 
 Branches: `amd-monitoring-param-tags` has upstream `origin/main` merged (OpenRouter
-pricing field names, with our fix for float-repr strings) and these docs.
-`p0-contract-tests` is stacked on it.
+pricing field names, with our fix for float-repr strings), these docs, and P0 + P1
+(fast-forwarded from `p0-contract-tests` → `p1-typed-config`).
+`p2-state-collapse` branches from it.
 
 P0 on `p0-contract-tests`, done:
 
@@ -52,10 +53,28 @@ checked against the real Vulkan binary: `GPU 0 -> Vulkan1 (AMD Radeon AI PRO R97
 The idle supervisor always gets `""`. Becomes a typed field in P1; derived
 automatically from PCI bus ids in P5 (robust to two identical cards).
 
-The deployed config (`/opt/llama-server-router/configs/config.json`) needs
-`"VULKAN_DEVICES": [1]` in its `ROUTER` section to get the partition when it
-moves to this code; without it, behavior is unchanged from `main`. The map needs
-an entry only for GPUs some model pins, so `[1]` is enough despite `NUM_GPUS: 2`.
+**P0 exit criterion met on hardware (2026-10-08).** The branch router, booted with
+the deployed 27B config plus `VULKAN_DEVICES: [1]`, loaded `Qwen3.8-27B` on
+request: card1 (R9700) went 57 MiB → 30.6 GiB, card2 (iGPU) stayed at 1.6 GiB
+(display), and the replica and its worker both carried
+`CUDA/HIP_VISIBLE_DEVICES=0`, `GGML_VK_VISIBLE_DEVICES=1`. Unload returned card1
+to 57 MiB.
+
+**Deploying this code to `/opt` takes two edits, together:**
+
+1. `"VULKAN_DEVICES": [1]` in `config.json`'s `ROUTER` section. Without it,
+   behavior is unchanged from `main`. The map needs entries only for GPUs some
+   model pins, so `[1]` is enough despite `NUM_GPUS: 2`.
+2. Delete `dev = Vulkan1` (and its comment) from `presets.ini`'s
+   `[Qwen3.8-27B]` section. Under the mask the R9700 renumbers to `Vulkan0`, so
+   the stale key fails the load — measured: `invalid device: Vulkan1`, 502 in
+   7 s, GPU back to `idle` (the fast-fail path works). This is the "no `device`
+   key in presets" rule from CLAUDE.md, now enforced by the mask.
+
+Known wart, for P2 (it rewrites the load path): every failed load is reported
+as "likely CUDA OOM / insufficient VRAM", including that bad-`--device` case.
+The worker's own stderr line says what happened; the router should surface it
+instead of guessing.
 
 P1 on `p1-typed-config`, done (2026-10-08):
 
@@ -74,10 +93,12 @@ P1 on `p1-typed-config`, done (2026-10-08):
 - models.json values that `api_addon` used to warn about and drop (non-standard
   effort level, default not in options, negative price) now fail startup.
 - Tests: `tests/unit/test_config.py` (examples round-trip, unknown keys, bad
-  values, preset passthrough), `tests/contract/test_config_startup.py`. 56 pass.
+  values, preset passthrough, unreadable file), `tests/contract/test_config_startup.py`.
+  57 pass.
 - The deployed `/opt` config and models.json validate unchanged.
+- An unreadable config file is a `ConfigError` too (review finding), not a traceback.
 
-Next: review P1, merge it, then P2 on `p2-state-collapse`. Working pattern so far: the local 180B MoE (~75 tok/s) did P0
+Next: P2 on `p2-state-collapse`. Working pattern so far: the local 180B MoE (~75 tok/s) did P0
 in ~31 min from a tightly scoped prompt; reviewing its output found duplicated
 fixtures, a mislabeled test dir and this hardware regression — so every phase
 gets a review pass and, where it touches placement, a real-hardware check.
