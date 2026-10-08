@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import configparser
 import time
+from decimal import Decimal
 from typing import Any
 
 # Standard effort vocabulary, least to most intensive. `options` must be a subset of this list
@@ -140,15 +141,21 @@ def pricing_report(cfg: Any) -> dict[str, Any] | None:
         cfg: The raw cost value from the model config ($/1M tokens)
 
     Returns:
-        {"input", "output", "cache_read", "cache_write"}, or None when unset
+        OpenRouter-style {"prompt", "completion", "input_cache_read", "cache_write"}
+        as plain decimal $/token strings, or None when unset
     """
     if not isinstance(cfg, dict):
         return None
+
+    # Decimal, not float: 0.4 / 1e6 stringifies as "4.0000000000000003e-07"
+    def per_token(key: str) -> str:
+        return format((Decimal(str(cfg.get(key, 0))) / 1000000).normalize(), "f")
+
     return {
-        "prompt": str(cfg.get("input", 0) / 1000000),
-        "completion": str(cfg.get("output", 0) / 1000000),
-        "input_cache_read": str(cfg.get("cached_input", 0) / 1000000),
-        "cache_write": str(cfg.get("cache_write", 0) / 1000000),
+        "prompt": per_token("input"),
+        "completion": per_token("output"),
+        "input_cache_read": per_token("cached_input"),
+        "cache_write": per_token("cache_write"),
     }
 
 
