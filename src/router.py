@@ -770,8 +770,9 @@ class LLMRouter:
         """
         Spawns one llama-server on port, isolated to model_id's pinned GPUs
 
-        The process is masked to its pinned GPUs via CUDA_VISIBLE_DEVICES because
-        ggml reserves a context and buffers on every visible device, even ones
+        The process is masked to its pinned GPUs via CUDA_VISIBLE_DEVICES (and
+        its HIP/GGML_VK_VISIBLE_DEVICES twins) because ggml reserves a context
+        and buffers on every visible device, even ones
         the model isn't computing on. Masking keeps that overhead off co-resident
         models' GPUs, so `gpus` alone drives placement with no `device` preset
         key, and devices renumber from 0 inside the process. Waits for /health.
@@ -790,9 +791,10 @@ class LLMRouter:
         env = dict(os.environ)
         gpus = self.model_gpus.get(model_id, [0])
         mask = ",".join(str(g) for g in gpus)
-        # Set both so the mask is backend-agnostic across CUDA and ROCm.
+        # Set all three so the mask is backend-agnostic across CUDA, ROCm and Vulkan.
         env["CUDA_VISIBLE_DEVICES"] = mask
         env["HIP_VISIBLE_DEVICES"] = mask
+        env["GGML_VK_VISIBLE_DEVICES"] = mask
         if strata:
             # Strata re-sets the device mask itself from --gpu, so hand it the same
             # GPUs. It loads before it listens, so health covers the whole load, and
@@ -1197,6 +1199,7 @@ class LLMRouter:
         env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = "" # no visible GPUs -> pure metadata daemon
         env["HIP_VISIBLE_DEVICES"] = ""
+        env["GGML_VK_VISIBLE_DEVICES"] = ""
         print(f"[ROUTER] starting idle metadata supervisor at port {port} (no model, no gpu)...", flush=True)
         proc = subprocess.Popen(
             [exe, "--host", "0.0.0.0", "--port", str(port),
