@@ -302,6 +302,8 @@ def _read_json(path: str) -> Any:
             return json.load(f)
     except json.JSONDecodeError as exc:
         raise ConfigError(f"{path}: not valid JSON: {exc}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"{path}: cannot be read: {exc}") from exc
 
 
 def models_path_for(router_config_path: str) -> str:

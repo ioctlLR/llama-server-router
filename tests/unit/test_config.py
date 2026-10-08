@@ -127,6 +127,14 @@ def test_invalid_models_values_are_startup_errors(tmp_path: Path, models: dict) 
         load_config(*write(tmp_path, MINIMAL, models=models))
 
 
+def test_unreadable_models_json_is_a_config_error(tmp_path: Path) -> None:
+    """A models.json that exists but cannot be read stops startup cleanly, not with a traceback"""
+    paths = write(tmp_path, MINIMAL)
+    (tmp_path / "models.json").mkdir() # open() raises IsADirectoryError, an OSError, even as root
+    with pytest.raises(ConfigError, match="models.json: cannot be read"):
+        load_config(*paths)
+
+
 def test_eviction_policy_is_case_insensitive(tmp_path: Path) -> None:
     """'LRU' keeps working, as the old lower() did"""
     loaded = load_config(*write(tmp_path, with_(MINIMAL, ROUTER={"EVICTION_POLICY": "FIFO"})))
