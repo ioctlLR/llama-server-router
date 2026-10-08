@@ -3,7 +3,7 @@
 host = "127.0.0.1"
 api_port = 21434
 llm_base_port = 31000
-llama_server = "/nix/store/ykxfz3fmxfk8sbfpbckyv5djn94zgawy-llama-cpp-0.4.1/bin/llama-server"
+llama_server = "~/src/vendor/llama.cpp/build-vulkan/bin/llama-server"
 startup_timeout = 60.0
 shutdown_timeout = 30.0
 load_timeout = 300.0
@@ -51,16 +51,16 @@ per_slot_ctx = 24576
 
 [Models.model_0]
 id = "TestModel0"
-dir = "/Vault/llm-models/models/GPT-OSS-20B"
-weights = "model_f16.gguf"
+dir = "/srv/ai/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF"
+weights = "gemma-4-26B-A4B-it-QAT-Q4_0.gguf"
 gpus = [0]
 b = 4096
 ub = 512
 
 [Models.model_1]
 id = "TestModel1"
-dir = "/Vault/llm-models/models/Gemma-4-12B"
-weights = "model_q8_0.gguf"
+dir = "/srv/ai/models/lmstudio-community/Qwen3.6-35B-A3B-GGUF"
+weights = "Qwen3.6-35B-A3B-Q4_K_M.gguf"
 gpus = [0]
 b = 4096
 ub = 512

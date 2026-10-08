@@ -153,9 +153,17 @@ Behavior that changed on purpose, none of it a scheduling decision:
   inactive, so an idle supervisor with nothing loaded is no longer left behind
   when uvicorn exits without a signal.
 - A cancelled multi-GPU lease acquisition gives back the GPUs it already took.
-- Hardware check still due: the three GPU-tier tests (below), since the
-  stderr pipe, the asyncio subprocess path and the session-group kill are
-  the parts the fake cannot exercise end to end.
+- **Hardware check passed (2026-10-08):** the GPU tier (6 cases, 10.5 min) on
+  the R9700 with the Vulkan `llama-server` (`llama.cpp/build-vulkan`), against
+  `gemma-4-26B-A4B-it-QAT-Q4_0` and `Qwen3.6-35B-A3B-Q4_K_M` (the models
+  `tests/configs.toml` used to name are not on this box). Request order held in
+  both sequences, the dropped client freed its slot, and the concurrency stages
+  measured speedups of 1.61 (4 users / 2 slots), 1.61 (8 / 2) and 2.24 (8 / 4)
+  against bars of 1.35 / 1.35 / 1.55, with overlap at the slot count. Five
+  swaps ran through the new spawn/kill path, every worker log line reached the
+  router log through the stderr pipe, and the card was back at its 57 MiB
+  baseline with no process left afterwards. The GPU preflight now reads free
+  VRAM from the amdgpu sysfs (first discrete card) when `nvidia-smi` is absent.
 
 ```bash
 ./run_tests.sh   # or: python -m pytest tests -m gpu -s
