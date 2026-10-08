@@ -2,13 +2,14 @@
 """
 Starts one phase of one P3/P3.5 card as a fresh Hermes session on its model
 
-The card's spec, the guardrails and the model for each phase all come from
-docs/p3-local-build.md, so the doc stays the single source:
+The card's spec, the guardrails and the tier for each phase come from
+docs/p3-local-build.md, so the doc stays the single source; TIERS below maps
+a tier to the model serving it, so a model swap is one line here:
 
-    scripts/p3-session.py P3.5-1 tests        # 27B writes the failing tests
-    scripts/p3-session.py P3.5-1 implement    # Coder-Next makes them pass
-    scripts/p3-session.py P3.5-1 review       # Flash-Next reviews the diff
-    scripts/p3-session.py P3.5-1 fix          # the implementer answers the review
+    scripts/p3-session.py P3.5-2 tests        # the card's tests tier writes the failing tests
+    scripts/p3-session.py P3.5-2 implement    # its implement tier makes them pass
+    scripts/p3-session.py P3.5-2 review       # its review tier reviews the diff
+    scripts/p3-session.py P3.5-2 fix          # the implement tier answers the review
     scripts/p3-session.py P3.5-1 review --print   # show the prompt, start nothing
 
 It refuses to start unless the checkout is on p3-footprint with a clean tree,
@@ -27,7 +28,14 @@ REPO = Path(__file__).resolve().parents[1]
 PLAN = REPO / "docs" / "p3-local-build.md"
 BRANCH = "p3-footprint"
 PROVIDER = "llama-server-router"  # the providers: key in ~/.hermes/config.yaml
-MODELS = {"27B": "Qwen3.8-27B", "Coder": "Qwen3-Coder-Next", "Flash": "Qwen3.8-Flash-Next"}
+# tier -> (model id, Hermes --reasoning level or None for the model's default).
+# fast is meant to become Qwen3.6-35B-A3B with "none" once it is benchmarked
+# (its preset is roughed in, commented out, in /opt's presets.ini).
+TIERS: dict[str, tuple[str, str | None]] = {
+    "strong": ("Qwen3.8-Flash-Next", None),
+    "mid": ("Qwen3.8-27B", None),
+    "fast": ("Qwen3-Coder-Next", None),
+}
 PHASES = ("tests", "implement", "review", "fix")
 
 PHASE_TASK = {
@@ -95,9 +103,9 @@ def main() -> None:
     text = PLAN.read_text()
     row = card_row(text, a.card)
     who = row["implement"] if a.phase == "fix" else row[a.phase]
-    if who not in MODELS:
+    if who not in TIERS:
         sys.exit(f"card {a.card} has no {a.phase} phase ({who!r} in the Order table)")
-    model = MODELS[who]
+    model, reasoning = TIERS[who]
 
     prompt = "\n\n".join([
         f"You are working on the llama-server-router repo, card {a.card}, as {model}.",
@@ -122,8 +130,14 @@ def main() -> None:
     with os.fdopen(fd, "w") as f:
         f.write(prompt)
     print(f"[p3-session] {a.card} {a.phase} on {model} (prompt: {path})", flush=True)
-    os.execvp("hermes", ["hermes", "chat", "--provider", PROVIDER, "-m", model,
-                         "--in", str(REPO), "--query-file", path, "--checkpoints"])
+    # Only the toolsets a phase needs: the full set's schemas cost ~8k prompt tokens,
+    # and browser/delegation/cron would let a session act outside its card.
+    argv = ["hermes", "chat", "--provider", PROVIDER, "-m", model,
+            "--in", str(REPO), "--query-file", path, "--checkpoints",
+            "-t", "terminal,file,todo"]
+    if reasoning is not None:
+        argv += ["--reasoning", reasoning]
+    os.execvp("hermes", argv)
 
 
 if __name__ == "__main__":

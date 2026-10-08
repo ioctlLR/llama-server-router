@@ -9,27 +9,37 @@ models.
 
 ## Roles
 
-All three models pin GPU 0 at `MAX_MODELS_PER_GPU = 1`, so **every change of
-model is a swap** (measured warm: 27B ~8 s, Coder-Next ~20 s, Flash-Next
-~18-23 s).
+The Order table names **tiers**, not models; `TIERS` in `scripts/p3-session.py`
+maps each tier to the model serving it, so a model swap is one line there. All
+three models pin GPU 0 at `MAX_MODELS_PER_GPU = 1`, so **every change of tier is
+a swap** (measured warm: 27B ~8 s, Coder-Next ~20 s, Flash-Next ~18-23 s).
 
-| Model | Engine | Strength (rough) | Role |
-|---|---|---|---|
-| `Qwen3.8-Flash-Next` | Strata | strongest | **Reviewer** of every card; implementer of the cards that are mostly reasoning (fdinfo investigation, KV math) |
-| `Qwen3-Coder-Next` | llama.cpp ROCm | solid coder | **Implementer** of most cards |
-| `Qwen3.8-27B` | llama.cpp Vulkan | follows exact instructions | **Test writer** from the card's spec; implementer of the fully specified cards (parsers with fixture lines, endpoint wiring, docs) |
+| Tier | Model now | Engine | Why this tier | Role |
+|---|---|---|---|---|
+| strong | `Qwen3.8-Flash-Next` | Strata | strongest (~Haiku); 128k context | **Reviewer** of most cards; implementer of the cards that are mostly reasoning (fdinfo investigation, KV math) |
+| mid | `Qwen3.8-27B` | llama.cpp Vulkan | thinking, tuned for low token use; fully in VRAM, ~40 tok/s; best of the three on agentic, tool-use and coding benchmarks; 200k per slot | **Implementer** of most cards; writes the tests that need reasoning |
+| fast | `Qwen3-Coder-Next` | llama.cpp ROCm | non-thinking, partly in system RAM, ~25 tok/s | **Test writer** from the card's spec; implementer of the fully specified cards (parsers against fixture lines, endpoint wiring, dashboard, docs) |
+
+The roles were first assigned the other way round (27B as the
+instruction-follower, Coder-Next as the coder); card P3.5-1 ran that way, and
+Coder-Next's implement session misread `mincore(2)` and stalled. From P3.5-2 on
+the table uses the tiers above. The fast tier is meant to move to
+`Qwen3.6-35B-A3B` run non-thinking (`--reasoning none`) once it is downloaded
+and benchmarked; its preset is roughed in, commented out, in `/opt`'s
+`presets.ini`. If Coder-Next leaves the config, run the new model on the ROCm
+build, or P3-0 loses its ROCm case.
 
 ## Why the model changes
 
 Each card runs the same four phases, each as a **fresh session** on the named
 model (fresh context also suits the small models):
 
-1. **Tests** (27B): write failing tests from the card's spec alone, without
+1. **Tests** (the card's tests tier): write failing tests from the card's spec alone, without
    seeing an implementation. Tests written by the implementer test what was
    built, not what was asked.
 2. **Implement** (the card's implementer): make the tests pass. No test edits
    except to fix one that contradicts the spec, said so in the commit.
-3. **Review** (Flash-Next, or Coder-Next where Flash implemented): diff against
+3. **Review** (strong, or another tier where strong implemented): diff against
    the spec. A model does not review its own diff. Findings go in
    `docs/reviews/<card>.md`, each with a file:line and a concrete failure, so
    the fix session (another model, fresh context) can read them.
@@ -76,20 +86,20 @@ Recorders first, so every later swap and load is data.
 
 | # | Card | Tests | Implement | Review |
 |---|---|---|---|---|
-| 1 | P3.5-1 page-cache residency | 27B | Coder | Flash |
-| 2 | P3.5-2 load-event recorder | 27B | Coder | Flash |
+| 1 | P3.5-1 page-cache residency | mid | fast | strong |
+| 2 | P3.5-2 load-event recorder | fast | mid | strong |
 | — | **deploy** (cards 1-2); every later swap is recorded | | | |
-| 3 | P3-0 fdinfo probe (gate) | — | Flash | Coder |
+| 3 | P3-0 fdinfo probe (gate) | — | strong | mid |
 | — | **hardware**: probe with `--dump` while 27B and Coder-Next are each loaded, fixtures into `tests/fixtures/proc/`; `llama-fit-params` once per llama.cpp model on an empty card, output into `tests/fixtures/fit/` | | | |
-| 4 | P3-1 process-tree ledger | 27B | Coder | Flash |
-| 5 | P3-2 footprint sampler | 27B | Coder | Flash |
+| 4 | P3-1 process-tree ledger | fast | mid | strong |
+| 5 | P3-2 footprint sampler | fast | mid | strong |
 | — | **deploy** (cards 3-5); footprints accumulate | | | |
-| 6 | P3-3 GGUF reader | 27B | Coder | Flash |
-| 7 | P3-4 estimator (weights, KV per layer, buffers) | 27B | Flash | Coder |
-| 8 | P3-5 engine log parsers | Coder | 27B | Flash |
-| 9 | P3-6 `GET /router/footprint` | Coder | 27B | Flash |
-| 10 | P3-7 fit-oracle diff script | 27B | Coder | Flash |
-| 11 | P3-8 dashboard tile + docs | — | 27B | Flash |
+| 6 | P3-3 GGUF reader | fast | mid | strong |
+| 7 | P3-4 estimator (weights, KV per layer, buffers) | mid | strong | fast |
+| 8 | P3-5 engine log parsers | mid | fast | strong |
+| 9 | P3-6 `GET /router/footprint` | mid | fast | strong |
+| 10 | P3-7 fit-oracle diff script | fast | mid | strong |
+| 11 | P3-8 dashboard tile + docs | — | fast | strong |
 | — | **deploy** (install `gguf` into `/opt`'s venv); hardware exit checks; collection | | | |
 
 Card 3 is a gate: if fdinfo does not report a Vulkan `llama-server`'s VRAM,
@@ -103,15 +113,17 @@ The router must be up (`/opt`, started by hand with `run.sh`), and Hermes's
 `p3-footprint`:
 
 ```bash
-scripts/p3-session.py P3.5-1 tests          # 27B
-scripts/p3-session.py P3.5-1 implement      # Coder-Next
-scripts/p3-session.py P3.5-1 review         # Flash-Next
-scripts/p3-session.py P3.5-1 fix            # Coder-Next again
+scripts/p3-session.py P3.5-2 tests          # fast
+scripts/p3-session.py P3.5-2 implement      # mid
+scripts/p3-session.py P3.5-2 review         # strong
+scripts/p3-session.py P3.5-2 fix            # mid again
 ```
 
 The launcher builds the prompt from this file (the phase's task, the
 Guardrails section and the card's section), picks the model from the Order
-table, and starts `hermes chat` with `--checkpoints` in the repo. It refuses a
+table through `TIERS`, and starts `hermes chat` in the repo with
+`--checkpoints`, only the `terminal,file,todo` toolsets, and the tier's
+`--reasoning` level if it has one. It refuses a
 dirty tree or another branch, and a phase the card does not have (`—`).
 `--print` shows the prompt without starting anything. Between phases, check
 `git log --oneline` for the phase's commit before starting the next. The
@@ -202,8 +214,8 @@ one optional test reads the real 27B header if the file exists.
 layers capped by the window; recurrent layers a fixed state × `parallel`. Cache
 type from the preset (`ctk`/`ctv`, default f16), `n_ctx` = preset `c`. Strata:
 the fixed terms plus the residual its reserve implies (`phased-plan.md`, P3
-scope); the expert term is read, not estimated (P3-5). Flash implements because
-this is the reasoning card; the 27B's tests carry hand-computed numbers for one
+scope); the expert term is read, not estimated (P3-5). The strong tier implements
+because this is the reasoning card; the mid tier's tests carry hand-computed numbers for one
 dense and one 3:1 hybrid fixture, and the hybrid must not come out ~4× high.
 
 ### P3-5 engine log parsers
@@ -220,8 +232,8 @@ Two parsers, each pinned by real fixture lines:
   failed to fit params to free device memory: n_gpu_layers already set by user
   to 99, abort`. The parser recognizes that line as "no oracle data", not an
   error.
-Coder writes the tests (it picks the fixture lines from the logs and
-`tests/fixtures/fit/`); 27B implements against them.
+The mid tier writes the tests (it picks the fixture lines from the logs and
+`tests/fixtures/fit/`); the fast tier implements against them.
 
 ### P3-6 `GET /router/footprint`
 
