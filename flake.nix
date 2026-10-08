@@ -22,6 +22,7 @@
         let
           pythonEnv = pkgs.python3.withPackages (ps: with ps; [
             fastapi
+            pydantic
             uvicorn
             httpx
             aiosqlite

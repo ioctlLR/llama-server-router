@@ -7,6 +7,7 @@ import traceback
 import uvicorn
 
 import api
+from config import ConfigError
 from router import LLMRouter
 from monitor import AMDGPUMonitor, GPUMonitor, StatusTimeline
 from translate.translate import TranslationService
@@ -38,7 +39,7 @@ def _print_status(router: LLMRouter):
     Args:
         router (LLMRouter): The router whose state should be printed
     """
-    api_port = router.router_config.get("API-port", 8000)
+    api_port = router.config.api_port
     print(f"[main] LLM Router listening on port {api_port}", flush=True)
     print(f"[main] status : {router.status.value}", flush=True)
     print(f"[main] instances: {sorted(router.processes.keys())}", flush=True)
@@ -51,7 +52,11 @@ async def main():
     Wires the shared services onto the api module, starts a 1s monitor loop,
     installs signal handlers, and runs uvicorn until shutdown
     """
-    router = LLMRouter(ROUTER_CONFIG_PATH, LLAMA_PRESETS_PATH)
+    try:
+        router = LLMRouter(ROUTER_CONFIG_PATH, LLAMA_PRESETS_PATH)
+    except ConfigError as exc:
+        print(f"[main] config error, not starting:\n{exc}", flush=True)
+        sys.exit(2)
     await router.start()
     await router.init_history_db()
     _print_status(router)
@@ -104,7 +109,7 @@ async def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, lambda: asyncio.ensure_future(_signal_handler()))
 
-    api_port = router.router_config.get("API-port", 8000)
+    api_port = router.config.api_port
     config = uvicorn.Config(app=api.app, host=ROUTER_HOST, port=api_port, log_level="info")
     server = uvicorn.Server(config)
 

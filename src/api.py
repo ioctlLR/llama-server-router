@@ -175,7 +175,7 @@ async def router_unload(body: ModelActionRequest):
     model_id = body.get("model")
     if not model_id:
         raise HTTPException(status_code=422, detail="Missing 'model' field")
-    if not(model_id in r.router_config["LLM"].keys()):
+    if not(model_id in r.config.LLM):
         raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
     await r.unload_model(model_id)
     return {"success": True}
@@ -198,7 +198,7 @@ async def router_load(body: ModelActionRequest):
     model_id = body.get("model")
     if not model_id:
         raise HTTPException(status_code=422, detail="Missing 'model' field")
-    if not(model_id in r.router_config["LLM"].keys()):
+    if not(model_id in r.config.LLM):
         raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
     try:
         result = await r.load_model(model_id)
@@ -413,7 +413,7 @@ async def router_models():
                 # models.json param_tags (e.g. ["80B", "A3B"]) for ids that carry no size
                 "param_tags": (r.models_config.get(mid) or {}).get("param_tags") or [],
             }
-            for mid in r.router_config["LLM"]
+            for mid in r.config.LLM
         ],
     }
 
@@ -472,7 +472,7 @@ async def ollama_version():
 async def ollama_tags():
     """Returns the configured models as Ollama's local model listing."""
     r = get_router()
-    return ollama_compat.tags_report(list(r.router_config["LLM"]), r.models_config, r.started_at)
+    return ollama_compat.tags_report(list(r.config.LLM), r.models_config, r.started_at)
 
 @app.post("/api/show")
 async def ollama_show(request: Request):
@@ -493,7 +493,7 @@ async def ollama_show(request: Request):
     model_id = None
     if isinstance(body, dict):
         model_id = body.get("model") or body.get("name")
-    if not isinstance(model_id, str) or model_id not in r.router_config["LLM"]:
+    if not isinstance(model_id, str) or model_id not in r.config.LLM:
         return JSONResponse(
             status_code=404,
             content={
@@ -583,7 +583,7 @@ async def router_translate(request: Request):
 
     if model_id is None or source_id is None or target_id is None or text is None:
         raise HTTPException(status_code=422, detail="Missing required fields: model_id, source_id, target_id, text")
-    if model_id not in r.router_config["LLM"]:
+    if model_id not in r.config.LLM:
         raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
     if source_id not in translation_service.lang_map:
         raise HTTPException(status_code=422, detail=f"Invalid source language: {source_id}")
@@ -687,7 +687,7 @@ async def proxy(full_path: str, request: Request):
 
     # model doesn't exist
     requested_model = envelope.get("model", None)
-    if not(requested_model is None) and not(requested_model in r.router_config["LLM"].keys()):
+    if not(requested_model is None) and not(requested_model in r.config.LLM):
         return JSONResponse(
             status_code=404,
             content={

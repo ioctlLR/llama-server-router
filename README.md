@@ -48,7 +48,8 @@ The rest of `tests/` pins wire shapes with no GPU, no weights and no llama.cpp b
 
 - **`tests/unit/test_openai_spec.py`** checks the Pydantic mirrors in `src/openai_spec.py` against the vendored OpenAI spec (`specs/openai-models.yaml`) — required fields, types, nullability, route response models — so the mirrors cannot drift from the spec.
 - **`tests/unit/test_pricing_report.py`** pins the pricing strings on the wire.
-- **`tests/contract/`** boots the router over the fake binary: `test_models_report_paths.py` (all three `/v1/models` report paths — `models.json` addon overlay, upstream filter, config synthesis — every row complete with OpenAI's four required fields), `test_openai_models_api.py` (`GET /v1/models/{model}`, its OpenAI-shaped 404, `STRICT_OPENAI_MODELS` projection, internal consumers intact), `test_gpu_env_mask.py` (replicas get `CUDA`/`HIP_VISIBLE_DEVICES` = the pinned list and `GGML_VK_VISIBLE_DEVICES` translated through `VULKAN_DEVICES`, or inherited without it; the idle supervisor gets all three empty; a map missing a pinned GPU fails startup), `test_router_contracts.py` (a chat completion loads its model on demand, streams through intact, and a repeat skips the swap).
+- **`tests/unit/test_config.py`** checks the typed loader: `examples/` round-trips, an unknown key in `config.json`/`models.json` is an error naming the key and file, bad values fail, and preset keys the router doesn't read pass through.
+- **`tests/contract/`** boots the router over the fake binary: `test_models_report_paths.py` (all three `/v1/models` report paths — `models.json` addon overlay, upstream filter, config synthesis — every row complete with OpenAI's four required fields), `test_openai_models_api.py` (`GET /v1/models/{model}`, its OpenAI-shaped 404, `STRICT_OPENAI_MODELS` projection, internal consumers intact), `test_gpu_env_mask.py` (replicas get `CUDA`/`HIP_VISIBLE_DEVICES` = the pinned list and `GGML_VK_VISIBLE_DEVICES` translated through `VULKAN_DEVICES`, or inherited without it; the idle supervisor gets all three empty; a map missing a pinned GPU fails startup), `test_router_contracts.py` (a chat completion loads its model on demand, streams through intact, and a repeat skips the swap), `test_config_startup.py` (a misspelled `ROUTER` key stops the router with the key in its log).
 - **`tests/fake/test_fake_llama_server.py`** pins the fake's own behavior, so the stub can't silently drift from llama.cpp's API.
 
 Boot helpers for this tier live in `tests/core/fake_boot.py` — deliberately not a conftest: the GPU tier and the fake tier would collide on `sys.modules` names when collected in one run.
@@ -235,6 +236,9 @@ Configuration is passed via environment variables:
 | `LLAMA_PRESETS_PATH` | `/configs/presets.ini`      | llama.cpp presets INI                            |
 | `ROUTER_HOST`        | `0.0.0.0`                   | API bind address                                 |
 | `HISTORY_DB_PATH`    | `/webui/monitor/history.db` | SQLite request history                           |
+| `MODELS_CONFIG_PATH` | `models.json` beside the router config | Optional `/v1/models` addon layer (pricing, reasoning effort, context length) |
+
+**Config is validated at startup (breaking change).** `config.json` and `models.json` are loaded by one typed loader (`src/config.py`). An unknown or misspelled key, a value of the wrong type, an unknown `EVICTION_POLICY`, or an `engine: "strata"` model with no `strata-config` stops the router with a message naming the file and every bad key, and exit code 2. Before, these were ignored silently or logged and dropped, so a deployment with stray keys that used to start will now refuse to. Fix the named keys. The presets INI is still llama.cpp's format: the router reads only `model`, `c`/`ctx-size`, `np`/`parallel` and `cram`, and llama-server gets every other key unchanged.
 
 ### Ollama-compatible discovery
 
@@ -255,7 +259,7 @@ Agents that detect a local server through Ollama's API (Cline's Ollama provider,
 
 `STRICT_OPENAI_MODELS` (in the `ROUTER` section of `config.json`, default off) projects the public listing and the single-model route down to OpenAI's declared fields — `meta`, `pricing`, `context_length` drop out — for clients that validate strictly. Internal consumers (`/api/show`, `/router/models`, `/dash`) always see the full row.
 
-Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), `VULKAN_DEVICES` (optional router GPU → Vulkan index list, see GPU pinning), plus the health-check/load/unload timings shown in `examples/config.json`.
+Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), `VULKAN_DEVICES` (optional router GPU → Vulkan index list, see GPU pinning), `EVICTION_COOLDOWN` (seconds, default 0 = off; declared now, read by budget eviction later), plus the health-check/load/unload timings shown in `examples/config.json`.
 
 ## Design docs
 
@@ -263,6 +267,6 @@ Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PE
 | --- | --- | --- |
 | `docs/ollama-compat.md` | Ollama discovery endpoints (phase 1) and the native chat translation (phase 2) | phase 1 implemented |
 | `docs/scheduler-budgets.md` | replacing the `MAX_MODELS_PER_GPU` count cap with VRAM/RAM budgets: memory tiers, how each engine claims VRAM, load ordering, reload cost, eviction policy | design agreed |
-| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0 implemented on `p0-contract-tests`, unmerged: Vulkan device-index decision open |
+| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0 done; P1 (typed config loader) on `p1-typed-config` |
 | `specs/openai-models.yaml` | the vendored OpenAI models API schema; `src/openai_spec.py` mirrors it and `tests/unit/test_openai_spec.py` fails on drift | active |
 

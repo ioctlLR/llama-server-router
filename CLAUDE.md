@@ -23,10 +23,13 @@ docker build -f docker/Dockerfile .
 docker compose up -d --build    # standalone; needs docker-compose.override.yml (see README)
 ```
 
-Config comes entirely from env vars + two config files (no CLI flags):
+Config comes entirely from env vars + config files (no CLI flags), all loaded once at startup by `src/config.py` (`load_config`): `config.json` and `models.json` are frozen Pydantic models with `extra="forbid"`, so an unknown key is a startup error (`ConfigError`, exit 2) that names the key and file; the presets INI is llama.cpp's passthrough and the router parses only `model`, `c`/`ctx-size`, `np`/`parallel`, `cram` from it:
 - `ROUTER_CONFIG_PATH` (default `/configs/config.json`) — models, scheduler tunables, ports, llama-server path.
 - `LLAMA_PRESETS_PATH` (default `/configs/presets.ini`) — llama.cpp per-model settings, passed to `llama-server --models-preset`.
 - `ROUTER_HOST` (default `0.0.0.0`), `HISTORY_DB_PATH` (default `/webui/monitor/history.db`).
+- `MODELS_CONFIG_PATH` (default `models.json` beside `config.json`, optional) — the `/v1/models` addon layer.
+
+A new config key must be declared in `src/config.py` (or the loader rejects it) and documented in the README; the router reads typed fields (`self.config.LLM[mid].gpus`, `self.config.router.MAX_MODELS_PER_GPU`), never raw dicts. `self.models_config` stays a dict (`LoadedConfig.models_dict()`) because the report builders take dicts.
 
 `examples/config.json` and `examples/presets.ini` are the canonical templates. When developing without GPUs, `pynvml` is optional — GPU monitoring and NVML GPU-count detection degrade gracefully.
 
@@ -37,6 +40,8 @@ Config comes entirely from env vars + two config files (no CLI flags):
 ## Architecture
 
 Four modules under `src/`, wired together in `main.py`:
+
+- **`config.py`**: the typed loader for all three config files (see Running & developing).
 
 - **`router.py` — `LLMRouter`**: the whole scheduler and process supervisor. This is where nearly all logic lives (~800 lines). Everything else is thin.
 - **`api.py`**: FastAPI app. Custom endpoints (`/router/*`, `/models/load`, `/models/unload`, `/dash`, `/translate`, `/chat`, `/instance/{port}/*`, `/v1/models`, `/v1/models/{model}` — the single-model route is registered **before** the catch-all and answers OpenAI's 404 shape for unknown ids), a **`/webui` StaticFiles mount** (shared UI assets — see below), a **`/dash/assets` StaticFiles mount** (the dashboard's own CSS/JS under `src/dash/assets/`), plus a **catch-all `/{full_path}` proxy** that wraps every other request into an "envelope" dict and hands it to `router.add_request()`. The `/webui` mount is registered before the catch-all so its paths are served locally, not forwarded. `api.router`/`api.gpu_monitor`/etc. are module-level globals set by `main.py` at startup.

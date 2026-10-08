@@ -3,6 +3,7 @@
 let
   pythonEnv = python3.withPackages (ps: with ps; [
     fastapi
+    pydantic
     uvicorn
     httpx
     aiosqlite

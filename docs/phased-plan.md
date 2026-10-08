@@ -1,7 +1,7 @@
 # Phased plan: spec-first hardening, then budget scheduling
 
-Status: P0 done on `p0-contract-tests` (Vulkan device-index decision resolved:
-explicit map); P1 next on `p1-typed-config`. Design rationale for the scheduling
+Status: P0 done and merged into `amd-monitoring-param-tags` (Vulkan device-index
+decision resolved: explicit map). P1 implemented on `p1-typed-config`, unmerged. Design rationale for the scheduling
 half is in `scheduler-budgets.md`; Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
@@ -12,7 +12,7 @@ pricing field names, with our fix for float-repr strings) and these docs.
 
 P0 on `p0-contract-tests`, done:
 
-- `pytest tests` runs 35 tests with no GPU (`tests/unit`: pricing, spec drift;
+- `pytest tests` ran 35 tests with no GPU at the end of P0 (`tests/unit`: pricing, spec drift;
   `tests/contract`: the real router booted over `tests/fake/llama_server.py`).
   Test deps in `tests/requirements.txt`. This box has no nix: run with
   `/opt/llama-server-router/.venv/bin/python -m pytest tests -m "not gpu"`.
@@ -57,8 +57,27 @@ The deployed config (`/opt/llama-server-router/configs/config.json`) needs
 moves to this code; without it, behavior is unchanged from `main`. The map needs
 an entry only for GPUs some model pins, so `[1]` is enough despite `NUM_GPUS: 2`.
 
-Next: merge P0 into `amd-monitoring-param-tags`, then P1 on
-`p1-typed-config`. Working pattern so far: the local 180B MoE (~75 tok/s) did P0
+P1 on `p1-typed-config`, done (2026-10-08):
+
+- `src/config.py` `load_config()` loads `config.json` + `models.json` + the
+  presets INI once at startup. The first two are frozen Pydantic models with
+  `extra="forbid"`; a bad or unknown key raises `ConfigError` naming the file and
+  every bad key, and `main.py` exits 2. The INI loader reads `model`,
+  `c`/`ctx-size`, `np`/`parallel`, `cram` and ignores the rest (llama.cpp's).
+- `ModelCfg` is a model; `engine` is `Literal["llama.cpp", "strata"]`, and a
+  Strata model without `strata-config` is rejected (it used to `KeyError` at
+  spawn). `EVICTION_POLICY` is a `Literal` too: an unknown one used to fall back
+  to `lru` and is now an error.
+- `VULKAN_DEVICES` and `EVICTION_COOLDOWN` (default 0, unread until P4) are typed
+  fields. Pricing stays `pricing` in `models.json` (`$/1M`, emitted as
+  per-token decimal strings, pinned by the addon-path contract test).
+- models.json values that `api_addon` used to warn about and drop (non-standard
+  effort level, default not in options, negative price) now fail startup.
+- Tests: `tests/unit/test_config.py` (examples round-trip, unknown keys, bad
+  values, preset passthrough), `tests/contract/test_config_startup.py`. 56 pass.
+- The deployed `/opt` config and models.json validate unchanged.
+
+Next: review P1, merge it, then P2 on `p2-state-collapse`. Working pattern so far: the local 180B MoE (~75 tok/s) did P0
 in ~31 min from a tightly scoped prompt; reviewing its output found duplicated
 fixtures, a mislabeled test dir and this hardware regression — so every phase
 gets a review pass and, where it touches placement, a real-hardware check.

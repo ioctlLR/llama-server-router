@@ -1,5 +1,4 @@
 import asyncio
-import configparser
 import json
 import os
 import re
@@ -14,6 +13,7 @@ import httpx
 
 import aiosqlite
 from api_addon import build_models_report
+from config import ConfigError, LoadedConfig, ModelCfg, RouterConfig, load_config
 
 HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/webui/monitor/history.db")
 
@@ -26,50 +26,6 @@ class Status(Enum):
     SWAPPING = "swapping" # loading or unloading a model (the two are merged)
     STOPPING = "stopping" # during stop()
     ERROR    = "error"    # error
-
-
-# One model's entry in the router config's LLM section. The optional
-# executable overrides the global one, so a model can run a different backend.
-# engine "strata" runs Strata's serve/server.py under the venv's python instead
-# of llama-server; strata-server defaults to <venv>/../serve/server.py.
-ModelCfg = TypedDict("ModelCfg", {
-    "num_instance": int,
-    "gpus": NotRequired[list[int] | int | str],
-    "llama-server-executable": NotRequired[str],
-    "engine": NotRequired[str],
-    "venv": NotRequired[str],
-    "strata-server": NotRequired[str],
-    "strata-config": NotRequired[str],
-})
-
-
-class RouterSettings(TypedDict, total=False):
-    """Optional scheduler tunables from the config's ROUTER section."""
-    HEALTH_CHECK_INTERVAL: float
-    HEALTH_CHECK_TIMEOUT: float
-    UNLOAD_POLL_INTERVAL: float
-    UNLOAD_POLL_TIMEOUT: float
-    LOAD_POLL_INTERVAL: float
-    LOAD_POLL_TIMEOUT: float
-    START_RETRIES: int
-    GRACEFUL_KILL_TIMEOUT: float
-    MAX_MODELS_PER_GPU: int
-    EVICTION_POLICY: str
-    QUEUE_FORCE_LOAD_TIMEOUT: float
-    QUEUE_HEAD_GRACE: float
-    NUM_GPUS: int
-    STRICT_OPENAI_MODELS: bool
-    VULKAN_DEVICES: list[int]
-
-
-# Keys carry hyphens, so this TypedDict uses the functional syntax.
-RouterConfig = TypedDict("RouterConfig", {
-    "LLM": dict[str, ModelCfg],
-    "API-port": NotRequired[int],
-    "LLM-base-port": int,
-    "llama-server-executable": str,
-    "ROUTER": NotRequired[RouterSettings],
-})
 
 
 class HistoryRow(TypedDict):
@@ -211,69 +167,47 @@ class LLMRouter:
 
     def __init__(self, router_config_path: str, llama_presets_path: str):
         self.llama_presets_path = llama_presets_path
-
-        with open(router_config_path, "r") as f:
-            self.router_config: RouterConfig = cast(RouterConfig, json.load(f))
-            '''
-                self.router_config["LLM"] -> {model_id: {num_instance: N, gpus: [ids] | "all" | -1}}
-                self.router_config["API-port"] -> int (port to expose the router)
-                self.router_config["LLM-base-port"] -> int (first port for llama-server instances)
-                self.router_config["llama-server-executable"] -> str (path to the llama-server binary)
-                self.router_config["ROUTER"] -> reassign router values
-            '''
-            router_settings: RouterSettings = cast(RouterSettings, self.router_config.get("ROUTER", {}))
-            self.HEALTH_CHECK_INTERVAL = router_settings.get("HEALTH_CHECK_INTERVAL", 1.0) # seconds between health polls
-            self.HEALTH_CHECK_TIMEOUT = router_settings.get("HEALTH_CHECK_TIMEOUT", 30.0) # max seconds to wait for /health
-            self.UNLOAD_POLL_INTERVAL = router_settings.get("UNLOAD_POLL_INTERVAL", 0.5) # seconds between polls waiting for unload to finish
-            self.UNLOAD_POLL_TIMEOUT = router_settings.get("UNLOAD_POLL_TIMEOUT", 60.0) # max seconds to wait for all models to unload
-            self.LOAD_POLL_INTERVAL = router_settings.get("LOAD_POLL_INTERVAL", 1.0) # seconds between polls waiting for model to load
-            self.LOAD_POLL_TIMEOUT = router_settings.get("LOAD_POLL_TIMEOUT", 120.0) # max seconds to wait for a model to finish loading
-            self.START_RETRIES = router_settings.get("START_RETRIES", 3) # attempts per instance on start()
-            self.GRACEFUL_KILL_TIMEOUT = router_settings.get("GRACEFUL_KILL_TIMEOUT", 5.0) # seconds to wait after SIGTERM before SIGKILL
-            self.MAX_MODELS_PER_GPU = int(router_settings.get("MAX_MODELS_PER_GPU", 1)) # resident-model cap PER GPU (not global)
-            eviction_policy = str(router_settings.get("EVICTION_POLICY", "lru")).lower() # "lru" (last request) or "fifo" (load time)
-            self.QUEUE_FORCE_LOAD_TIMEOUT = float(router_settings.get("QUEUE_FORCE_LOAD_TIMEOUT", 300.0)) # seconds a queued request may starve before its model is force-loaded
-            self.QUEUE_HEAD_GRACE = float(router_settings.get("QUEUE_HEAD_GRACE", 0.0)) # seconds a blocked head tolerates cache hits jumping it (0 = arrival order is absolute)
-            self.STRICT_OPENAI_MODELS = bool(router_settings.get("STRICT_OPENAI_MODELS", False)) # public /v1/models rows carry only OpenAI Model fields; dashboard and Ollama compat keep the internal report
-
-        if eviction_policy not in ("lru", "fifo"):
-            print(f"[ROUTER] unknown EVICTION_POLICY {eviction_policy!r}, falling back to 'lru'", flush=True)
-            eviction_policy = "lru"
-        self.EVICTION_POLICY = eviction_policy
-        # Load optional models.json for API addon layer (reasoning_effort, pricing, etc.)
-        self.models_config: dict[str, Any] = {}
-        # Try common paths: same dir as config, or explicit env var
-        models_config_path = os.environ.get("MODELS_CONFIG_PATH")
-        if not models_config_path:
-            models_config_path = os.path.join(os.path.dirname(router_config_path), "models.json")
-        if os.path.exists(models_config_path):
-            try:
-                with open(models_config_path, "r") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        self.models_config = loaded
-                        print(f"[ROUTER] loaded models.json ({len(loaded)} models)", flush=True)
-            except (json.JSONDecodeError, OSError) as e:
-                print(f"[ROUTER] failed to load models.json: {e}, using empty config", flush=True)
+        # One validated, frozen view of config.json + models.json + the presets
+        # INI; a bad or unknown key raises config.ConfigError here, at startup.
+        self.loaded: LoadedConfig = load_config(router_config_path, llama_presets_path)
+        self.config: RouterConfig = self.loaded.router
+        settings = self.config.router
+        self.HEALTH_CHECK_INTERVAL = settings.HEALTH_CHECK_INTERVAL
+        self.HEALTH_CHECK_TIMEOUT = settings.HEALTH_CHECK_TIMEOUT
+        self.UNLOAD_POLL_INTERVAL = settings.UNLOAD_POLL_INTERVAL
+        self.UNLOAD_POLL_TIMEOUT = settings.UNLOAD_POLL_TIMEOUT
+        self.LOAD_POLL_INTERVAL = settings.LOAD_POLL_INTERVAL
+        self.LOAD_POLL_TIMEOUT = settings.LOAD_POLL_TIMEOUT
+        self.START_RETRIES = settings.START_RETRIES
+        self.GRACEFUL_KILL_TIMEOUT = settings.GRACEFUL_KILL_TIMEOUT
+        self.MAX_MODELS_PER_GPU = settings.MAX_MODELS_PER_GPU
+        self.EVICTION_POLICY = settings.EVICTION_POLICY
+        self.EVICTION_COOLDOWN = settings.EVICTION_COOLDOWN
+        self.QUEUE_FORCE_LOAD_TIMEOUT = settings.QUEUE_FORCE_LOAD_TIMEOUT
+        self.QUEUE_HEAD_GRACE = settings.QUEUE_HEAD_GRACE
+        self.STRICT_OPENAI_MODELS = settings.STRICT_OPENAI_MODELS
+        # models.json (reasoning_effort, pricing, ...) as the dicts the report builders take.
+        self.models_config: dict[str, Any] = self.loaded.models_dict()
+        if self.loaded.models_path:
+            print(f"[ROUTER] loaded {self.loaded.models_path} ({len(self.models_config)} models)", flush=True)
 
         # Each model is pinned to a set of GPU ids, so residency and eviction are per GPU.
-        self.num_gpus = self._detect_num_gpus(router_settings.get("NUM_GPUS"))
+        self.num_gpus = self._detect_num_gpus(settings.NUM_GPUS)
         self.model_gpus: dict[str, list[int]] = {
-            mid: self._resolve_gpus(mid, mcfg.get("gpus"))
-            for mid, mcfg in self.router_config["LLM"].items()
+            mid: self._resolve_gpus(mid, mcfg.gpus)
+            for mid, mcfg in self.config.LLM.items()
         }
         # Router GPU index -> Vulkan device index; None leaves GGML_VK_VISIBLE_DEVICES alone.
-        self.VULKAN_DEVICES: list[int] | None = self._resolve_vulkan_map(router_settings.get("VULKAN_DEVICES"))
+        self.VULKAN_DEVICES: list[int] | None = self._resolve_vulkan_map(settings.VULKAN_DEVICES)
         self.model_loaded_at: dict[str, float] = {} # model -> ts of last successful load
         self.model_last_used: dict[str, float] = {} # model -> ts of last dispatched request (or load)
-        self._context_windows: dict[str, int] | None = None # cached per-model effective context (see model_context_windows)
         self.started_at: float = time.time() # one timestamp behind /v1/models "created" and /api/tags "modified_at"
 
         self.status: Status = Status.INACTIVE
         self.processes: dict[int, subprocess.Popen[bytes]] = {} # port -> Popen
         self._group_pids: set[int] = set() # pids that lead their own process group (Strata), see _signal
         # Bare metadata supervisor, alive only while zero replicas are loaded, so /v1/models always has a real process to proxy.
-        self._idle_port: int = self.router_config["LLM-base-port"] - 1
+        self._idle_port: int = self.config.llm_base_port - 1
         self._idle_proc: subprocess.Popen[bytes] | None = None
         self._idle_lock = asyncio.Lock()
         self.port_model: dict[int, str] = {} # port -> model_id hosted by that process (set once loaded)
@@ -439,8 +373,8 @@ class LLMRouter:
         except Exception:
             pass
         max_pin = 0
-        for mcfg in self.router_config["LLM"].values():
-            raw = mcfg.get("gpus")
+        for mcfg in self.config.LLM.values():
+            raw = mcfg.gpus
             vals = raw if isinstance(raw, list) else [raw]
             for v in vals:
                 if isinstance(v, int) and v > max_pin:
@@ -484,9 +418,9 @@ class LLMRouter:
             return [0]
         return sorted(ids)
 
-    def _resolve_vulkan_map(self, raw: Any) -> list[int] | None:
+    def _resolve_vulkan_map(self, raw: list[int] | None) -> list[int] | None:
         """
-        Validates ROUTER.VULKAN_DEVICES, the router GPU index -> Vulkan index map
+        Checks ROUTER.VULKAN_DEVICES, the router GPU index -> Vulkan index map, covers every pin
 
         Vulkan enumerates every device it can see, an iGPU included, so its
         index for a card need not match the router's (ROCm/NVML) one. Entry i is
@@ -494,22 +428,20 @@ class LLMRouter:
         a startup error: guessing would land a model on the wrong device.
 
         Args:
-            raw (Any): The VULKAN_DEVICES value from the ROUTER section, if any
+            raw (list[int] | None): The VULKAN_DEVICES value from the ROUTER section, if any
 
         Returns:
             The map, or None when it is not configured
 
         Raises:
-            ValueError: If the map is not a list of non-negative ints, or misses a pinned GPU
+            ConfigError: If the map misses a pinned GPU
         """
         if raw is None:
             return None
-        if not isinstance(raw, list) or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in raw):
-            raise ValueError(f"ROUTER.VULKAN_DEVICES must be a list of non-negative ints, got {raw!r}")
         for mid, gpus in self.model_gpus.items():
             missing = [g for g in gpus if g >= len(raw)]
             if missing:
-                raise ValueError(f"ROUTER.VULKAN_DEVICES {raw!r} has no entry for GPU(s) {missing} pinned by {mid}")
+                raise ConfigError(f"ROUTER.VULKAN_DEVICES {raw!r} has no entry for GPU(s) {missing} pinned by {mid}")
         return list(raw)
 
     def _vulkan_mask(self, gpus: list[int]) -> str | None:
@@ -536,7 +468,7 @@ class LLMRouter:
         """
         if self.VULKAN_DEVICES is None:
             return
-        exe = self.router_config["llama-server-executable"]
+        exe = self.config.llama_server_executable
         names: dict[int, str] = {}
         try:
             env = dict(os.environ)
@@ -561,52 +493,19 @@ class LLMRouter:
         """
         Returns the effective per-request context window for each configured model
 
-        Reads ctx-size and the parallel-slot count from the presets INI (each
-        accepting llama.cpp's long or short spelling: "c"/"ctx-size" and
-        "np"/"parallel"), falling back to the "[*]" global section, and returns
-        floor(ctx / parallel) per model, since llama.cpp splits the total KV
-        context "-c" evenly across the "--parallel" slots, so a single request
-        sees only ctx / parallel tokens (parallel defaults to 1 when unset).
-        Models whose ctx-size cannot be resolved are omitted. The presets file is
-        parsed once and the result cached.
+        llama.cpp splits the total KV context "-c" evenly across the "--parallel"
+        slots, so a single request sees floor(ctx / parallel) tokens. The presets
+        INI is read once by config.load_presets (per-model section over "[*]",
+        either key spelling); models with no ctx-size are omitted.
 
         Returns:
             A dict mapping model id to its effective per-slot context in tokens
         """
-        if self._context_windows is not None:
-            return self._context_windows
-
-        windows: dict[str, int] = {}
-        parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"), strict=False)
-        try:
-            read = parser.read(self.llama_presets_path)
-        except configparser.Error as exc:
-            print(f"[ROUTER] could not parse presets {self.llama_presets_path!r}: {exc}", flush=True)
-            read = []
-
-        if read:
-            def _preset_value(model_id: str, keys: tuple[str, ...]) -> str | None:
-                # per-model overrides the [*] global; either key spelling wins.
-                for section in (model_id, "*"):
-                    for key in keys:
-                        if parser.has_option(section, key):
-                            return parser.get(section, key)
-                return None
-
-            for model_id in self.router_config["LLM"]:
-                raw_c = _preset_value(model_id, ("c", "ctx-size"))
-                if raw_c is None:
-                    continue
-                raw_parallel = _preset_value(model_id, ("np", "parallel"))
-                try:
-                    ctx = int(raw_c)
-                    parallel = int(raw_parallel) if raw_parallel is not None else 1
-                except ValueError:
-                    continue
-                windows[model_id] = ctx // max(parallel, 1)
-
-        self._context_windows = windows
-        return windows
+        return {
+            mid: facts.context_window
+            for mid, facts in self.loaded.presets.items()
+            if facts.context_window is not None
+        }
 
 
     def _plan_evictions(self, model_id: str, loaded: set[str]) -> set[str]:
@@ -699,7 +598,7 @@ class LLMRouter:
         """
         ports: list[int] = []
         used = set(self.processes.keys())
-        p = self.router_config["LLM-base-port"]
+        p = self.config.llm_base_port
         while len(ports) < n:
             if p not in used:
                 ports.append(p)
@@ -865,8 +764,8 @@ class LLMRouter:
         """
         print(f"[ROUTER] starting instance for {model_id} at port {port}...")
         self._last_load_fatal = False
-        model_cfg = self.router_config["LLM"].get(model_id) or {}
-        strata = self._is_strata(model_id)
+        model_cfg = self.config.LLM.get(model_id) or ModelCfg()
+        strata = model_cfg.is_strata
         env = dict(os.environ)
         gpus = self.model_gpus.get(model_id, [0])
         mask = ",".join(str(g) for g in gpus)
@@ -880,15 +779,15 @@ class LLMRouter:
             # Strata re-sets the device mask itself from --gpu, so hand it the same
             # GPUs. It loads before it listens, so health covers the whole load, and
             # its own session lets a kill reach the engine process it spawns.
-            venv = model_cfg.get("venv")
+            venv = model_cfg.venv
             python = os.path.join(venv, "bin", "python") if venv else "python3"
-            server = model_cfg.get("strata-server") or os.path.join(
+            server = model_cfg.strata_server or os.path.join(
                 os.path.dirname(os.path.normpath(venv or ".")), "serve", "server.py")
-            cmd = [python, server, "--engine", "strata", "--config", model_cfg["strata-config"],
+            cmd = [python, server, "--engine", "strata", "--config", str(model_cfg.strata_config),
                    "--host", "127.0.0.1", "--port", str(port), "--gpu", mask]
             timeout = self.HEALTH_CHECK_TIMEOUT + self.LOAD_POLL_TIMEOUT
         else:
-            exe = model_cfg.get("llama-server-executable") or self.router_config["llama-server-executable"]
+            exe = model_cfg.llama_server_executable or self.config.llama_server_executable
             cmd = [exe, "--host", "0.0.0.0", "--port", str(port),
                    "--models-preset", self.llama_presets_path, "--metrics"]
             timeout = self.HEALTH_CHECK_TIMEOUT
@@ -931,7 +830,8 @@ class LLMRouter:
 
     def _is_strata(self, model_id: str) -> bool:
         """Whether model_id runs on Strata's server rather than llama-server."""
-        return (self.router_config["LLM"].get(model_id) or {}).get("engine") == "strata"
+        cfg = self.config.LLM.get(model_id)
+        return cfg is not None and cfg.is_strata
 
     def _signal(self, proc: subprocess.Popen, sig: int):
         """
@@ -1169,8 +1069,8 @@ class LLMRouter:
             ValueError: If model_id is not in the configured LLM list
             RuntimeError: If no replica could be started for the model
         """
-        if model_id not in self.router_config["LLM"]:
-            raise ValueError(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.router_config['LLM'].keys())}")
+        if model_id not in self.config.LLM:
+            raise ValueError(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.LLM)}")
 
         # Re-derive the affected GPUs after locking, since a concurrent load can widen the set.
         self._reap_dead()
@@ -1188,7 +1088,7 @@ class LLMRouter:
         try:
             self._reap_dead()
             loaded = self._loaded_models()
-            target = self.router_config["LLM"].get(model_id, {"num_instance": 1})["num_instance"]
+            target = (self.config.LLM.get(model_id) or ModelCfg()).num_instance
             have = self.model_ports(model_id)
             if model_id in loaded and len(have) >= target:
                 self.model_last_used[model_id] = time.time()
@@ -1277,7 +1177,7 @@ class LLMRouter:
         if self._idle_proc is not None and self._idle_proc.poll() is None:
             return True
         port = self._idle_port
-        exe = self.router_config["llama-server-executable"]
+        exe = self.config.llama_server_executable
         env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = "" # no visible GPUs -> pure metadata daemon
         env["HIP_VISIBLE_DEVICES"] = ""
@@ -1389,7 +1289,7 @@ class LLMRouter:
             except (httpx.HTTPError, ValueError) as exc:
                 print(f"[ROUTER] models_report proxy from port {port} failed: {exc}; synthesizing", flush=True)
         return build_models_report(upstream, self.models_config,
-                                   list(self.router_config["LLM"]),
+                                   list(self.config.LLM),
                                    self.model_context_windows(), int(self.started_at))
 
     # Request handling

@@ -1,4 +1,5 @@
 fastapi>=0.109
+pydantic>=2  # src/config.py, src/openai_spec.py (also pulled in by fastapi)
 uvicorn[standard]>=0.27
 httpx>=0.27
 aiosqlite>=0.20
