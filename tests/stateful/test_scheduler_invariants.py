@@ -65,6 +65,7 @@ class Req:
         self.model = model
         self.stream = stream
         self.future = future
+        self.abandoned = False # cancel_request was called: the client left and nothing resolves the future
 
     def __repr__(self) -> str:
         return f"Req({self.model}, stream={self.stream}, done={self.future.done()})"
@@ -151,7 +152,7 @@ def wait_quiet(ctx: InprocRouter, ops: list[asyncio.Task], reqs: list[Req]) -> S
         deadline = asyncio.get_event_loop().time() + QUIET_TIMEOUT
         while True:
             snap = snapshot(ctx.router)
-            if (all(t.done() for t in ops) and all(r.future.done() for r in reqs)
+            if (all(t.done() for t in ops) and all(r.future.done() or r.abandoned for r in reqs)
                     and snap.queued == 0 and snap.forwarding == 0
                     and not any(g.writer or g.readers for g in snap.gpus.values())):
                 return snap
@@ -164,7 +165,7 @@ def wait_quiet(ctx: InprocRouter, ops: list[asyncio.Task], reqs: list[Req]) -> S
         if not task.cancelled():
             task.exception()
     for req in reqs:
-        if not req.future.cancelled():
+        if req.future.done() and not req.future.cancelled():
             req.future.exception()
     return snap
 
@@ -239,6 +240,7 @@ class SchedulerMachine(RuleBasedStateMachine):
     @rule(req=consumes(requests))
     def cancel_request(self, req: Req) -> None:
         self.ctx.router.cancel_request(req.future)
+        req.abandoned = True
         self.ctx.settle()
 
     @rule(model=st.sampled_from(MODEL_IDS))
@@ -308,6 +310,9 @@ class SchedulerMachine(RuleBasedStateMachine):
         event(f"replicas spawned: {min(len(spawned), 6)}")
         event(f"replicas killed by the router: {min(sum(1 for c in spawned if c.signals), 6)}")
         event(f"crashed: {min(sum(1 for c in spawned if c.returncode == 137), 3)}")
+        for op in self.ops:
+            if op.done() and not op.cancelled():
+                op.exception() # a load that failed before any drain retrieved it is not an unraised-exception warning
         self.ctx.close(self.reqs)
 
 

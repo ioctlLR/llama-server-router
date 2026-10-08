@@ -118,7 +118,8 @@ async def main():
     except Exception as exc:
         print(f"[main] uvicorn exited with error: {exc}", flush=True)
     finally:
-        if router.status.value not in ("inactive", "error"):
+        # Anything still tracked gets stopped, whatever the lifecycle status says.
+        if router.has_children() or router.status.value not in ("inactive", "error"):
             await _shutdown(router)
 
 

@@ -169,6 +169,32 @@ Behavior that changed on purpose, none of it a scheduling decision:
 ./run_tests.sh   # or: python -m pytest tests -m gpu -s
 ```
 
+**Review of the branch (2026-10-08), findings and what was done.** Each one is
+either fixed with a test that pins it, or recorded here as decided so it is
+not reopened without new evidence.
+
+| # | Finding | Outcome |
+|---|---|---|
+| 1 | Concurrent loads on disjoint GPUs could be handed the same replica port: `alloc_ports` reserved nothing and the port was claimed only after the spawn's awaits | **Fixed.** `SchedulerState.reserved` is filled by `alloc_ports` and released when the replica registers or its spawn ends. The fake spawner now yields before registering, so the race is reachable; pinned by `test_concurrent_loads_on_disjoint_gpus_get_distinct_ports` and the fake world's one-live-child-per-port assertion. |
+| 2 | A load on an inactive or stopping router ran inline, outside the owner, and `main.py`'s shutdown guard then skipped its replicas | **Fixed.** `_submit` starts the owner on an inactive router and refuses while STOPPING; `main.py` shuts down whenever anything is tracked (`has_children()`) or the status is not inactive. Pinned by `test_a_load_on_an_inactive_router_starts_the_owner` and `test_requests_and_loads_during_stop_are_refused_not_lost`. |
+| 3 | `_release_port` decremented by port number, so a late forward on a reused port could hit the replica that holds it now | **Fixed.** `Pending.replica` is the object the slot was taken on; `_release_slot` decrements that object. No test: the window needs a crash, reap, reload and ready on one port before a failed forward's `finally` runs, which no real load is fast enough for. |
+| 4 | asyncio's `Process.wait()` resolves only when every pipe has closed, so a descendant holding the piped stderr (a Strata engine) would hide its parent's exit from `await_probe` and hang `terminate()` | **Fixed, and it was real:** `base_subprocess._call_connection_lost` is the only waker (Python 3.14.4). `asyncio_spawner` now uses `loop.subprocess_exec` with a protocol whose `process_exited` sets an event, and `AsyncioChild.wait()` waits on that. Pinned by `test_wait_returns_on_exit_even_while_a_grandchild_holds_stderr` (fails on the old `wait()`). |
+| 5 | `stop()` left some request futures pending: a forward cancelled by the group, the entry popped for the inline load, requests appended during the kill awaits | **Fixed.** A forward cancelled by stop answers "Router is stopping" (a client that left via `cancel_request` is left alone, so no unretrieved-exception noise); the loop rejects its inline-load entry on cancel; `add_request` fails a request at once while STOPPING; the queue is rejected right before it is cleared. Pinned by `test_requests_and_loads_during_stop_are_refused_not_lost` and `..._abandoned_one_stays_quiet`. |
+| 6 | `_submit`'s runner cancelled before its first step never settled the waiter | **Fixed** with a done callback that cancels the outcome and closes the never-started coroutine; `create_task` on a closing group is "Router is stopping". Pinned by `test_submit_then_stop_in_the_same_iteration_does_not_hang`. |
+| 7 | Child stderr echoed with a blocking write per line on the event loop; a failing echo stopped the drain and would block the child | **Mitigated, remainder accepted.** The reader drains in 64 KiB chunks (one write per chunk, not per line) and keeps draining if the echo fails. The write itself stays synchronous on the loop: it goes to the same fd the children wrote to directly before P2, and it blocks only when journald or docker blocks that fd, which stalled the children's own logging before. Moving it off the loop is not worth a thread per router until a stall is measured. |
+| 8 | `start()`'s idle-supervisor spawn raced `stop()`: the supervisor could be spawned after the kill, or untracked | **Fixed.** The reconcile runs as a task of the owner (so stop's cancellation reaches it), the spawn is discarded if the router began stopping meanwhile, and `stop()` takes `_idle_lock` around the kill. A second race found by the test, a stop cancelling the owner before its first step and leaving `start()` waiting on the ready event forever, is fixed too (`start()` waits on the owner's end as well). Pinned by `test_stop_right_after_start_leaves_no_idle_supervisor`. |
+| 9 | The loop's inline `_load` skipped the unknown-model guard, so an unconfigured model would plan (and evict) on GPU 0 | **Fixed.** The guard is in `_load` itself. Pinned by `test_unknown_model_request_fails_without_evicting`. |
+| 10 | Two copies of the "worker's own words" fallback with different wording | **Fixed.** `replicas.worker_said` is the one. |
+| — | `_start_replica` had no cleanup if cancelled mid-probe (a sibling spawn failing, or stop) | **Fixed.** `_discard` kills and untracks on any exception. |
+| — | `idle_command` sliced `llama_command`'s list | **Fixed**, built explicitly. |
+| — | `LlamaCppReplica.load` docstring overstated the timeout | **Fixed**, docstring says the POST and the poll each get it. |
+| — | `router.py` called `scheduler._reap_dead` / `_client` | **Fixed**, both public. |
+
+Hardware check repeated after these fixes, since the real spawn path changed
+(`loop.subprocess_exec` with the exit-aware protocol): 6 of 6 GPU cases passed
+again on the R9700 (10.4 min), speedups 1.60 / 1.62 / 2.25, card back at
+baseline with no process left. 95 no-GPU tests pass.
+
 Working pattern so far: the local 180B MoE (~75 tok/s) did P0
 in ~31 min from a tightly scoped prompt; reviewing its output found duplicated
 fixtures, a mislabeled test dir and this hardware regression — so every phase

@@ -39,12 +39,14 @@ FAST_SETTINGS: dict[str, Any] = {
     "EVICTION_POLICY": "lru",
     "QUEUE_HEAD_GRACE": 0.0,
     "QUEUE_FORCE_LOAD_TIMEOUT": 86400.0,
+    # Short budgets: a Hypothesis sequence that holds a load gate and never releases it should
+    # time the load out in seconds, not spend 10 s per retry; nothing legitimate here takes 2 s.
     "HEALTH_CHECK_INTERVAL": 0.001,
-    "HEALTH_CHECK_TIMEOUT": 10.0,
+    "HEALTH_CHECK_TIMEOUT": 2.0,
     "LOAD_POLL_INTERVAL": 0.001,
-    "LOAD_POLL_TIMEOUT": 10.0,
+    "LOAD_POLL_TIMEOUT": 2.0,
     "UNLOAD_POLL_INTERVAL": 0.001,
-    "UNLOAD_POLL_TIMEOUT": 10.0,
+    "UNLOAD_POLL_TIMEOUT": 2.0,
     "START_RETRIES": 2,
     "GRACEFUL_KILL_TIMEOUT": 0.0,
     "NUM_GPUS": 2,
@@ -204,6 +206,9 @@ class FakeWorld:
         Raises:
             AssertionError: If a live child already holds the requested port
         """
+        # A real spawn yields several times before the process exists; yield once here so a
+        # scheduler that only claims a port after the spawn returns is caught by the assertion.
+        await asyncio.sleep(0)
         port = int(_flag(cmd, "--port") or 0)
         holder = self.by_port.get(port)
         assert holder is None or not holder.alive, f"port {port} already held by live pid {holder.pid}"

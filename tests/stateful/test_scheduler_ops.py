@@ -28,6 +28,7 @@ pytestmark = pytest.mark.stateful
 MODELS: dict[str, dict[str, Any]] = {
     "A": {"num_instance": 1, "gpus": [0]},
     "B": {"num_instance": 1, "gpus": [0]},
+    "C": {"num_instance": 1, "gpus": [1]},
     "S": {"num_instance": 1, "gpus": [1], "engine": "strata"},
 }
 
@@ -185,6 +186,89 @@ def test_cancel_while_waiting_for_the_gpu_lock_frees_the_slot() -> None:
         assert h.sched.state.loaded_models() == {"A", "B"}
     finally:
         h.close()
+
+
+def test_concurrent_loads_on_disjoint_gpus_get_distinct_ports(h: Harness) -> None:
+    """Two loads running at once (disjoint leases) must not be handed the same replica port"""
+    ops = [h.loop.create_task(h.sched.load_model("A")), h.loop.create_task(h.sched.load_model("C"))]
+    h.run(asyncio.wait_for(asyncio.gather(*ops), 10.0))
+    view = h.sched.inspect()
+    assert sorted(r["model"] for r in view["replicas"].values()) == ["A", "C"]
+    assert len(view["replicas"]) == 2 and not h.sched.state.reserved
+    assert all(c.port in view["replicas"] for c in h.world.alive() if c.kind != "idle")
+
+
+def test_a_load_on_an_inactive_router_starts_the_owner(h: Harness) -> None:
+    """A /models/load after /router/stop spawns replicas the owner tracks, not orphans"""
+    assert h.run(h.sched.stop()) is True
+    assert h.sched.status is Status.INACTIVE
+    assert h.run(h.sched.load_model("A")) is True
+    assert h.sched.status is Status.IDLE and h.sched._tg is not None
+    assert h.sched.state.loaded_models() == {"A"}
+
+
+def test_requests_and_loads_during_stop_are_refused_not_lost(h: Harness) -> None:
+    """While stopping, a new load is refused and a new request fails at once instead of being wiped"""
+    h.world.hold_chat("A")
+    first = h.send("A")
+    h.settle()
+    assert h.sched.inspect()["forwarding"] == 1
+    stop = h.loop.create_task(h.sched.stop())
+    h.run(asyncio.sleep(0)) # one tick: stop() has begun and is waiting on the owner's cancellation
+    assert h.sched.status is Status.STOPPING
+    with pytest.raises(RuntimeError, match="stopping"):
+        h.run(h.sched.load_model("B"))
+    late = h.send("B")
+    assert late.done() and isinstance(late.exception(), RuntimeError)
+    h.run(asyncio.wait_for(stop, 10.0))
+    # The non-streaming forward cancelled by stop() answered its future instead of leaving it pending.
+    assert first.done() and isinstance(first.exception(), RuntimeError)
+    h.run(h.sched.start())
+
+
+def test_in_flight_request_at_stop_gets_an_answer_but_an_abandoned_one_stays_quiet(h: Harness) -> None:
+    """A client that left (cancel_request) gets no exception set; a stop() cancel does answer"""
+    h.world.hold_chat("A")
+    gone = h.send("A")
+    h.settle()
+    h.sched.cancel_request(gone)
+    h.settle()
+    assert not gone.done(), "an abandoned future is left alone (nobody reads it)"
+    assert h.sched.inspect()["forwarding"] == 0
+
+
+def test_submit_then_stop_in_the_same_iteration_does_not_hang(h: Harness) -> None:
+    """A runner cancelled before its first step still settles the waiter with 'Router is stopping'"""
+    op = h.loop.create_task(h.sched.load_model("A"))
+    stop = h.loop.create_task(h.sched.stop())
+    h.run(asyncio.wait_for(stop, 10.0))
+    with pytest.raises(RuntimeError, match="stopping"):
+        h.run(asyncio.wait_for(op, 5.0))
+    assert not h.world.alive()
+    h.run(h.sched.start())
+
+
+def test_stop_right_after_start_leaves_no_idle_supervisor(h: Harness) -> None:
+    """start()'s idle-supervisor spawn is cancelled by a stop() racing it, so nothing survives"""
+    assert h.run(h.sched.stop()) is True
+    start = h.loop.create_task(h.sched.start())
+    stop = h.loop.create_task(h.sched.stop())
+    h.run(asyncio.wait_for(asyncio.gather(start, stop, return_exceptions=True), 10.0))
+    h.settle()
+    assert not h.world.alive(), [c.kind for c in h.world.alive()]
+    assert h.sched.state.idle is None
+    h.run(h.sched.start())
+
+
+def test_unknown_model_request_fails_without_evicting(h: Harness) -> None:
+    """A request for a model not in config fails with ValueError and plans nothing"""
+    first = h.send("A")
+    h.wait_for(first)
+    bad = h.run(h.sched.add_request({"path": "/v1/chat/completions", "method": "POST", "body": "{}",
+                                     "headers": {}, "is_streaming": False, "model": "Nope"}))
+    h.wait_for(bad)
+    assert isinstance(bad.exception(), ValueError)
+    assert h.sched.state.loaded_models() == {"A"}, "GPU 0's resident must not have been evicted"
 
 
 def test_stop_cancels_a_submitted_load(h: Harness) -> None:

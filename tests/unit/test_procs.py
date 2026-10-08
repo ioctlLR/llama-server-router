@@ -122,6 +122,22 @@ def test_last_error_line_falls_back_to_the_last_line_or_none() -> None:
     run(scenario())
 
 
+def test_wait_returns_on_exit_even_while_a_grandchild_holds_stderr() -> None:
+    """
+    asyncio (3.12+) wakes wait() from process_exited, not from the pipes closing, so a
+    descendant that inherited the piped stderr does not delay exit detection. Pinned
+    because the whole fast-fail path (await_probe) rests on it.
+    """
+    async def scenario() -> None:
+        code = ("import subprocess, sys; "
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)']); sys.exit(7)")
+        group = await spawn(code, SignalMode.LEADER)
+        async with asyncio.timeout(2.0):
+            assert await group.wait() == 7
+
+    run(scenario())
+
+
 def test_process_group_needs_a_mode() -> None:
     """The constructor has no default mode: a caller must say how the child is signalled"""
     with pytest.raises(TypeError):

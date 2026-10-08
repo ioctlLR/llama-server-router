@@ -31,7 +31,7 @@ import asyncio
 import json
 import signal
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, NotRequired, TypedDict
@@ -41,7 +41,7 @@ import httpx
 from config import ModelCfg, RouterConfig
 from procs import Exited, Probed, ProcessGroup, SignalMode, Spawner, await_probe, asyncio_spawner
 from replicas import (IdleSupervisor, LlamaCppReplica, LoadFailure, Placement, Replica, SchedulerState, StrataReplica,
-                      idle_command, llama_command, strata_command)
+                      idle_command, llama_command, strata_command, worker_said)
 from rwlock import GpuLease, GpuLocks
 
 PLAN_RETRIES = 8 # times a load re-plans when the residents it must lock changed while it waited for the lock
@@ -84,6 +84,7 @@ class Pending:
     request_time: float
     port: int | None = None
     gpus: tuple[int, ...] = ()
+    replica: Replica | None = None # the replica the in-flight slot was taken on
 
     @property
     def model(self) -> str | None:
@@ -170,6 +171,7 @@ class Scheduler:
         self._request_lock = asyncio.Lock()
         self._idle_lock = asyncio.Lock()
         self._forwards: dict[asyncio.Future[ForwardResult], asyncio.Task[None]] = {}
+        self._abandoned: set[asyncio.Future[ForwardResult]] = set() # futures whose client left (cancel_request)
         self._running = False
         self._run_task: asyncio.Task[None] | None = None
         self._tg: asyncio.TaskGroup | None = None
@@ -177,8 +179,8 @@ class Scheduler:
 
     # Plumbing
 
-    def _client(self, **kwargs: Any) -> httpx.AsyncClient:
-        """An httpx client over the configured transport (the test seam)."""
+    def client(self, **kwargs: Any) -> httpx.AsyncClient:
+        """An httpx client over the configured transport (the test seam); the router's metadata proxy uses it too."""
         if self._transport is not None:
             kwargs.setdefault("transport", self._transport)
         return httpx.AsyncClient(**kwargs)
@@ -186,21 +188,34 @@ class Scheduler:
     def _model_cfg(self, model_id: str) -> ModelCfg:
         return self.config.LLM.get(model_id) or ModelCfg()
 
-    async def _submit(self, coro: Awaitable[Any]) -> Any:
+    async def _submit(self, coro: Coroutine[Any, Any, Any]) -> Any:
         """
         Runs an operation as a task of the owner's group and waits for it
 
-        The waiter is shielded, so a caller going away does not cancel a load
-        half-way; the group being cancelled (stop()) surfaces as a RuntimeError.
-        Without a running owner (router inactive) the operation runs inline,
-        as load/unload always could.
+        Every child the router spawns must belong to the owner, so an operation
+        on an inactive router starts the owner first instead of running inline,
+        and one arriving while the router stops is refused. The waiter is
+        shielded, so a caller going away does not cancel a load half-way; the
+        group being cancelled (stop()) surfaces as "Router is stopping", also
+        when the runner was cancelled before it ever ran.
         """
+        if self.status is Status.STOPPING:
+            coro.close()
+            raise RuntimeError("Router is stopping")
         if self._tg is None:
-            return await coro
+            await self.start()
+            if self._running:
+                await self._owner_ready.wait()
+        if self._tg is None:
+            coro.close()
+            raise RuntimeError("Router is not running")
         outcome: asyncio.Future[Any] = asyncio.get_event_loop().create_future()
+        started = False
 
         async def runner() -> None:
             # A task of the group must not raise, or the group would cancel the owner.
+            nonlocal started
+            started = True
             try:
                 outcome.set_result(await coro)
             except asyncio.CancelledError:
@@ -210,7 +225,19 @@ class Scheduler:
             except Exception as exc:
                 outcome.set_exception(exc)
 
-        self._tg.create_task(runner())
+        def finished(task: asyncio.Task[None]) -> None:
+            # Cancelled before its first step: the body never ran, so settle the waiter here.
+            if not started:
+                coro.close()
+            if task.cancelled() and not outcome.done():
+                outcome.cancel()
+
+        try:
+            task = self._tg.create_task(runner())
+        except RuntimeError:
+            coro.close()
+            raise RuntimeError("Router is stopping") from None
+        task.add_done_callback(finished)
         try:
             return await asyncio.shield(outcome)
         except asyncio.CancelledError:
@@ -228,10 +255,22 @@ class Scheduler:
         self._running = True
         self._owner_ready.clear()
         self._run_task = asyncio.create_task(self.run(), name="scheduler")
-        await self._owner_ready.wait()
+        # Wait for the owner, or for its end: a stop() racing this start can cancel the owner
+        # before its first step, and then nothing would ever set the ready event.
+        ready = asyncio.ensure_future(self._owner_ready.wait())
+        try:
+            await asyncio.wait({ready, self._run_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ready.cancel()
+        if not self._running or self._tg is None:
+            return
         self.status = Status.IDLE
-        # Nothing is loaded yet, so bring up the idle metadata supervisor.
-        await self._reconcile_idle_supervisor()
+        # Nothing is loaded yet, so bring up the idle metadata supervisor, as a task of the
+        # owner so a stop() racing this start cancels the spawn instead of missing it.
+        try:
+            await self._submit(self._reconcile_idle_supervisor())
+        except RuntimeError as exc:
+            print(f"[ROUTER] idle supervisor not started: {exc}", flush=True)
 
     async def run(self) -> None:
         """The owner task: every forward, load and unload runs in its group."""
@@ -261,12 +300,14 @@ class Scheduler:
                 pass
         self._run_task = None
         self._forwards.clear()
+        async with self._idle_lock:
+            await self._kill_idle_supervisor()
+        results = await asyncio.gather(*[self._kill_replica(port) for port in self.state.ports()],
+                                       return_exceptions=True)
+        # Nothing joins the queue while STOPPING, so this is every request that never dispatched.
         for entry in self._queue:
             if not entry.future.done():
                 entry.future.set_exception(RuntimeError("Router is stopping"))
-        await self._kill_idle_supervisor()
-        results = await asyncio.gather(*[self._kill_replica(port) for port in self.state.ports()],
-                                       return_exceptions=True)
         self.state.clear()
         self._queue.clear()
         self.locks = GpuLocks(self.placement.num_gpus)
@@ -308,7 +349,7 @@ class Scheduler:
 
     # Replica pool
 
-    def _reap_dead(self) -> None:
+    def reap_dead(self) -> None:
         """Drops replicas whose process exited; the model reloads on its next request."""
         for replica in self.state.dead_replicas():
             print(f"[ROUTER] replica on port {replica.port} (model {replica.model}) died, reaping", flush=True)
@@ -342,34 +383,45 @@ class Scheduler:
             return failure
         replica: Replica = (StrataReplica if cfg.is_strata else LlamaCppReplica)(port, model_id, gpus, proc)
         self.state.replicas[port] = replica
+        self.state.reserved.discard(port)
 
         async def healthy() -> bool | None:
             try:
-                async with self._client() as http:
+                async with self.client() as http:
                     resp = await http.get(f"http://0.0.0.0:{port}/health", timeout=2.0)
                 return True if resp.status_code == 200 and resp.json().get("status") == "ok" else None
             except (httpx.HTTPError, ValueError):
                 return None
 
-        match await await_probe(proc, healthy, self.settings.HEALTH_CHECK_INTERVAL, timeout):
-            case Probed():
-                return replica
-            case Exited(code=code):
-                failure = LoadFailure(
-                    f"{model_id} {cmd[0]} on port {port} exited (code {code}) before becoming healthy: "
-                    f"{proc.last_error_line() or 'no error line on its stderr (check the logs)'}",
-                    # Strata loads during startup, so an exit here is the load failing (e.g. OOM).
-                    fatal=cfg.is_strata)
-                print(f"[ROUTER] {failure.reason}; aborting start", flush=True)
-            case _:
-                failure = LoadFailure(f"{model_id} {cmd[0]} on port {port} never became healthy within {timeout}s",
-                                      fatal=False)
-                print(f"[ROUTER] {failure.reason}; killing", flush=True)
-        proc.signal(signal.SIGKILL)
-        await proc.wait()
-        proc.signal(signal.SIGKILL) # sweep whatever a session leader left behind
-        self.state.remove(port)
+        try:
+            match await await_probe(proc, healthy, self.settings.HEALTH_CHECK_INTERVAL, timeout):
+                case Probed():
+                    return replica
+                case Exited(code=code):
+                    failure = LoadFailure(
+                        f"{model_id} {cmd[0]} on port {port} exited (code {code}) before becoming healthy: "
+                        f"{worker_said(proc)}",
+                        # Strata loads during startup, so an exit here is the load failing (e.g. OOM).
+                        fatal=cfg.is_strata)
+                    print(f"[ROUTER] {failure.reason}; aborting start", flush=True)
+                case _:
+                    failure = LoadFailure(f"{model_id} {cmd[0]} on port {port} never became healthy within {timeout}s",
+                                          fatal=False)
+                    print(f"[ROUTER] {failure.reason}; killing", flush=True)
+        except BaseException:
+            # Cancelled (stop, or a sibling spawn failing) mid-probe: the process must not outlive its tracking.
+            await self._discard(replica)
+            raise
+        await self._discard(replica)
         return failure
+
+    async def _discard(self, replica: Replica) -> None:
+        """Kills a replica that never became ready and drops it from the state."""
+        replica.proc.signal(signal.SIGKILL)
+        await asyncio.shield(replica.proc.wait())
+        replica.proc.signal(signal.SIGKILL) # sweep whatever a session leader left behind
+        if self.state.replicas.get(replica.port) is replica:
+            self.state.remove(replica.port)
 
     async def _spawn_replica(self, port: int, model_id: str) -> LoadFailure | None:
         """
@@ -388,7 +440,7 @@ class Scheduler:
                 continue
             replica = started
             # Only the llama.cpp arm has a load step: Strata loaded its one model before going healthy.
-            failure = (await replica.load(self._client, self.settings.LOAD_POLL_INTERVAL, self.settings.LOAD_POLL_TIMEOUT)
+            failure = (await replica.load(self.client, self.settings.LOAD_POLL_INTERVAL, self.settings.LOAD_POLL_TIMEOUT)
                        if isinstance(replica, LlamaCppReplica) else None)
             if failure is None:
                 replica.ready = True
@@ -447,7 +499,7 @@ class Scheduler:
 
     def _plan_load(self, model_id: str) -> LoadPlan:
         """The load plan against the current state (reaped first)."""
-        self._reap_dead()
+        self.reap_dead()
         loaded = self.state.loaded_models()
         have = tuple(self.state.model_ports(model_id))
         evict = self._plan_evictions(model_id, loaded) if model_id not in loaded else set()
@@ -484,11 +536,13 @@ class Scheduler:
             ValueError: If model_id is not configured
             RuntimeError: If no replica could be started
         """
-        if model_id not in self.config.LLM:
-            raise ValueError(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.LLM)}")
         return await self._submit(self._load(model_id))
 
     async def _load(self, model_id: str) -> bool:
+        # Guarded here, not only in load_model: the loop's inline load must not plan (and
+        # evict) for a model that is not configured, whatever handed add_request the request.
+        if model_id not in self.config.LLM:
+            raise ValueError(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.LLM)}")
         plan, lease = await self._lock_for_load(model_id)
         print(f"[ROUTER] initiate loading of model: {model_id} (gpus {list(lease.gpus)})...", flush=True)
         try:
@@ -513,12 +567,17 @@ class Scheduler:
             # 2) spawn missing replicas, one process per replica
             failures: list[LoadFailure] = []
             if plan.needed > 0:
+                # alloc_ports reserves the ports, so a concurrent load on other GPUs cannot be
+                # handed the same ones while these spawns are still in flight.
                 ports = self.state.alloc_ports(plan.needed, self.config.llm_base_port)
 
                 async def spawn(port: int) -> None:
-                    failure = await self._spawn_replica(port, model_id)
-                    if failure is not None:
-                        failures.append(failure)
+                    try:
+                        failure = await self._spawn_replica(port, model_id)
+                        if failure is not None:
+                            failures.append(failure)
+                    finally:
+                        self.state.reserved.discard(port)
 
                 async with asyncio.TaskGroup() as tg:
                     for port in ports:
@@ -572,28 +631,38 @@ class Scheduler:
         cmd = idle_command(self.config.llama_server_executable, port, self.presets_path)
         print(f"[ROUTER] starting idle metadata supervisor at port {port} (no model, no gpu)...", flush=True)
         proc = await ProcessGroup.spawn(cmd, Placement.idle_env(), SignalMode.LEADER, self._spawner)
-        self.state.idle = IdleSupervisor(port, proc)
+        idle = self.state.idle = IdleSupervisor(port, proc)
 
         async def listing() -> bool | None:
             # Served regardless of what is loaded, so it doubles as the readiness probe.
             try:
-                async with self._client() as http:
+                async with self.client() as http:
                     resp = await http.get(f"http://127.0.0.1:{port}/v1/models", timeout=2.0)
                 return True if resp.status_code == 200 else None
             except httpx.HTTPError:
                 return None
 
-        match await await_probe(proc, listing, self.settings.HEALTH_CHECK_INTERVAL, self.settings.HEALTH_CHECK_TIMEOUT):
-            case Probed():
-                print(f"[ROUTER] idle metadata supervisor ready at port {port}", flush=True)
-                return True
-            case Exited(code=code):
-                print(f"[ROUTER] idle supervisor exited (code {code}) before ready", flush=True)
-            case _:
-                print(f"[ROUTER] idle supervisor never became ready within {self.settings.HEALTH_CHECK_TIMEOUT}s; killing", flush=True)
-                proc.signal(signal.SIGKILL)
-                await proc.wait()
-        self.state.idle = None
+        try:
+            if not self._running:
+                raise asyncio.CancelledError() # the router began stopping while we spawned
+            match await await_probe(proc, listing, self.settings.HEALTH_CHECK_INTERVAL, self.settings.HEALTH_CHECK_TIMEOUT):
+                case Probed():
+                    print(f"[ROUTER] idle metadata supervisor ready at port {port}", flush=True)
+                    return True
+                case Exited(code=code):
+                    print(f"[ROUTER] idle supervisor exited (code {code}) before ready", flush=True)
+                case _:
+                    print(f"[ROUTER] idle supervisor never became ready within {self.settings.HEALTH_CHECK_TIMEOUT}s; killing", flush=True)
+        except BaseException:
+            proc.signal(signal.SIGKILL)
+            await asyncio.shield(proc.wait())
+            if self.state.idle is idle:
+                self.state.idle = None
+            raise
+        proc.signal(signal.SIGKILL)
+        await proc.wait()
+        if self.state.idle is idle:
+            self.state.idle = None
         return False
 
     async def _kill_idle_supervisor(self) -> None:
@@ -620,7 +689,7 @@ class Scheduler:
         async with self._idle_lock:
             if not self._running:
                 return
-            self._reap_dead()
+            self.reap_dead()
             try:
                 if self.state.loaded_models():
                     await self._kill_idle_supervisor()
@@ -640,6 +709,10 @@ class Scheduler:
         """
         future: asyncio.Future[ForwardResult] = asyncio.get_event_loop().create_future()
         is_streaming = bool(request.pop("is_streaming", False))
+        if self.status is Status.STOPPING:
+            # Nothing joins the queue mid-stop, or it would be wiped unanswered.
+            future.set_exception(RuntimeError("Router is stopping"))
+            return future
         if not self._running:
             await self.start()
         async with self._request_lock:
@@ -659,6 +732,7 @@ class Scheduler:
         if task is not None:
             if not task.done():
                 print("[ROUTER] client gone, cancelling in-flight request", flush=True)
+                self._abandoned.add(future)
                 task.cancel()
             return
         if any(entry.future is future for entry in self._queue) and self._tg is not None:
@@ -695,7 +769,7 @@ class Scheduler:
                     continue
                 # Clear the wake flag before reading GPU state, so a racing release still re-wakes us.
                 self._wake.clear()
-                self._reap_dead()
+                self.reap_dead()
                 loaded = self.state.loaded_models()
                 head = self._queue[0]
                 head_model = head.model
@@ -726,6 +800,11 @@ class Scheduler:
                     entry = self._queue.pop(0)
                     try:
                         await self._load(entry.model) # type: ignore[arg-type]  (a None model is never blocked)
+                    except asyncio.CancelledError:
+                        # stop() cancelled the owner mid-load: this entry is in neither the queue nor the forwards.
+                        if not entry.future.done():
+                            entry.future.set_exception(RuntimeError("Router is stopping"))
+                        raise
                     except Exception as exc:
                         print(f"[ROUTER] failed to load {entry.model}: {exc}", flush=True)
                         if not entry.future.done():
@@ -750,6 +829,7 @@ class Scheduler:
                     continue
                 # The least-busy replica; a model-less request goes to any live instance.
                 replica = min(candidates, key=lambda r: (r.inflight, r.port))
+                entry.replica = replica
                 entry.port = replica.port
                 # Hold the hosting replica's own GPU pins as a shared reader (every GPU for a
                 # model-less request landing on a replica that is not hosting its model yet).
@@ -765,13 +845,25 @@ class Scheduler:
                 task = self._tg.create_task(self._forward(entry))
             self._forwards[entry.future] = task
 
-    def _release_port(self, port: int) -> None:
-        """Decrements the replica's in-flight count (floored at zero) and re-wakes the loop."""
-        replica = self.state.replicas.get(port)
-        if replica is not None:
-            replica.inflight = max(0, replica.inflight - 1)
+    def _release_slot(self, entry: Pending) -> None:
+        """
+        Gives back the in-flight slot on the replica the request was dispatched to
+
+        By object, not by port: a port is reused after a crash, and a late
+        finishing forward must not decrement whatever replica holds it now.
+        """
+        if entry.replica is not None:
+            entry.replica.inflight = max(0, entry.replica.inflight - 1)
         # A freed GPU may unblock a load the scheduler deferred.
         self._wake.set()
+
+    def _resolve_cancelled(self, entry: Pending) -> None:
+        """A forward cancelled by stop() (not by its own client leaving) still answers its future."""
+        if entry.future in self._abandoned:
+            self._abandoned.discard(entry.future)
+            return
+        if not entry.future.done():
+            entry.future.set_exception(RuntimeError("Router is stopping"))
 
     async def _record(self, data: dict[str, Any] | None, entry: Pending) -> None:
         if not data or self._record_history is None:
@@ -806,7 +898,7 @@ class Scheduler:
         try:
             lease = await self.locks.shared(entry.gpus)
             method, url, content, headers = self._upstream(entry)
-            async with self._client() as http:
+            async with self.client() as http:
                 resp = await http.request(method, url, content=content, headers=headers, timeout=300.0)
             entry.future.set_result(resp)
             try:
@@ -814,13 +906,14 @@ class Scheduler:
             except Exception:
                 last_data = None
         except asyncio.CancelledError:
+            self._resolve_cancelled(entry)
             raise
         except Exception as exc:
             if not entry.future.done():
                 entry.future.set_exception(exc)
         finally:
             self._forwards.pop(entry.future, None)
-            self._release_port(entry.port or 0)
+            self._release_slot(entry)
             if lease is not None:
                 await asyncio.shield(lease.release())
             await self._record(last_data, entry)
@@ -832,7 +925,7 @@ class Scheduler:
         try:
             lease = await self.locks.shared(entry.gpus)
             method, url, content, headers = self._upstream(entry)
-            async with self._client() as http:
+            async with self.client() as http:
                 async with http.stream(method, url, content=content, headers=headers, timeout=300.0) as resp:
                     async for chunk in resp.aiter_bytes():
                         await queue.put(chunk)
@@ -843,13 +936,14 @@ class Scheduler:
                                 except (json.JSONDecodeError, ValueError):
                                     pass
         except asyncio.CancelledError:
+            self._abandoned.discard(entry.future) # the stream's None sentinel is its answer
             raise
         except Exception as exc:
             await queue.put(exc)
         finally:
             self._forwards.pop(entry.future, None)
             queue.put_nowait(None)
-            self._release_port(entry.port or 0)
+            self._release_slot(entry)
             if lease is not None:
                 await asyncio.shield(lease.release())
             await self._record(last_data, entry)

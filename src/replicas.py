@@ -50,7 +50,7 @@ class LoadFailure:
     fatal: bool
 
 
-def _worker_said(proc: ProcessGroup) -> str:
+def worker_said(proc: ProcessGroup) -> str:
     """The worker's own error line, or a pointer to the logs when it wrote none."""
     return proc.last_error_line() or "no error line on its stderr (check the llama-server logs)"
 
@@ -209,7 +209,8 @@ def llama_command(exe: str, port: int, presets_path: str) -> list[str]:
 
 def idle_command(exe: str, port: int, presets_path: str) -> list[str]:
     """The idle metadata supervisor: the bare supervisor that autoloads nothing."""
-    return llama_command(exe, port, presets_path)[:-1] + ["--no-models-autoload", "--metrics"]
+    return [exe, "--host", "0.0.0.0", "--port", str(port), "--models-preset", presets_path,
+            "--no-models-autoload", "--metrics"]
 
 
 def strata_command(cfg: ModelCfg, port: int, mask: str) -> list[str]:
@@ -256,7 +257,8 @@ class LlamaCppReplica:
         Args:
             client (ClientFactory)  : builds the httpx client (the test seam)
             poll_interval (float)   : seconds between /models polls
-            timeout (float)         : LOAD_POLL_TIMEOUT, for the POST and the polling together
+            timeout (float)         : LOAD_POLL_TIMEOUT, applied to the POST and again to the polling
+                                      (so a load may take up to twice this before it is reported stalled)
 
         Returns:
             None once loaded, else the LoadFailure
@@ -287,10 +289,10 @@ class LlamaCppReplica:
                 return None
             case Probed(value=status):
                 return LoadFailure(f"{self.model} worker on port {self.port} failed to load "
-                                   f"(exit_code {status.get('exit_code')}): {_worker_said(self.proc)}", fatal=True)
+                                   f"(exit_code {status.get('exit_code')}): {worker_said(self.proc)}", fatal=True)
             case Exited(code=code):
                 return LoadFailure(f"{self.model} worker on port {self.port} exited (code {code}) during load: "
-                                   f"{_worker_said(self.proc)}", fatal=True)
+                                   f"{worker_said(self.proc)}", fatal=True)
             case _:
                 return LoadFailure(f"timed out after {timeout}s waiting for {self.model} to load on port {self.port}",
                                    fatal=False)
@@ -379,6 +381,7 @@ class SchedulerState:
     """
     placement: Placement
     replicas: dict[int, Replica] = field(default_factory=dict) # port -> replica, from spawn until kill or reap
+    reserved: set[int] = field(default_factory=set) # ports handed to a load whose spawn has not registered yet
     idle: IdleSupervisor | None = None
     times: dict[str, ModelTimes] = field(default_factory=dict)
 
@@ -411,15 +414,23 @@ class SchedulerState:
         return self.replicas.pop(port, None)
 
     def alloc_ports(self, n: int, base_port: int) -> list[int]:
-        """The n lowest ports at or above base_port that no tracked replica holds."""
+        """
+        The n lowest ports at or above base_port that no replica holds and no load has reserved
+
+        The ports are reserved here, at once, because the spawn that will hold
+        them yields before it registers its replica, and a concurrent load on
+        other GPUs must not be handed the same ports in between. The spawner
+        releases a reservation when its replica registers or its spawn fails.
+        """
         ports: list[int] = []
-        used = set(self.replicas)
+        used = set(self.replicas) | self.reserved
         p = base_port
         while len(ports) < n:
             if p not in used:
                 ports.append(p)
                 used.add(p)
             p += 1
+        self.reserved.update(ports)
         return ports
 
     def inflight_on(self, gpu: int) -> int:
@@ -466,5 +477,6 @@ class SchedulerState:
     def clear(self) -> None:
         """Forgets every replica, the idle supervisor and all times (after they were killed)."""
         self.replicas.clear()
+        self.reserved.clear()
         self.idle = None
         self.times.clear()

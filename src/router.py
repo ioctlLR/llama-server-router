@@ -109,13 +109,18 @@ class LLMRouter:
         """port -> model for every replica hosting its model."""
         return self.scheduler.state.instances()
 
+    def has_children(self) -> bool:
+        """True while any replica or the idle supervisor is tracked (whatever the lifecycle status)."""
+        state = self.scheduler.state
+        return bool(state.replicas) or state.idle is not None
+
     def model_ports(self, model_id: str) -> list[int]:
         """The sorted live ports currently serving model_id."""
         return self.scheduler.state.model_ports(model_id)
 
     async def get_loaded_models(self) -> set[str]:
         """The models with at least one live replica, after reaping dead ones."""
-        self.scheduler._reap_dead()
+        self.scheduler.reap_dead()
         return self.scheduler.state.loaded_models()
 
     def gpu_statuses(self) -> dict[int, str]:
@@ -365,7 +370,7 @@ class LLMRouter:
         upstream: dict[str, Any] | None = None
         if port is not None:
             try:
-                async with self.scheduler._client() as client:
+                async with self.scheduler.client() as client:
                     resp = await client.get(f"http://127.0.0.1:{port}/v1/models", timeout=5.0)
                 if resp.status_code == 200:
                     upstream = resp.json()

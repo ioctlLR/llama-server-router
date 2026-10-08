@@ -223,11 +223,32 @@ async def await_probe(proc: ProcessGroup, probe: Callable[[], Awaitable[T | None
         exited.cancel()
 
 
+class _ExitAwareProtocol(asyncio.subprocess.SubprocessStreamProtocol):
+    """
+    The stream protocol plus an event set the moment the process exits
+
+    asyncio's Process.wait() resolves only once every pipe has closed, and a
+    descendant that inherited the piped stderr (a Strata engine under its
+    server) keeps the pipe open after the child itself is gone. Exit detection
+    has to come from process_exited, or a dead child would look alive until
+    its whole tree is.
+    """
+
+    def __init__(self, limit: int, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(limit=limit, loop=loop)
+        self.exited = asyncio.Event()
+
+    def process_exited(self) -> None:
+        super().process_exited()
+        self.exited.set()
+
+
 class AsyncioChild:
     """A real child under asyncio's subprocess support, with its stderr tailed and echoed."""
 
-    def __init__(self, proc: asyncio.subprocess.Process, echo: bool) -> None:
+    def __init__(self, proc: asyncio.subprocess.Process, exited: asyncio.Event, echo: bool) -> None:
         self._proc = proc
+        self._exited = exited
         self._tail: deque[str] = deque(maxlen=STDERR_TAIL)
         self._reader = asyncio.ensure_future(self._read_stderr(echo))
 
@@ -246,28 +267,45 @@ class AsyncioChild:
             self._proc.send_signal(sig)
 
     async def wait(self) -> int:
-        return await self._proc.wait()
+        """Resolves when the process has exited, whether or not its pipes are still held open."""
+        await self._exited.wait()
+        code = self._proc.returncode
+        assert code is not None
+        return code
 
     def stderr_tail(self) -> list[str]:
         return list(self._tail)
 
     async def _read_stderr(self, echo: bool) -> None:
+        """
+        Drains the child's stderr for as long as it is open, keeping the tail and echoing it
+
+        Reads whatever is available (one write per chunk, not per line), and
+        keeps draining even if the echo fails: a reader that stopped would let
+        the pipe fill and block the child mid-generation. The echo is a plain
+        write to the router's own stderr, the same fd the children wrote to
+        directly before their stderr was piped; it blocks only if that fd does.
+        """
         stream = self._proc.stderr
         if stream is None:
             return
+        partial = b""
         while True:
-            try:
-                raw = await stream.readline()
-            except ValueError:
-                # A line past the reader's limit: take what is buffered and move on.
-                raw = await stream.read(65536)
-            if not raw:
-                return
-            line = raw.decode("utf-8", errors="replace")
-            self._tail.append(line.rstrip("\n"))
+            chunk = await stream.read(65536)
+            if not chunk:
+                break
             if echo:
-                sys.stderr.write(line)
-                sys.stderr.flush()
+                try:
+                    sys.stderr.write(chunk.decode("utf-8", errors="replace"))
+                    sys.stderr.flush()
+                except Exception:
+                    echo = False # the router's stderr is gone; keep draining the child
+            lines = (partial + chunk).split(b"\n")
+            partial = lines.pop()
+            for raw in lines:
+                self._tail.append(raw.decode("utf-8", errors="replace"))
+        if partial:
+            self._tail.append(partial.decode("utf-8", errors="replace"))
 
 
 async def asyncio_spawner(cmd: Sequence[str], env: Mapping[str, str], mode: SignalMode) -> Child:
@@ -282,12 +320,15 @@ async def asyncio_spawner(cmd: Sequence[str], env: Mapping[str, str], mode: Sign
     Returns:
         Child: the running process
     """
-    proc = await asyncio.create_subprocess_exec(
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.subprocess_exec(
+        lambda: _ExitAwareProtocol(limit=1 << 20, loop=loop),
         *cmd,
+        stdin=None,
         stdout=None,                     # inherit the router's stdout -> journald / docker logs
         stderr=asyncio.subprocess.PIPE,  # tailed for the error line, echoed to the router's stderr
         env=dict(env),
         start_new_session=mode is SignalMode.SESSION_GROUP,
-        limit=1 << 20,
     )
-    return AsyncioChild(proc, echo=True)
+    proc = asyncio.subprocess.Process(transport, protocol, loop)
+    return AsyncioChild(proc, protocol.exited, echo=True)
