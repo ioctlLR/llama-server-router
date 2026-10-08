@@ -818,22 +818,22 @@ class Scheduler:
                     self.state.touch(entry.model, time.time())
                     candidates = [r for r in self.state.serving_replicas() if r.model == entry.model]
                 else:
-                    candidates = [self.state.replicas[p] for p in self.state.ports()]
+                    # A model-less request goes to any ready replica. Never to one still loading:
+                    # it is not serving yet, and its lease would span GPUs it holds nothing on.
+                    candidates = self.state.serving_replicas()
                 if not candidates:
                     err = RuntimeError(
                         f"no llama-server replica available for model {entry.model!r}"
                         if entry.model is not None else
-                        "no llama-server instance running; specify a model to load one")
+                        "no llama-server instance ready; specify a model to load one")
                     if not entry.future.done():
                         entry.future.set_exception(err)
                     continue
-                # The least-busy replica; a model-less request goes to any live instance.
+                # The least-busy replica, holding its own GPU pins as a shared reader.
                 replica = min(candidates, key=lambda r: (r.inflight, r.port))
                 entry.replica = replica
                 entry.port = replica.port
-                # Hold the hosting replica's own GPU pins as a shared reader (every GPU for a
-                # model-less request landing on a replica that is not hosting its model yet).
-                entry.gpus = replica.gpus if replica.ready else self.placement.all_gpus()
+                entry.gpus = replica.gpus
                 replica.inflight += 1
 
             # Dispatch forwarding as a task of the group, tracked so a dead client can cancel it.
