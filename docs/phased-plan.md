@@ -1,8 +1,8 @@
 # Phased plan: spec-first hardening, then budget scheduling
 
-Status: P0 implemented on `p0-contract-tests`, **not merged** — blocked on the
-Vulkan device-index decision below. Design rationale for the scheduling half is
-in `scheduler-budgets.md`; Ollama endpoints are in `ollama-compat.md`.
+Status: P0 done on `p0-contract-tests` (Vulkan device-index decision resolved:
+explicit map); P1 next on `p1-typed-config`. Design rationale for the scheduling
+half is in `scheduler-budgets.md`; Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
 
@@ -12,7 +12,7 @@ pricing field names, with our fix for float-repr strings) and these docs.
 
 P0 on `p0-contract-tests`, done:
 
-- `pytest tests` runs 33 tests with no GPU (`tests/unit`: pricing, spec drift;
+- `pytest tests` runs 35 tests with no GPU (`tests/unit`: pricing, spec drift;
   `tests/contract`: the real router booted over `tests/fake/llama_server.py`).
   Test deps in `tests/requirements.txt`. This box has no nix: run with
   `/opt/llama-server-router/.venv/bin/python -m pytest tests -m "not gpu"`.
@@ -25,7 +25,7 @@ P0 on `p0-contract-tests`, done:
   `src/openai_spec.py`, drift-checked by `tests/unit/test_openai_spec.py`.
 - README / CLAUDE.md / `examples/config.json` updated.
 
-P0, **blocking the merge**: the `GGML_VK_VISIBLE_DEVICES` commit (`09a81de`) is a
+P0 Vulkan mask: as first committed (`09a81de`), `GGML_VK_VISIBLE_DEVICES` was a
 regression on this box. Measured with the Vulkan `llama-server`
 (`llama.cpp/build-vulkan`) and the 27B at `-c 4096`:
 
@@ -43,21 +43,21 @@ The deployed router (`/opt`, on `main`) is unaffected because it never sets the
 Vulkan mask. Merging the branch as-is would move `Qwen3.8-27B` and
 `Qwen3-Coder-Next` onto the iGPU.
 
-**Open decision (owner: user):**
+**Decided (2026-10-08): explicit map.** `ROUTER.VULKAN_DEVICES` lists router GPU
+index → Vulkan index (`[1]` on this box). The router sets `GGML_VK_VISIBLE_DEVICES`
+only when the map is present; absent, the variable is inherited (today's `main`
+behavior: llama.cpp picks the dGPU). A map missing a pinned GPU is a startup error.
+At startup the router logs `llama-server --list-devices` and each GPU's mapping —
+checked against the real Vulkan binary: `GPU 0 -> Vulkan1 (AMD Radeon AI PRO R9700)`.
+The idle supervisor always gets `""`. Becomes a typed field in P1; derived
+automatically from PCI bus ids in P5 (robust to two identical cards).
 
-- **(a) Explicit map — recommended.** A `ROUTER` setting `VULKAN_DEVICES`, a list
-  mapping router GPU index → Vulkan index (`[1]` on this box). The router sets
-  `GGML_VK_VISIBLE_DEVICES` only when the map is present; absent, behavior is
-  today's (unset, llama.cpp picks the dGPU). The idle supervisor always gets `""`.
-  At startup the router logs the Vulkan device list so a wrong map is visible.
-  Lands in P0 as a fix, then becomes a typed field in P1.
-- **(b) Revert the Vulkan line now**, keep only the idle supervisor's `""`, and
-  design the mapping inside P1's typed config.
-- **Later, either way (P5):** derive the map automatically by matching PCI bus
-  ids across ROCm/sysfs and Vulkan, which is robust to two identical cards where
-  name matching is not.
+The deployed config (`/opt/llama-server-router/configs/config.json`) needs
+`"VULKAN_DEVICES": [1]` in its `ROUTER` section to get the partition when it
+moves to this code; without it, behavior is unchanged from `main`. The map needs
+an entry only for GPUs some model pins, so `[1]` is enough despite `NUM_GPUS: 2`.
 
-Next after the decision: merge P0 into `amd-monitoring-param-tags`, then P1 on
+Next: merge P0 into `amd-monitoring-param-tags`, then P1 on
 `p1-typed-config`. Working pattern so far: the local 180B MoE (~75 tok/s) did P0
 in ~31 min from a tightly scoped prompt; reviewing its output found duplicated
 fixtures, a mislabeled test dir and this hardware regression — so every phase
@@ -446,6 +446,8 @@ Answered:
 
 Decided (2026-10-08):
 
+- **Router GPU index → Vulkan index: explicit `ROUTER.VULKAN_DEVICES` map** (see
+  "Where we are"); automatic PCI-id derivation deferred to P5.
 - **Reserve policy: adopt the engine's rule.** The router passes an explicit
   `--vram-reserve-mib`, reads `vram_free_mib` back from the engine's startup
   `INFO` line, and if free is under the 512 MiB target raises the reserve by
@@ -470,8 +472,6 @@ Decided (2026-10-08):
 
 Still open:
 
-- Router GPU index → Vulkan index: explicit `VULKAN_DEVICES` map or revert and
-  defer to P1 (see "Where we are"). Blocks the P0 merge.
 - Reuse value per model or per model-per-GPU (P4).
 - Cooldown default for `EVICTION_COOLDOWN` (P4, from the thrash test).
 - n-gram table page-cache protection (`mlock` / `vmtouch`) — deferred.

@@ -197,9 +197,18 @@ def main() -> None:
     """Parses llama-server-style flags (ignoring unknowns) and serves the fake app"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--models-preset", default=None)
+    parser.add_argument("--list-devices", action="store_true")
     args, _unknown = parser.parse_known_args()
+    if args.list_devices:
+        # The shape a Vulkan build prints: an iGPU enumerated ahead of the dGPU.
+        print("Available devices:")
+        print("  Vulkan0: Fake iGPU (1024 MiB, 1024 MiB free)")
+        print("  Vulkan1: Fake dGPU (4096 MiB, 4096 MiB free)")
+        return
+    if args.port is None:
+        parser.error("--port is required")
     uvicorn.run(create_app(args.models_preset), host=args.host, port=args.port,
                 log_level="warning")
 

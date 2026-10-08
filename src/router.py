@@ -2,6 +2,7 @@ import asyncio
 import configparser
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -58,6 +59,7 @@ class RouterSettings(TypedDict, total=False):
     QUEUE_HEAD_GRACE: float
     NUM_GPUS: int
     STRICT_OPENAI_MODELS: bool
+    VULKAN_DEVICES: list[int]
 
 
 # Keys carry hyphens, so this TypedDict uses the functional syntax.
@@ -260,6 +262,8 @@ class LLMRouter:
             mid: self._resolve_gpus(mid, mcfg.get("gpus"))
             for mid, mcfg in self.router_config["LLM"].items()
         }
+        # Router GPU index -> Vulkan device index; None leaves GGML_VK_VISIBLE_DEVICES alone.
+        self.VULKAN_DEVICES: list[int] | None = self._resolve_vulkan_map(router_settings.get("VULKAN_DEVICES"))
         self.model_loaded_at: dict[str, float] = {} # model -> ts of last successful load
         self.model_last_used: dict[str, float] = {} # model -> ts of last dispatched request (or load)
         self._context_windows: dict[str, int] | None = None # cached per-model effective context (see model_context_windows)
@@ -479,6 +483,79 @@ class LLMRouter:
             print(f"[ROUTER] {model_id}: no valid gpu ids, defaulting to [0]", flush=True)
             return [0]
         return sorted(ids)
+
+    def _resolve_vulkan_map(self, raw: Any) -> list[int] | None:
+        """
+        Validates ROUTER.VULKAN_DEVICES, the router GPU index -> Vulkan index map
+
+        Vulkan enumerates every device it can see, an iGPU included, so its
+        index for a card need not match the router's (ROCm/NVML) one. Entry i is
+        the Vulkan index of router GPU i. A map that cannot place a pinned GPU is
+        a startup error: guessing would land a model on the wrong device.
+
+        Args:
+            raw (Any): The VULKAN_DEVICES value from the ROUTER section, if any
+
+        Returns:
+            The map, or None when it is not configured
+
+        Raises:
+            ValueError: If the map is not a list of non-negative ints, or misses a pinned GPU
+        """
+        if raw is None:
+            return None
+        if not isinstance(raw, list) or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in raw):
+            raise ValueError(f"ROUTER.VULKAN_DEVICES must be a list of non-negative ints, got {raw!r}")
+        for mid, gpus in self.model_gpus.items():
+            missing = [g for g in gpus if g >= len(raw)]
+            if missing:
+                raise ValueError(f"ROUTER.VULKAN_DEVICES {raw!r} has no entry for GPU(s) {missing} pinned by {mid}")
+        return list(raw)
+
+    def _vulkan_mask(self, gpus: list[int]) -> str | None:
+        """
+        Translates router GPU ids into a GGML_VK_VISIBLE_DEVICES value
+
+        Args:
+            gpus (list[int]): Router GPU ids, as in model_gpus
+
+        Returns:
+            The comma-joined Vulkan indices, or None when no map is configured
+        """
+        if self.VULKAN_DEVICES is None:
+            return None
+        return ",".join(str(self.VULKAN_DEVICES[g]) for g in gpus)
+
+    async def _log_vulkan_devices(self):
+        """
+        Logs the Vulkan devices llama-server sees and where the map sends each GPU
+
+        Best effort: a binary without --list-devices, or one that hangs, only
+        costs the log line. Runs only when VULKAN_DEVICES is set, since that is
+        when a wrong index silently moves a model onto another device.
+        """
+        if self.VULKAN_DEVICES is None:
+            return
+        exe = self.router_config["llama-server-executable"]
+        names: dict[int, str] = {}
+        try:
+            env = dict(os.environ)
+            env.pop("GGML_VK_VISIBLE_DEVICES", None) # list every device, not a masked view
+            proc = await asyncio.create_subprocess_exec(
+                exe, "--list-devices",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            for line in out.decode(errors="replace").splitlines():
+                m = re.match(r"\s*Vulkan(\d+):\s*(.*)", line)
+                if m:
+                    names[int(m.group(1))] = m.group(2).strip()
+        except (OSError, asyncio.TimeoutError) as exc:
+            print(f"[ROUTER] could not list Vulkan devices with {exe!r}: {exc}", flush=True)
+        for vk, name in sorted(names.items()):
+            print(f"[ROUTER] Vulkan{vk}: {name}", flush=True)
+        for gpu, vk in enumerate(self.VULKAN_DEVICES):
+            print(f"[ROUTER] GPU {gpu} -> Vulkan{vk} ({names.get(vk, 'not listed')})", flush=True)
 
     def model_context_windows(self) -> dict[str, int]:
         """
@@ -771,11 +848,13 @@ class LLMRouter:
         Spawns one llama-server on port, isolated to model_id's pinned GPUs
 
         The process is masked to its pinned GPUs via CUDA_VISIBLE_DEVICES (and
-        its HIP/GGML_VK_VISIBLE_DEVICES twins) because ggml reserves a context
-        and buffers on every visible device, even ones
-        the model isn't computing on. Masking keeps that overhead off co-resident
-        models' GPUs, so `gpus` alone drives placement with no `device` preset
-        key, and devices renumber from 0 inside the process. Waits for /health.
+        its HIP twin) because ggml reserves a context and buffers on every
+        visible device, even ones the model isn't computing on. Masking keeps
+        that overhead off co-resident models' GPUs, so `gpus` alone drives
+        placement with no `device` preset key, and devices renumber from 0
+        inside the process. Vulkan numbers devices its own way (an iGPU can be
+        Vulkan0), so GGML_VK_VISIBLE_DEVICES is set only through the
+        VULKAN_DEVICES map, and left as inherited without one. Waits for /health.
 
         Args:
             port (int)      : The port the instance should listen on
@@ -791,10 +870,12 @@ class LLMRouter:
         env = dict(os.environ)
         gpus = self.model_gpus.get(model_id, [0])
         mask = ",".join(str(g) for g in gpus)
-        # Set all three so the mask is backend-agnostic across CUDA, ROCm and Vulkan.
+        # Set both so the mask is backend-agnostic across CUDA and ROCm.
         env["CUDA_VISIBLE_DEVICES"] = mask
         env["HIP_VISIBLE_DEVICES"] = mask
-        env["GGML_VK_VISIBLE_DEVICES"] = mask
+        vk_mask = self._vulkan_mask(gpus)
+        if vk_mask is not None:
+            env["GGML_VK_VISIBLE_DEVICES"] = vk_mask
         if strata:
             # Strata re-sets the device mask itself from --gpu, so hand it the same
             # GPUs. It loads before it listens, so health covers the whole load, and
@@ -997,6 +1078,7 @@ class LLMRouter:
         if self.status not in (Status.INACTIVE, Status.ERROR):
             return
         self.status = Status.STARTING
+        await self._log_vulkan_devices()
         self._running = True
         self._scheduler_task = asyncio.create_task(self._scheduler())
         self.status = Status.IDLE
@@ -1199,7 +1281,7 @@ class LLMRouter:
         env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = "" # no visible GPUs -> pure metadata daemon
         env["HIP_VISIBLE_DEVICES"] = ""
-        env["GGML_VK_VISIBLE_DEVICES"] = ""
+        env["GGML_VK_VISIBLE_DEVICES"] = "" # Vulkan ignores the CUDA/HIP mask; empty hides every device, no map needed
         print(f"[ROUTER] starting idle metadata supervisor at port {port} (no model, no gpu)...", flush=True)
         proc = subprocess.Popen(
             [exe, "--host", "0.0.0.0", "--port", str(port),

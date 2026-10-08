@@ -48,7 +48,7 @@ The rest of `tests/` pins wire shapes with no GPU, no weights and no llama.cpp b
 
 - **`tests/unit/test_openai_spec.py`** checks the Pydantic mirrors in `src/openai_spec.py` against the vendored OpenAI spec (`specs/openai-models.yaml`) — required fields, types, nullability, route response models — so the mirrors cannot drift from the spec.
 - **`tests/unit/test_pricing_report.py`** pins the pricing strings on the wire.
-- **`tests/contract/`** boots the router over the fake binary: `test_models_report_paths.py` (all three `/v1/models` report paths — `models.json` addon overlay, upstream filter, config synthesis — every row complete with OpenAI's four required fields), `test_openai_models_api.py` (`GET /v1/models/{model}`, its OpenAI-shaped 404, `STRICT_OPENAI_MODELS` projection, internal consumers intact), `test_gpu_env_mask.py` (every spawned child gets `CUDA`/`HIP`/`GGML_VK_VISIBLE_DEVICES` set to the same mask: the pinned list for replicas, empty for the idle supervisor), `test_router_contracts.py` (a chat completion loads its model on demand, streams through intact, and a repeat skips the swap).
+- **`tests/contract/`** boots the router over the fake binary: `test_models_report_paths.py` (all three `/v1/models` report paths — `models.json` addon overlay, upstream filter, config synthesis — every row complete with OpenAI's four required fields), `test_openai_models_api.py` (`GET /v1/models/{model}`, its OpenAI-shaped 404, `STRICT_OPENAI_MODELS` projection, internal consumers intact), `test_gpu_env_mask.py` (replicas get `CUDA`/`HIP_VISIBLE_DEVICES` = the pinned list and `GGML_VK_VISIBLE_DEVICES` translated through `VULKAN_DEVICES`, or inherited without it; the idle supervisor gets all three empty; a map missing a pinned GPU fails startup), `test_router_contracts.py` (a chat completion loads its model on demand, streams through intact, and a repeat skips the swap).
 - **`tests/fake/test_fake_llama_server.py`** pins the fake's own behavior, so the stub can't silently drift from llama.cpp's API.
 
 Boot helpers for this tier live in `tests/core/fake_boot.py` — deliberately not a conftest: the GPU tier and the fake tier would collide on `sys.modules` names when collected in one run.
@@ -112,6 +112,8 @@ The `gpus` field on the model's entry (`config.json` `LLM` section, or the `gpus
 2. **Physical placement** — the router spawns each llama-server with `CUDA_VISIBLE_DEVICES` set to that model's `gpus`, so the process only ever touches those devices.
 
 You do **not** set a `device` key in presets.ini. Masking with `CUDA_VISIBLE_DEVICES` (rather than llama.cpp's `--device`) is deliberate: ggml initializes a CUDA context and reserves buffers on _every visible_ device, so a model pinned via `--device` alone still holds hundreds of MB / a couple GB on the GPUs it isn't computing on — enough to OOM a co-resident model on a tight box. Masking keeps that overhead off other models' GPUs. Because the visible devices are renumbered from 0 inside each process, an absolute `device = CUDA2` would not even resolve; omit it. Unpinned models default to GPU 0 (masked to GPU 0), so on multi-GPU hosts they no longer silently shard across all GPUs.
+
+**Vulkan builds.** A Vulkan `llama-server` ignores `CUDA_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES` and selects devices by `GGML_VK_VISIBLE_DEVICES` instead — with its own numbering, which counts an iGPU (on a Ryzen box, `Vulkan0` is the iGPU and the discrete card is `Vulkan1`). So the router sets `GGML_VK_VISIBLE_DEVICES` only through an explicit map, `ROUTER.VULKAN_DEVICES`: entry *i* is the Vulkan index of router GPU *i* (`[1]` for "GPU 0 is Vulkan1"). Without the map the variable is left as inherited and llama.cpp picks its own device (it skips an iGPU when a discrete GPU exists). A map with no entry for a pinned GPU is a startup error. When the map is set, the router logs `llama-server --list-devices` and where each GPU lands at startup, so a wrong index is visible. The idle metadata supervisor always gets an empty Vulkan mask.
 
 ## Usage as a NixOS module
 
@@ -253,7 +255,7 @@ Agents that detect a local server through Ollama's API (Cline's Ollama provider,
 
 `STRICT_OPENAI_MODELS` (in the `ROUTER` section of `config.json`, default off) projects the public listing and the single-model route down to OpenAI's declared fields — `meta`, `pricing`, `context_length` drop out — for clients that validate strictly. Internal consumers (`/api/show`, `/router/models`, `/dash`) always see the full row.
 
-Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), plus the health-check/load/unload timings shown in `examples/config.json`.
+Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), `VULKAN_DEVICES` (optional router GPU → Vulkan index list, see GPU pinning), plus the health-check/load/unload timings shown in `examples/config.json`.
 
 ## Design docs
 
