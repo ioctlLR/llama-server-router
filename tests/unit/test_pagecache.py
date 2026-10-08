@@ -9,7 +9,7 @@ model's files to make a reload cold).
 
 The card spec pins: a fully read file reads resident ~= total; after
 POSIX_FADV_DONTNEED resident drops (strictly less, not zero: the kernel may
-keep some pages, and reclamation here is asynchronous); a directory sums its
+keep some pages); a directory sums its
 files (recursively); missing/unreadable paths are reported in a third
 return value, never raised. model_files: llama.cpp's preset model plus its
 -00001-of-0000N shards and mmproj; Strata's every existing path-valued arg in
@@ -23,6 +23,8 @@ fixture, so these tests fail with ImportError as individual test failures
 import json
 import os
 import re
+import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -32,14 +34,41 @@ from config import load_config
 
 pytestmark = pytest.mark.unit
 
-# The kernel reclaims DONTNEED pages asynchronously, and on this box a file
-# under a few MiB kept every page for seconds while a 32 MiB one dropped in
-# well under a second. The spec's own caveat ("assert <, not == 0: the kernel
-# may keep some") is about steady state; this wait bounds the async part.
-DROP_SIZE = 32 * 1024 * 1024
-DROP_DEADLINE_S = 15.0
+# DONTNEED drops nothing on tmpfs (the pages are the file), and /tmp, where
+# tmp_path lives, is tmpfs on the dev box. On a disk filesystem (btrfs here)
+# 1 MiB and 32 MiB files both read 0 resident right after the call (measured
+# 2026-10-08), so the bound below is slack, not a wait for reclamation.
+DROP_SIZE = 4 * 1024 * 1024
+DROP_DEADLINE_S = 5.0
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+# Gitignored, and on the checkout's own filesystem rather than /tmp.
+DISK_SCRATCH = Path(__file__).resolve().parents[1] / ".pytest_cache"
+
+
+def fs_type(path: Path) -> str:
+    """The filesystem type of the mount holding path (longest mount-point prefix)"""
+    best, kind = "", ""
+    with open("/proc/self/mounts") as mounts:
+        for line in mounts:
+            _, mount, fstype, *_ = line.split()
+            mount = mount.replace("\\040", " ")
+            if (str(path) == mount or str(path).startswith(mount.rstrip("/") + "/")) and len(mount) > len(best):
+                best, kind = mount, fstype
+    return kind
+
+
+@pytest.fixture
+def disk_dir():
+    """A scratch directory on a filesystem whose page cache DONTNEED can drop"""
+    DISK_SCRATCH.mkdir(exist_ok=True)
+    if fs_type(DISK_SCRATCH) in ("tmpfs", "ramfs"):
+        pytest.skip(f"{DISK_SCRATCH} is on {fs_type(DISK_SCRATCH)}: DONTNEED drops nothing there")
+    path = Path(tempfile.mkdtemp(prefix="pagecache-", dir=DISK_SCRATCH))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture
@@ -84,10 +113,11 @@ def test_fully_read_file_reads_resident_as_total(pc, tmp_path: Path) -> None:
     assert missing == []
 
 
-def test_dontneed_drops_residency(pc, tmp_path: Path) -> None:
+def test_dontneed_drops_residency(pc, disk_dir: Path) -> None:
     """POSIX_FADV_DONTNEED evicts the file's pages: resident drops, strictly less than total"""
-    f = tmp_path / "cold.gguf"
+    f = disk_dir / "cold.gguf"
     f.write_bytes(os.urandom(DROP_SIZE))
+    os.sync()  # dirty pages are not dropped
     with open(f, "rb") as fh:
         fh.read()
     resident, total, _ = pc.resident_bytes([f])
@@ -95,7 +125,7 @@ def test_dontneed_drops_residency(pc, tmp_path: Path) -> None:
     fd = os.open(str(f), os.O_RDONLY)
     os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
     os.close(fd)
-    # Reclamation is asynchronous: poll until the pages are gone, with a bound.
+    # Poll briefly rather than assert once, so a slow writeback is not a failure.
     deadline = time.monotonic() + DROP_DEADLINE_S
     while True:
         resident, total, _ = pc.resident_bytes([f])
