@@ -44,11 +44,11 @@ Every request sends the same ~14k token essay from `tests/prompt.txt` and asks f
 
 ### Contract and unit tests (no GPU)
 
-The rest of `tests/` pins wire shapes with no GPU, no weights and no llama.cpp build, by booting the real router against a **fake `llama-server`** (`tests/fake/llama_server.py` — a small FastAPI stub that answers `/health`, `/v1/models`, `/props`, `/slots` and loads models instantly). `tests/pytest.ini` defaults to `-m "not gpu"`, so a bare `pytest tests` runs exactly this tier; `pytest tests -m gpu` runs only the GPU cases.
+The rest of `tests/` pins wire shapes with no GPU, no weights and no llama.cpp build, by booting the real router against a **fake `llama-server`** (`tests/fake/llama_server.py` — a small FastAPI stub that answers `/health`, `/v1/models`, `/props`, `/slots` and loads models instantly). `tests/pytest.ini` defaults to `-m "not gpu"`, so a bare `pytest tests` runs exactly this tier; `pytest tests -m gpu` runs only the GPU cases. Test-only deps are in `tests/requirements.txt` (`pip install -r docker/requirements.txt -r tests/requirements.txt`).
 
 - **`tests/unit/test_openai_spec.py`** checks the Pydantic mirrors in `src/openai_spec.py` against the vendored OpenAI spec (`specs/openai-models.yaml`) — required fields, types, nullability, route response models — so the mirrors cannot drift from the spec.
 - **`tests/unit/test_pricing_report.py`** pins the pricing strings on the wire.
-- **`tests/contract/`** boots the router over the fake binary: `test_models_report_paths.py` (all three `/v1/models` report paths — `models.json` addon overlay, upstream filter, config synthesis — every row complete with OpenAI's four required fields), `test_openai_models_api.py` (`GET /v1/models/{model}`, its OpenAI-shaped 404, `STRICT_OPENAI_MODELS` projection, internal consumers intact), `test_gpu_env_mask.py` (every spawned child gets `CUDA`/`HIP`/`GGML_VK_VISIBLE_DEVICES` set to the same mask: the pinned list for replicas, empty for the idle supervisor), `test_router_contracts.py` (scheduler wire shapes).
+- **`tests/contract/`** boots the router over the fake binary: `test_models_report_paths.py` (all three `/v1/models` report paths — `models.json` addon overlay, upstream filter, config synthesis — every row complete with OpenAI's four required fields), `test_openai_models_api.py` (`GET /v1/models/{model}`, its OpenAI-shaped 404, `STRICT_OPENAI_MODELS` projection, internal consumers intact), `test_gpu_env_mask.py` (every spawned child gets `CUDA`/`HIP`/`GGML_VK_VISIBLE_DEVICES` set to the same mask: the pinned list for replicas, empty for the idle supervisor), `test_router_contracts.py` (a chat completion loads its model on demand, streams through intact, and a repeat skips the swap).
 - **`tests/fake/test_fake_llama_server.py`** pins the fake's own behavior, so the stub can't silently drift from llama.cpp's API.
 
 Boot helpers for this tier live in `tests/core/fake_boot.py` — deliberately not a conftest: the GPU tier and the fake tier would collide on `sys.modules` names when collected in one run.
@@ -261,6 +261,6 @@ Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PE
 | --- | --- | --- |
 | `docs/ollama-compat.md` | Ollama discovery endpoints (phase 1) and the native chat translation (phase 2) | phase 1 implemented |
 | `docs/scheduler-budgets.md` | replacing the `MAX_MODELS_PER_GPU` count cap with VRAM/RAM budgets: memory tiers, how each engine claims VRAM, load ordering, reload cost, eviction policy | design agreed |
-| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | planning |
+| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0 implemented (Vulkan mask unverified on hardware) |
 | `specs/openai-models.yaml` | the vendored OpenAI models API schema; `src/openai_spec.py` mirrors it and `tests/unit/test_openai_spec.py` fails on drift | active |
 
