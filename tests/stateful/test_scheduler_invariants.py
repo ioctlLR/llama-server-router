@@ -39,7 +39,8 @@ from hypothesis import HealthCheck, event, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, consumes, invariant, rule
 
-from core.inproc import (FakeWorld, Snapshot, patched_router_module, snapshot, write_inproc_configs)
+from core.inproc import FakeWorld, Snapshot, snapshot, write_inproc_configs
+from router import LLMRouter
 
 pytestmark = pytest.mark.stateful
 
@@ -82,19 +83,18 @@ class InprocRouter:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.world = FakeWorld()
-        self._patch = patched_router_module(self.world)
-        router_mod = self._patch.__enter__()
         config_path, presets_path = write_inproc_configs(self.work_dir, models, settings_overrides)
-        self.router = router_mod.LLMRouter(str(config_path), str(presets_path))
+        self.router = LLMRouter(str(config_path), str(presets_path),
+                                spawner=self.world.spawn, transport=self.world.transport)
         self.router._history_db_path = str(self.work_dir / "history.db")
         self.reconciled_since_crash = True
-        original = self.router._reconcile_idle_supervisor
+        original = self.router.scheduler._reconcile_idle_supervisor
 
         async def reconcile_and_note() -> None:
             await original()
             self.reconciled_since_crash = True
 
-        self.router._reconcile_idle_supervisor = reconcile_and_note
+        self.router.scheduler._reconcile_idle_supervisor = reconcile_and_note
         self.run(self.router.start())
 
     def run(self, coro: Any) -> Any:
@@ -137,7 +137,6 @@ class InprocRouter:
             if pending:
                 self.run(asyncio.gather(*pending, return_exceptions=True))
             self.loop.close()
-            self._patch.__exit__(None, None, None)
             shutil.rmtree(self.work_dir, ignore_errors=True)
 
 
@@ -222,10 +221,11 @@ def check_invariants(ctx: InprocRouter) -> None:
 
 class SchedulerMachine(RuleBasedStateMachine):
     requests: Bundle[Req] = Bundle("requests")
+    SETTINGS: dict[str, Any] = {}
 
     def __init__(self) -> None:
         super().__init__()
-        self.ctx = InprocRouter()
+        self.ctx = InprocRouter(settings_overrides=self.SETTINGS)
         self.ops: list[asyncio.Task] = []
         self.reqs: list[Req] = []
 
@@ -311,11 +311,19 @@ class SchedulerMachine(RuleBasedStateMachine):
         self.ctx.close(self.reqs)
 
 
-TestSchedulerInvariants = SchedulerMachine.TestCase
-TestSchedulerInvariants.settings = settings(
+class TwoPerGpuMachine(SchedulerMachine):
+    """The same rules with two residents allowed per GPU, so loads and generations overlap on one GPU"""
+    SETTINGS = {"MAX_MODELS_PER_GPU": 2}
+
+
+MACHINE_SETTINGS = settings(
     max_examples=40, stateful_step_count=25, deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
 )
+TestSchedulerInvariants = SchedulerMachine.TestCase
+TestSchedulerInvariants.settings = MACHINE_SETTINGS
+TestTwoPerGpuInvariants = TwoPerGpuMachine.TestCase
+TestTwoPerGpuInvariants.settings = MACHINE_SETTINGS
 
 
 # Explicit sequences the plan names.

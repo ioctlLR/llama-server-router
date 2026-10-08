@@ -1,8 +1,9 @@
 # Phased plan: spec-first hardening, then budget scheduling
 
-Status: P0 and P1 done and merged into `amd-monitoring-param-tags`. P2 next, on
-`p2-state-collapse`. Design rationale for the scheduling half is in
-`scheduler-budgets.md`; Ollama endpoints are in `ollama-compat.md`.
+Status: P0 and P1 done and merged into `amd-monitoring-param-tags`. P2 done on
+`p2-state-collapse` (2026-10-08), pending the GPU-tier run on hardware. P3
+next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
 
@@ -98,7 +99,69 @@ P1 on `p1-typed-config`, done (2026-10-08):
 - The deployed `/opt` config and models.json validate unchanged.
 - An unreadable config file is a `ConfigError` too (review finding), not a traceback.
 
-Next: P2 on `p2-state-collapse`. Working pattern so far: the local 180B MoE (~75 tok/s) did P0
+P2 on `p2-state-collapse`, done (2026-10-08), four commits, one per step:
+
+- Characterization first (`9f6e294`): `tests/core/inproc.py` runs the real
+  `LLMRouter` in one process with spawning and llama-server HTTP faked;
+  `tests/stateful/test_scheduler_invariants.py` is the Hypothesis state machine
+  over requests, cancels, loads, unloads, crashes, held loads/generations and
+  failed loads. It passed against the old scheduler unchanged (40 examples ×
+  25 steps, evictions and crashes reached), so the invariants it checks were
+  already true at `MAX_MODELS_PER_GPU = 1`.
+- The scheduler core is now `src/scheduler.py` + `replicas.py` + `procs.py` +
+  `rwlock.py` behind the same `LLMRouter` interface; `router.py` keeps config,
+  history, the Vulkan log and the report builder. Old code deleted, no flag.
+  `/router`'s `ports`/`instances` and `instance_proxy` read the new accessors.
+- 87 tests pass with no GPU (`python -m pytest tests -m "not gpu"`, ~30 s): the
+  57 from P1 unchanged, plus unit tests for the lock, `ProcessGroup` and the
+  state value, two state machines (one and two residents per GPU), the
+  scheduler driven directly, and a subprocess contract test for the error line.
+
+Exit criteria: all P0/P1 contract tests pass unchanged; the stateful invariants
+hold (no lease without a lock, idle supervisor never a replica, no ports without
+a lease, no GPU left swapping); `load_model`'s re-derive loop is a `LoadPlan`
+precondition check bounded by `PLAN_RETRIES`.
+
+**Live bug found by P2 (fixed by construction, not backported):** the old
+forwarders took the shared GPU lock *outside* their `try`, so a client that
+cancelled while its forward was waiting for a writer (a load holding the GPU
+while the request's model stayed resident) skipped the `finally` and never
+decremented `inflight[port]`. The GPU then read `serving` forever and every
+later load on it was deferred until `QUEUE_FORCE_LOAD_TIMEOUT` (300 s). It
+needs `MAX_MODELS_PER_GPU >= 2` (at 1 the load evicts the model whose port holds
+the count, which pops it), so the deployed `/opt` config is unaffected at the
+default. Reproduced on the old code with the seam; pinned by
+`test_cancel_while_waiting_for_the_gpu_lock_frees_the_slot` and the
+two-per-GPU state machine. Whether to backport a one-line fix to `/opt` is
+open.
+
+Behavior that changed on purpose, none of it a scheduling decision:
+
+- Load failures report the worker's own last stderr line (`failed to load
+  (exit_code 1): srv load_model: error: invalid device: Vulkan1`) instead of
+  "likely CUDA OOM". To do that every child's stderr is now **piped through the
+  router** and echoed to the router's stderr (journald/docker still get every
+  line); stdout stays inherited. A missing executable is "could not be spawned:
+  ...", not "no replica became healthy".
+- `terminate()` returns as soon as the child exits instead of always sleeping
+  the full `GRACEFUL_KILL_TIMEOUT`; a process's exit is noticed at once during
+  a health or load wait, not at the next poll tick.
+- `stop()` cancels a load or unload in flight (the caller gets "Router is
+  stopping") and awaits the forwards it cancelled, instead of leaving them
+  running beside the reset; the idle supervisor is not re-spawned while
+  stopping. `main.py` runs the shutdown whenever the router is not already
+  inactive, so an idle supervisor with nothing loaded is no longer left behind
+  when uvicorn exits without a signal.
+- A cancelled multi-GPU lease acquisition gives back the GPUs it already took.
+- Hardware check still due: the three GPU-tier tests (below), since the
+  stderr pipe, the asyncio subprocess path and the session-group kill are
+  the parts the fake cannot exercise end to end.
+
+```bash
+./run_tests.sh   # or: python -m pytest tests -m gpu -s
+```
+
+Working pattern so far: the local 180B MoE (~75 tok/s) did P0
 in ~31 min from a tightly scoped prompt; reviewing its output found duplicated
 fixtures, a mislabeled test dir and this hardware regression — so every phase
 gets a review pass and, where it touches placement, a real-hardware check.
@@ -126,8 +189,8 @@ gets a review pass and, where it touches placement, a real-hardware check.
 | `/v1/models` is path-dependent | three report paths: `src/router.py:1305` (addon), `:1311` (filter), `:1317` (synthesize). The `:1311` path emits `{"id", "object"}` with no `created` / `owned_by` for a configured model that has no upstream row |
 | No `GET /v1/models/{model}` | required by the OpenAI surface |
 | Three config files, three loaders | `config.json`, `models.json`, presets INI — unknown keys are silently ignored |
-| Invariants live in prose | `CLAUDE.md:70` ("deliberately **out of** `self.processes`"), `src/router.py:589` |
-| Poll loops stand in for timeouts | `_load_into()` `:868`, `_spawn_replica()` `:923` |
+| Invariants live in prose (**fixed in P2**: `SchedulerState`, `IdleSupervisor` as its own type, `ProcessGroup` with a declared `SignalMode`, lease tokens; checked by `tests/stateful/`) | was `CLAUDE.md:70` ("deliberately **out of** `self.processes`"), `src/router.py:589` |
+| Poll loops stand in for timeouts (**fixed in P2**: `procs.await_probe` under `asyncio.timeout`, racing the process's exit) | were `_load_into()` `:868`, `_spawn_replica()` `:923` |
 
 ## P0 — Specs in, contract tests out
 

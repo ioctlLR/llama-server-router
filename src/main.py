@@ -42,7 +42,7 @@ def _print_status(router: LLMRouter):
     api_port = router.config.api_port
     print(f"[main] LLM Router listening on port {api_port}", flush=True)
     print(f"[main] status : {router.status.value}", flush=True)
-    print(f"[main] instances: {sorted(router.processes.keys())}", flush=True)
+    print(f"[main] instances: {router.ports()}", flush=True)
 
 
 async def main():
@@ -118,7 +118,7 @@ async def main():
     except Exception as exc:
         print(f"[main] uvicorn exited with error: {exc}", flush=True)
     finally:
-        if router.processes:
+        if router.status.value not in ("inactive", "error"):
             await _shutdown(router)
 
 

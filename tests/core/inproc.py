@@ -4,14 +4,14 @@ Runs the real LLMRouter in-process with its children and their HTTP faked
 Every llama-server (or Strata server) the router would spawn becomes a FakeChild:
 an in-process copy of tests/fake/llama_server.py's FastAPI app on the port the
 router asked for, reached through an httpx transport keyed by port, with a pid,
-an exit code, a signal mask and a stderr tail the router can read back. The
+an exit code, a signal log and a stderr tail the router can read back. The
 world records how each child was spawned (command, env, session flag) and lets a
 test crash a child, hold a load or a generation open, or make a load fail, so
 the scheduler's load / evict / crash / cancel paths run in milliseconds with no
 sockets and no GPU.
 
-The seam is the router's spawn, kill and HTTP primitives, patched where it
-reads them; the scheduler's logic is untouched.
+The seam is the two primitives the scheduler takes at construction: its
+procs.Spawner (FakeWorld.spawn) and its httpx transport (FakeWorld.transport).
 """
 
 from __future__ import annotations
@@ -19,17 +19,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
-import signal
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import httpx
 from fastapi import FastAPI
 
 from llama_server import create_app
+from procs import SignalMode
 
 FAKE_LLAMA_SERVER = "/fake/bin/llama-server"
 FAKE_VENV = "/fake/venv"
@@ -111,7 +109,7 @@ def _flag(cmd: list[str], name: str) -> str | None:
 @dataclass
 class FakeChild:
     """
-    One spawned child: its app, how it was spawned, and whether it still runs
+    One spawned child, as procs.Child: its app, how it was spawned, whether it still runs
 
     kind is "llama" (a replica supervisor), "idle" (the metadata supervisor) or
     "strata". model is known at spawn for strata, and from the first
@@ -134,18 +132,12 @@ class FakeChild:
     def alive(self) -> bool:
         return self.returncode is None
 
-    def poll(self) -> int | None:
-        return self.returncode
-
-    def wait(self, timeout: float | None = None) -> int | None:
-        return self.returncode
-
-    def send_signal(self, sig: int, *, group: bool | None = None) -> None:
+    def send_signal(self, sig: int, *, group: bool) -> None:
         """
         A signal ends the child at once (like a llama-server with nothing to flush)
 
-        group=True is the ProcessGroup path (os.killpg): only a child spawned in
-        its own session may be signalled that way.
+        group=True is os.killpg: only a child spawned in its own session may be
+        signalled that way; a dead child raises ProcessLookupError like the OS.
         """
         if group:
             assert self.session, f"killpg({self.pid}) on a child spawned without start_new_session"
@@ -154,22 +146,13 @@ class FakeChild:
         self.signals.append(sig)
         self._exit(-int(sig))
 
-    async def await_exit(self) -> int:
-        """The Child protocol's wait(): resolves once the child has exited"""
+    async def wait(self) -> int:
         await self.exited.wait()
         assert self.returncode is not None
         return self.returncode
 
     def stderr_tail(self) -> list[str]:
         return list(self.stderr)
-
-    def terminate(self) -> None:
-        if self.returncode is None:
-            self.send_signal(signal.SIGTERM)
-
-    def kill(self) -> None:
-        if self.returncode is None:
-            self.send_signal(signal.SIGKILL)
 
     def crash(self, code: int = 137) -> None:
         """The child dies on its own (OOM-killed, segfault): the router finds out by polling"""
@@ -185,10 +168,10 @@ class FakeWorld:
     """
     The process table and network the faked router lives in
 
-    popen / killpg replace the router's subprocess.Popen / os.killpg; transport
-    is the httpx transport that reaches the children. load_gates, chat_gates and
-    fail_loads are shared by every child's app, so holding model M's load holds
-    it on whichever replica the router loads it into.
+    spawn is the procs.Spawner, transport the httpx transport that reaches the
+    children. load_gates, chat_gates and fail_loads are shared by every child's
+    app, so holding model M's load holds it on whichever replica the router
+    loads it into.
     """
 
     def __init__(self) -> None:
@@ -207,19 +190,16 @@ class FakeWorld:
     def alive(self) -> list[FakeChild]:
         return [c for c in self.children.values() if c.alive]
 
-    async def spawn(self, cmd: list[str], env: dict[str, str], mode: Any) -> _ChildHandle:
-        """The procs.Spawner for the new scheduler: a FakeChild behind the Child protocol"""
-        child = self.popen(cmd, env, start_new_session=(mode.value == "session-group"))
-        if child.model is not None and child.model in self.die_on_spawn:
-            code, line = self.die_on_spawn.pop(child.model)
-            child.stderr.append(line)
-            child.crash(code)
-        return _ChildHandle(child)
+    def strata_child_for(self, model: str) -> FakeChild | None:
+        """The live Strata child hosting model, if any"""
+        for child in self.alive():
+            if child.kind == "strata" and child.model == model:
+                return child
+        return None
 
-    def popen(self, cmd: list[str], env: dict[str, str] | None = None,
-              start_new_session: bool = False, **_: Any) -> FakeChild:
+    async def spawn(self, cmd: list[str], env: dict[str, str], mode: SignalMode) -> FakeChild:
         """
-        Spawns a fake child for the command the router built
+        The procs.Spawner: a fake child for the command the router built
 
         Raises:
             AssertionError: If a live child already holds the requested port
@@ -227,7 +207,7 @@ class FakeWorld:
         port = int(_flag(cmd, "--port") or 0)
         holder = self.by_port.get(port)
         assert holder is None or not holder.alive, f"port {port} already held by live pid {holder.pid}"
-        env = dict(env or {})
+        env = dict(env)
         model: str | None = None
         if _flag(cmd, "--engine") == "strata":
             kind = "strata"
@@ -244,38 +224,24 @@ class FakeWorld:
         pid = self._next_pid
         self._next_pid += 1
         child = FakeChild(pid=pid, port=port, kind=kind, cmd=list(cmd), env=env,
-                          session=start_new_session, app=app, model=model)
+                          session=mode is SignalMode.SESSION_GROUP, app=app, model=model)
         app.state.log = child.stderr.append
         self.children[pid] = child
         self.by_port[port] = child
+        if model is not None and model in self.die_on_spawn:
+            code, line = self.die_on_spawn.pop(model)
+            child.stderr.append(line)
+            child.crash(code)
         return child
-
-    def strata_child_for(self, model: str) -> FakeChild | None:
-        """The live Strata child hosting model, if any"""
-        for child in self.alive():
-            if child.kind == "strata" and child.model == model:
-                return child
-        return None
-
-    def killpg(self, pid: int, sig: int) -> None:
-        """
-        os.killpg for the fake table: only a session leader may be signalled as a group
-
-        Raises:
-            AssertionError: If the router signals a group for a child it did not spawn in its own session
-            ProcessLookupError: If no live child has that pid
-        """
-        child = self.children.get(pid)
-        if child is None or not child.alive:
-            raise ProcessLookupError(pid)
-        assert child.session, f"killpg({pid}) on a child spawned without start_new_session"
-        child.send_signal(sig)
 
     # injection
 
+    # A gate present in the dict is always closed (release pops it), so a second hold must
+    # keep the Event a pending load or generation is already waiting on, not replace it.
+
     def hold_load(self, model: str) -> None:
         """Keeps model 'loading' on any replica until release_load"""
-        self.load_gates[model] = asyncio.Event()
+        self.load_gates.setdefault(model, asyncio.Event())
 
     def release_load(self, model: str) -> None:
         gate = self.load_gates.pop(model, None)
@@ -284,7 +250,7 @@ class FakeWorld:
 
     def hold_chat(self, model: str) -> None:
         """Keeps every completion for model pending until release_chat"""
-        self.chat_gates[model] = asyncio.Event()
+        self.chat_gates.setdefault(model, asyncio.Event())
 
     def release_chat(self, model: str) -> None:
         gate = self.chat_gates.pop(model, None)
@@ -297,30 +263,6 @@ class FakeWorld:
         for model in list(self.chat_gates):
             self.release_chat(model)
         self.fail_loads.clear()
-
-
-class _ChildHandle:
-    """A FakeChild as procs.Child: the same object, with the protocol's async wait()"""
-
-    def __init__(self, child: FakeChild) -> None:
-        self.child = child
-
-    @property
-    def pid(self) -> int:
-        return self.child.pid
-
-    @property
-    def returncode(self) -> int | None:
-        return self.child.returncode
-
-    def send_signal(self, sig: int, *, group: bool) -> None:
-        self.child.send_signal(sig, group=group)
-
-    async def wait(self) -> int:
-        return await self.child.await_exit()
-
-    def stderr_tail(self) -> list[str]:
-        return self.child.stderr_tail()
 
 
 class PortTransport(httpx.AsyncBaseTransport):
@@ -354,39 +296,7 @@ class PortTransport(httpx.AsyncBaseTransport):
                 app_call.cancel()
 
 
-class _Shadow:
-    """A module stand-in: the overrides, else the real module's attribute"""
-
-    def __init__(self, real: Any, **overrides: Any) -> None:
-        self._real = real
-        self.__dict__.update(overrides)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._real, name)
-
-
-@contextlib.contextmanager
-def patched_router_module(world: FakeWorld) -> Iterator[Any]:
-    """
-    Points src/router.py's spawn, kill and HTTP primitives at the fake world
-
-    Yields:
-        The router module, patched for the duration of the block
-    """
-    import router as router_mod
-
-    saved = {name: getattr(router_mod, name) for name in ("subprocess", "os", "httpx")}
-    router_mod.subprocess = _Shadow(subprocess, Popen=world.popen)
-    router_mod.os = _Shadow(os, killpg=world.killpg)
-    router_mod.httpx = _Shadow(httpx, AsyncClient=lambda **kw: httpx.AsyncClient(transport=world.transport, **kw))
-    try:
-        yield router_mod
-    finally:
-        for name, value in saved.items():
-            setattr(router_mod, name, value)
-
-
-# What the invariants read. Built from the router's own state by snapshot().
+# What the invariants read. Built from the router's own inspect().
 
 @dataclass(frozen=True)
 class GpuView:
@@ -427,24 +337,25 @@ def snapshot(router: Any) -> Snapshot:
     Returns:
         Snapshot: per-GPU lock and swap state, per-port replica state, the idle supervisor, the queue
     """
+    view = router.inspect()
+    statuses = router.gpu_statuses()
     gpus = {
-        g: GpuView(readers=lock._readers, writer=lock._writer, swapping=g in router._swapping_gpus)
-        for g, lock in router._gpu_locks.items()
+        g: GpuView(readers=v["readers"], writer=v["writer"], swapping=statuses.get(g) == "swapping")
+        for g, v in view["gpus"].items()
     }
     replicas = {
-        port: ReplicaView(port=port, pid=proc.pid, model=router.port_model.get(port),
-                          inflight=router.inflight.get(port, 0), alive=proc.poll() is None)
-        for port, proc in router.processes.items()
+        port: ReplicaView(port=port, pid=r["pid"], model=r["model"] if r["ready"] else None,
+                          inflight=r["inflight"], alive=r["alive"])
+        for port, r in view["replicas"].items()
     }
-    idle = router._idle_proc
     return Snapshot(
         gpus=gpus,
         replicas=replicas,
-        idle_port=router._idle_port,
-        idle_pid=idle.pid if idle is not None else None,
-        idle_alive=idle is not None and idle.poll() is None,
-        queued=len(router.requests),
-        forwarding=len(router.request_tasks),
-        status=router.status.value,
-        running=router._running,
+        idle_port=view["idle"]["port"],
+        idle_pid=view["idle"]["pid"],
+        idle_alive=view["idle"]["alive"],
+        queued=view["queued"],
+        forwarding=view["forwarding"],
+        status=view["status"],
+        running=view["running"],
     )

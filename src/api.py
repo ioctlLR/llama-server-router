@@ -126,8 +126,8 @@ async def router_status():
     return {
         "status": r.overall_status().value,
         "gpu_status": {str(g): s for g, s in r.gpu_statuses().items()},
-        "ports": sorted(r.processes.keys()),
-        "instances": {str(p): m for p, m in sorted(r.port_model.items())},
+        "ports": r.ports(),
+        "instances": {str(p): m for p, m in sorted(r.instances().items())},
         "num_gpus": r.num_gpus,
         "max_models_per_gpu": r.MAX_MODELS_PER_GPU,
         "eviction_policy": r.EVICTION_POLICY,
@@ -340,7 +340,7 @@ async def instance_proxy(port: int, path: str, request: Request):
         HTTPException: 404 if no live instance owns that port, 502 if it is unreachable
     """
     r = get_router()
-    if port not in r.processes:
+    if port not in r.ports():
         raise HTTPException(status_code=404, detail=f"No live instance on port {port}")
 
     url = f"http://127.0.0.1:{port}/{path}"
