@@ -282,3 +282,58 @@ def test_stop_cancels_a_submitted_load(h: Harness) -> None:
         h.run(asyncio.wait_for(op, 5.0))
     assert not h.world.alive()
     h.run(h.sched.start()) # the fixture's close() stops it again
+
+
+def send_modelless(h: Harness) -> asyncio.Future:
+    """A chat completion whose body names no model"""
+    body = {"messages": [{"role": "user", "content": "ping"}], "stream": False}
+    return h.run(h.sched.add_request({
+        "path": "/v1/chat/completions", "method": "POST", "body": json.dumps(body),
+        "headers": {"content-type": "application/json"}, "is_streaming": False,
+    }))
+
+
+def test_modelless_request_during_a_load_takes_no_reader(h: Harness) -> None:
+    """
+    With only a loading replica tracked, a request naming no model has nowhere ready to go.
+    It used to be sent to the loading replica holding a shared lease on every GPU: GPU 0's
+    reader with nothing in flight there, and GPU 1's waiting on the load's writer, so any
+    load or unload on GPU 0 waited out an unrelated load. Found by the two-per-GPU machine.
+    """
+    h.world.hold_load("C")
+    op = h.loop.create_task(h.sched.load_model("C"))
+    h.settle()
+    assert h.sched.inspect()["gpus"][1]["writer"]
+    fut = send_modelless(h)
+    h.settle()
+    view = h.sched.inspect()
+    assert fut.done() and "specify a model" in str(fut.exception())
+    assert view["gpus"][0]["readers"] == 0 and view["gpus"][1]["readers"] == 0
+    assert all(r["inflight"] == 0 for r in view["replicas"].values())
+    h.world.release_load("C")
+    h.run(asyncio.wait_for(op, 10.0))
+    assert h.sched.state.loaded_models() == {"C"}
+
+
+def test_modelless_request_goes_to_a_ready_replica_on_its_own_gpus(h: Harness) -> None:
+    """
+    A request naming no model is served by a ready replica and leases only its GPUs. A's
+    load is held so its replica takes the lower port; the old pick (least busy, then lowest
+    port, ready or not) chose it and waited on GPU 0's writer until A finished loading.
+    """
+    h.world.hold_load("A")
+    op = h.loop.create_task(h.sched.load_model("A"))
+    h.settle()
+    assert h.run(h.sched.load_model("C")) is True
+    view = h.sched.inspect()
+    port_a = next(p for p, r in view["replicas"].items() if r["model"] in (None, "A"))
+    port_c = next(p for p, r in view["replicas"].items() if r["model"] == "C")
+    assert port_a < port_c and view["gpus"][0]["writer"]
+    fut = send_modelless(h)
+    h.wait_for(fut, timeout=5.0)
+    assert fut.done() and fut.exception() is None, "served while A is still loading"
+    assert h.world.by_port[port_c].kind != "idle"
+    view = h.sched.inspect()
+    assert view["gpus"][0]["readers"] == 0 and view["gpus"][1]["readers"] == 0
+    h.world.release_load("A")
+    h.run(asyncio.wait_for(op, 10.0))

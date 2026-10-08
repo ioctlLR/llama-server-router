@@ -239,6 +239,18 @@ local models see little organic traffic and a calendar week would prove nothing.
    second shutdown beside the `finally`'s, then `loop.stop()`. Cleanup still
    finished, so only the exit status showed it. Fixed in `fc54a22`, pinned by
    `tests/contract/test_shutdown.py`.
+
+   **Found by the first P3 session's test run (2026-10-08): a model-less request
+   leased GPUs it was not using.** A request naming no model went to any tracked
+   replica, a loading one included, and for a replica not yet ready took a shared
+   lease on every GPU: a reader on GPU 0 with nothing in flight there (the
+   documented invariant), waiting on GPU 1's load, so loads and unloads on GPU 0
+   waited out an unrelated load, and the request itself went to a replica that
+   was not listening. Pre-P2 behavior carried over; Hypothesis reached it on the
+   two-per-GPU machine once, then replayed it from its example database on every
+   run. Now a model-less request goes only to a ready replica and leases that
+   replica's GPUs, or fails with "specify a model". Pinned by the two
+   `test_modelless_request_*` cases in `tests/stateful/test_scheduler_ops.py`.
 3. **P3 and P3.5 are built by the local models** (Hermes on `/opt`) while this
    project is otherwise finished with Claude. That is the real traffic for the
    P2 soak, and the review pass on their output stays as in P0 ("Working
