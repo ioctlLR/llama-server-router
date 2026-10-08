@@ -1,8 +1,9 @@
 # Phased plan: spec-first hardening, then budget scheduling
 
-Status: P0 and P1 done and merged into `amd-monitoring-param-tags`. P2 done on
-`p2-state-collapse` (2026-10-08), pending the GPU-tier run on hardware. P3
-next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+Status: P0, P1 and P2 done and merged into `amd-monitoring-param-tags`
+(2026-10-08), deployed to `/opt` and soak-exercised (see "Rollout from P2").
+P3 + P3.5 next, built by the local models on `p3-footprint`
+(`p3-local-build.md`). Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
@@ -16,8 +17,10 @@ P0 on `p0-contract-tests`, done:
 
 - `pytest tests` ran 35 tests with no GPU at the end of P0 (`tests/unit`: pricing, spec drift;
   `tests/contract`: the real router booted over `tests/fake/llama_server.py`).
-  Test deps in `tests/requirements.txt`. This box has no nix: run with
-  `/opt/llama-server-router/.venv/bin/python -m pytest tests -m "not gpu"`.
+  Test deps in `tests/requirements.txt`. This box has no nix: run with the
+  repo's own `.venv` (runtime + test deps, created 2026-10-08),
+  `.venv/bin/python -m pytest tests -m "not gpu"`. Not `/opt`'s venv: that is
+  production's, and new dependencies are installed there only at deploy.
 - One `/v1/models` builder (`api_addon.build_models_report`) for all three
   paths; every row carries `id`/`object`/`created`/`owned_by`, and a row with no
   id raises instead of going out blank.
@@ -61,7 +64,8 @@ request: card1 (R9700) went 57 MiB → 30.6 GiB, card2 (iGPU) stayed at 1.6 GiB
 `CUDA/HIP_VISIBLE_DEVICES=0`, `GGML_VK_VISIBLE_DEVICES=1`. Unload returned card1
 to 57 MiB.
 
-**Deploying this code to `/opt` takes two edits, together:**
+**Deploying this code to `/opt` takes two edits, together** (both done at the
+P2 deploy, 2026-10-08; `dev = Vulkan1` is commented out rather than deleted):
 
 1. `"VULKAN_DEVICES": [1]` in `config.json`'s `ROUTER` section. Without it,
    behavior is unchanged from `main`. The map needs entries only for GPUs some
@@ -132,8 +136,7 @@ needs `MAX_MODELS_PER_GPU >= 2` (at 1 the load evicts the model whose port holds
 the count, which pops it), so the deployed `/opt` config is unaffected at the
 default. Reproduced on the old code with the seam; pinned by
 `test_cancel_while_waiting_for_the_gpu_lock_frees_the_slot` and the
-two-per-GPU state machine. Whether to backport a one-line fix to `/opt` is
-open.
+two-per-GPU state machine. No backport: `/opt` now runs P2 itself.
 
 Behavior that changed on purpose, none of it a scheduling decision:
 
@@ -200,6 +203,59 @@ in ~31 min from a tightly scoped prompt; reviewing its output found duplicated
 fixtures, a mislabeled test dir and this hardware regression — so every phase
 gets a review pass and, where it touches placement, a real-hardware check.
 
+## Rollout from P2 (decided 2026-10-08)
+
+Soak is gated on events, not days: this project is finished with Claude, so the
+local models see little organic traffic and a calendar week would prove nothing.
+
+1. **Deploy P2 to `/opt`. Done 2026-10-08.** Backup:
+   `~/backups/llama-server-router-opt-2026-10-08.tar.gz` (tree minus `.venv`,
+   with `configs/` and `webui/history.db`). `/opt`'s uncommitted `src/` edits
+   all matched commits already in `amd-monitoring-param-tags`, so nothing
+   existed only there. `/opt` is now a git checkout of
+   `amd-monitoring-param-tags` tracking the remote `dev` (this repo), with the
+   two config edits from "Where we are". `configs/` and `webui/` are gitignored,
+   so checkouts never touch them. The router is started by hand with `run.sh`
+   (no systemd unit). **Deploying** from now on: merge into
+   `amd-monitoring-param-tags` here, `git -C /opt/llama-server-router pull`,
+   install any new dependency into `/opt`'s venv, restart, run
+   `scripts/soak-exercise.py`. Rollback: `git checkout` the previous commit in
+   `/opt`, or the tarball.
+2. **Synthetic exercise: passed 2026-10-08**, now `scripts/soak-exercise.py`.
+   Every check passed:
+
+   | Path | Result |
+   |---|---|
+   | Swaps 27B → Coder-Next → Flash-Next → 27B | 200 each; one model resident, idle supervisor gone while one is. Request time including load: 27B 8-9 s (Vulkan), Coder-Next 19-20 s (ROCm), Flash-Next 18-23 s (Strata). Warm page cache, first data points for P3.5 |
+   | Client drops mid-stream | GPU `idle` within 0.02 s; llama.cpp logged the slot released at `n_tokens = 88` (20 chunks read), not after the 3000 asked for. It notices on its next write, so a `/slots` read the same instant can still say processing |
+   | Unload under 4 pollers on `/instance/{port}/props` | 1.2 s over 322 polls; idle supervisor back |
+   | `kill -9` llama.cpp leader (Coder-Next) | its worker died with it, VRAM back to 57 MiB at once; next request reloaded in 20.5 s |
+   | `kill -9` Strata leader (Flash-Next) | the engine child died too (no orphan holding VRAM); reloaded in 17.8 s |
+   | SIGTERM | exited in 2.8 s, no engine process, card at 57 MiB; 347 worker log lines in the router's output |
+
+   **Found by it: SIGTERM exited 1** (`RuntimeError: Event loop stopped before
+   Future completed`, stop run three times). Also on upstream `main`: uvicorn
+   re-raises the signal after `serve()` returns, and `main.py`'s handler ran a
+   second shutdown beside the `finally`'s, then `loop.stop()`. Cleanup still
+   finished, so only the exit status showed it. Fixed in `fc54a22`, pinned by
+   `tests/contract/test_shutdown.py`.
+3. **P3 and P3.5 are built by the local models** (Hermes on `/opt`) while this
+   project is otherwise finished with Claude. That is the real traffic for the
+   P2 soak, and the review pass on their output stays as in P0 ("Working
+   pattern so far"). Work breakdown, model roles, guardrails and the session
+   launcher: `p3-local-build.md`.
+4. **Deploy in steps as the build reaches them** (`p3-local-build.md`, Order):
+   the recorders first, so the rest of the build's swaps are data; then the
+   ledger and sampler; then the rest. Each deploy only while P2 has shown no
+   GPU stuck in `serving`/`swapping` and no stray process, and each followed by
+   `scripts/soak-exercise.py`. Run the one-shot hardware exit
+   criteria first (Strata nonzero VRAM, KV dense + hybrid, n-gram as mapped,
+   Strata sizing line parses), then collect.
+5. **Collection is a sample count, not a week**: each model loaded repeatedly at
+   varied context fill (`scripts/benchmark-prompt-cache.py` drives this), warm
+   and forced-cold reloads for P3.5, plus whatever the local-model work adds.
+6. Document projected vs measured and the reload table, then P4.
+
 ## Decisions
 
 | Decision | Why |
@@ -211,6 +267,8 @@ gets a review pass and, where it touches placement, a real-hardware check.
 | **Unrepresentable over documented** | An invariant in a comment is a bug with a due date. |
 | **Fork in place, no new project** | This is our fork now (Strata backend, Ollama compat); upstream `origin/main` is merged when it moves, `origin/beta` is not tracked (its `cancel_stream` is superseded by `cancel_request`). P2 rewrites the scheduler core behind the `LLMRouter` interface, not the project. |
 | **Nix is out of scope** | The NixOS module is not maintained on this fork. Nix-only defects are listed for the record and not fixed by this plan. |
+| **Soak is gated on events, not days** | With the project otherwise finished on Claude the local models see little organic traffic, so a calendar week proves nothing; P3's "week of real traffic" is read as a load count per model (see "Rollout from P2"). |
+| **The local models build P3 and P3.5** | Their sessions are the soak traffic and, once the recorders land, the first data. Every card is test → implement → review → fix across different models (`p3-local-build.md`); deploys and hardware steps stay with Andrew or Claude. |
 | **Target box is AMD + Vulkan llama.cpp** | Every measurement and placement mechanism must work on amdgpu with a Vulkan `llama-server` and a HIP Strata. NVML is the fallback for NVIDIA, not the primary path. |
 
 ## Defects this plan exists to fix
@@ -561,7 +619,14 @@ Answered:
   `llama-fit-params` runs it standalone. The estimator stays primary for admission
   — the oracle answers *what fits in this much free VRAM*, not *does the model I
   want fit at the parameters I want* — but P3 must diff against it before the
-  estimator is trusted as the primary path.
+  estimator is trusted as the primary path. **Seen 2026-10-08: the
+  supervisor's own fit pass never runs on this box.** Every preset sets
+  `ngl = 99`, and each worker logs `common_fit_params: failed to fit params to
+  free device memory: n_gpu_layers already set by user to 99, abort`, so no
+  `llama_params_fit:` projection reaches the router's log; the diff has to run
+  `llama-fit-params` standalone. Nor do the workers print their KV or compute
+  buffer sizes at the default verbosity, so the estimator is checked against
+  measured fdinfo, not llama.cpp's own figures.
 - **The extras stay.** `context_length` is not decoration:
   `src/ollama_compat.py:139-147` derives `model_info["<arch>.context_length"]`
   for `/api/show` straight off the `/v1/models` row, and the dashboard reads the
