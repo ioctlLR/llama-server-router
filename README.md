@@ -234,3 +234,12 @@ Agents that detect a local server through Ollama's API (Cline's Ollama provider,
 | `POST /api/show`    | `model_info.<arch>.context_length` (same value as `/v1/models`) and `capabilities` (`tools`, plus `thinking`/`vision` when known) |
 
 Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), plus the health-check/load/unload timings shown in `examples/config.json`.
+
+## Design docs
+
+| Doc | Covers | Status |
+| --- | --- | --- |
+| `docs/ollama-compat.md` | Ollama discovery endpoints (phase 1) and the native chat translation (phase 2) | phase 1 implemented |
+| `docs/scheduler-budgets.md` | replacing the `MAX_MODELS_PER_GPU` count cap with VRAM/RAM budgets: memory tiers, how each engine claims VRAM, load ordering, reload cost, eviction policy | design agreed |
+| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | planning |
+
