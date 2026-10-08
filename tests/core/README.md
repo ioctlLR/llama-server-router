@@ -9,8 +9,11 @@ session scoped router plus the preflight that refuses a busy card.
 
 ```
 core/
-├── harness.py    config generation, RouterProcess, stream timing, the slot probe
-└── conftest.py   the cfg, preflight and router fixtures, re-exported by ../conftest.py
+├── harness.py     config generation, RouterProcess, stream timing, the slot probe
+├── fake_boot.py   the fake-tier boot helpers (boot_router, fake_cfg) — not a
+│                  conftest: the GPU tier and the fake tier collide on
+│                  sys.modules names when collected in one run
+└── conftest.py    the cfg, preflight and router fixtures, re-exported by ../conftest.py
 ```
 
 Nothing here imports `src`, so a case only ever sees the router's HTTP surface.

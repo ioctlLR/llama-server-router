@@ -15,12 +15,17 @@ scheduler cannot hide behind short requests.
 
 ```
 tests/
+├── pytest.ini                  markers; addopts defaults to the no-GPU tier
 ├── configs.toml                ports, llama-server path, model dirs, case sizes
 ├── prompt.txt                  the shared 9.4k word essay every request sends
 ├── conftest.py                 hands pytest the fixtures in core
 ├── core/                       the router subprocess, the fixtures, the measurements
 ├── test_request_order.py       a queued second model may not be overtaken
-└── test_concurrent_request.py  users on one model have to generate at the same time
+├── test_canceled_order.py      a dropped client frees its slot immediately
+├── test_concurrent_request.py  users on one model have to generate at the same time
+├── contract/                   wire-shape pins over a fake llama-server (no GPU)
+├── unit/                       pure unit tests (OpenAI spec mirrors, pricing)
+└── fake/                       the fake llama.cpp server and its own tests
 ```
 
 Run everything with `./run_tests.sh` from the repo root, which enters the nix dev
@@ -28,6 +33,12 @@ shell and runs the `gpu` marked tests with output unbuffered. A bare `pytest`
 collects them and filters them out, so nothing touches the GPU by accident. Single
 cases take the usual selectors, for example
 `python -m pytest tests -m gpu -s -k u4-p2`.
+
+The `contract/`, `unit/` and `fake/` tiers need no GPU, weights, or llama.cpp
+build: they boot the real router against `fake/llama_server.py`, a FastAPI stub
+of llama.cpp's server API. `pytest tests` runs exactly that tier (pytest.ini
+defaults to `-m "not gpu"`); the repo README's "Contract and unit tests" section
+lists what each file pins.
 
 The tests want the whole card to themselves: they refuse to start when GPU 0 has
 less free memory than `min_free_vram_mib`, and a model the deployed router loads

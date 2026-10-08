@@ -29,7 +29,8 @@
         "LOAD_POLL_INTERVAL": 1.0,
         "LOAD_POLL_TIMEOUT": 120.0,
         "START_RETRIES": 3,
-        "GRACEFUL_KILL_TIMEOUT": 5.0
+        "GRACEFUL_KILL_TIMEOUT": 5.0,
+        "STRICT_OPENAI_MODELS": false
     },
     "API-port": 11434,
     "LLM-base-port": 30000,
