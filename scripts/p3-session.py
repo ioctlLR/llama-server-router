@@ -37,7 +37,7 @@ PROVIDER = "llama-server-router"  # the providers: key in ~/.hermes/config.yaml
 TIERS: dict[str, tuple[str, str | None]] = {
     "strong": ("Qwen3.8-Flash-Next", None),
     "mid": ("Qwen3.8-27B", None),
-    "fast": ("Qwen3.6-35B-A3B", "qwen"),
+    "fast": ("Qwen3.6-35B-A3B", "none"),
 }
 PHASES = ("tests", "implement", "review", "fix")
 
