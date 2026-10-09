@@ -9,15 +9,11 @@ model's files to make a reload cold).
 
 The card spec pins: a fully read file reads resident ~= total; after
 POSIX_FADV_DONTNEED resident drops (strictly less, not zero: the kernel may
-keep some pages); a directory sums its
+keep some); a directory sums its
 files (recursively); missing/unreadable paths are reported in a third
 return value, never raised. model_files: llama.cpp's preset model plus its
 -00001-of-0000N shards and mmproj; Strata's every existing path-valued arg in
 the strata-config JSON.
-
-The pagecache module does not exist yet: it is imported through the pc
-fixture, so these tests fail with ImportError as individual test failures
-(not a collection error) until P3.5-1 implements it.
 """
 
 import json
@@ -110,6 +106,19 @@ def test_fully_read_file_reads_resident_as_total(pc, tmp_path: Path) -> None:
     resident, total, missing = pc.resident_bytes([f])
     assert total == f.stat().st_size
     assert resident == total
+    assert missing == []
+
+
+def test_sub_page_file_resident_total_in_same_scale(pc, tmp_path: Path) -> None:
+    """A sub-page file (e.g. 100 bytes) must not report resident > total"""
+    f = tmp_path / "tiny.gguf"
+    f.write_bytes(b"x" * 100)
+    with open(f, "rb") as fh:
+        fh.read()
+    resident, total, missing = pc.resident_bytes([f])
+    assert total == 100
+    assert resident <= total
+    assert resident > 0  # fully read, so some pages are resident
     assert missing == []
 
 
@@ -274,3 +283,225 @@ def test_strata_files_are_the_existing_path_args(pc, tmp_path: Path) -> None:
         "",
     )
     assert pc.model_files("Flash", loaded) == sorted([pack, native, ple, profile])
+
+
+def test_cold_file_does_not_report_negative_resident(pc, disk_dir: Path) -> None:
+    """A file that is fully cold (both pages DONTNEED) must report resident >= 0"""
+    f = disk_dir / "cold.gguf"
+    f.write_bytes(os.urandom(8192))  # 2 pages
+    os.sync()
+    with open(f, "rb") as fh:
+        fh.read()
+    resident, total, _ = pc.resident_bytes([f])
+    assert total == 8192
+    assert resident == total
+    fd = os.open(str(f), os.O_RDONLY)
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    os.close(fd)
+    # After DONTNEED: resident should be >= 0 (never negative).
+    deadline = time.monotonic() + DROP_DEADLINE_S
+    while True:
+        resident, total, _ = pc.resident_bytes([f])
+        assert total == 8192
+        assert resident >= 0, f"negative resident {resident} for {f}"
+        break  # even if still full, the formula must not produce negative
+    assert resident >= 0
+
+
+def test_unreadable_directory_is_reported_not_raised(pc, tmp_path: Path) -> None:
+    """An unreadable directory counts 0/0 and is listed in missing"""
+    if os.geteuid() == 0:
+        pytest.skip("root reads through mode bits")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "weights.gguf").write_bytes(b"gguf")
+    locked.chmod(0)
+    try:
+        resident, total, missing = pc.resident_bytes([locked])
+        assert (resident, total) == (0, 0)
+        assert [Path(m) for m in missing] == [locked]
+    finally:
+        locked.chmod(0o755)
+
+
+def test_mmproj_with_percent_sign_is_not_dropped(pc, tmp_path: Path) -> None:
+    """mmproj value containing %% must not be silently dropped by interpolation"""
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    main = weights / "model.gguf"
+    mmproj = weights / "model-50%quant.gguf"
+    main.write_bytes(b"gguf")
+    mmproj.write_bytes(b"gguf")
+    loaded = write_config(
+        tmp_path,
+        {"M": {"num_instance": 1, "gpus": [0]}},
+        f"[M]\nmodel = {main}\nmmproj = {mmproj}\n",
+    )
+    files = pc.model_files("M", loaded)
+    assert mmproj in files
+
+
+def test_unreadable_directory_in_parent_is_reported(pc, tmp_path: Path) -> None:
+    """An unreadable subdirectory inside a parent is reported, not silently swallowed"""
+    if os.geteuid() == 0:
+        pytest.skip("root reads through mode bits")
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    (parent / "readable.gguf").write_bytes(b"gguf")
+    locked = parent / "locked"
+    locked.mkdir()
+    (locked / "weights.gguf").write_bytes(b"gguf")
+    locked.chmod(0)
+    try:
+        resident, total, missing = pc.resident_bytes([parent])
+        # Only readable.gguf is accessible (4 bytes); locked/ is reported as missing.
+        assert (resident, total) == (4, 4)
+        assert [Path(m) for m in missing] == [locked]
+    finally:
+        locked.chmod(0o755)
+
+
+def test_unsearchable_directory_skips_files_not_reported(pc, tmp_path: Path) -> None:
+    """A directory with r but no x: files inside are reported in missing, not silently skipped"""
+    if os.geteuid() == 0:
+        pytest.skip("root reads through mode bits")
+    parent = tmp_path / "parent"
+    parent.mkdir(mode=0o755)
+    f = parent / "w.gguf"
+    f.write_bytes(b"gguf")
+    # Make parent readable but not searchable (r without x)
+    parent.chmod(0o600)
+    try:
+        resident, total, missing = pc.resident_bytes([parent])
+        # The file inside is inaccessible; it should be listed in missing, not silently dropped.
+        assert [Path(m) for m in missing] == [f]
+    finally:
+        parent.chmod(0o755)
+
+
+def test_empty_mmproj_does_not_become_cwd(pc, tmp_path: Path) -> None:
+    """An empty mmproj value in presets INI must not produce Path('.') in model_files"""
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    main = weights / "model.gguf"
+    main.write_bytes(b"gguf")
+    loaded = write_config(
+        tmp_path,
+        {"M": {"num_instance": 1, "gpus": [0]}},
+        f"[M]\nmodel = {main}\nmmproj = \n",
+    )
+    files = pc.model_files("M", loaded)
+    # Only the preset model should be returned; an empty mmproj is not "set".
+    assert files == [main]
+    assert not any(str(f) == "." for f in files)
+
+
+def test_shard_sibling_directory_not_listed(pc, tmp_path: Path) -> None:
+    """A directory named like a shard sibling must not be listed by model_files"""
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    shard1 = weights / "model-00001-of-00002.gguf"
+    shard1.write_bytes(b"gguf")
+    # A directory named like the missing shard
+    shard2_dir = weights / "model-00002-of-00002.gguf"
+    shard2_dir.mkdir()
+    (shard2_dir / "inner.txt").write_bytes(b"inner")
+    loaded = write_config(
+        tmp_path,
+        {"M": {"num_instance": 1, "gpus": [0]}},
+        f"[M]\nmodel = {shard1}\n",
+    )
+    files = pc.model_files("M", loaded)
+    # Only the existing shard file; the directory must not appear.
+    assert files == [shard1]
+    for f in files:
+        assert f.is_file()
+
+
+# ---------------------------------------------------------------------------
+# Symlink handling (Round 6)
+# ---------------------------------------------------------------------------
+
+
+def test_symlinked_directory_inside_walked_dir_is_measured(pc, tmp_path: Path) -> None:
+    """A symlinked directory inside a walked directory is descended into and measured"""
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "w.gguf").write_bytes(b"w" * 100)  # 100 bytes
+    link = tmp_path / "linkdir"
+    link.symlink_to(real)
+    resident, total, missing = pc.resident_bytes([tmp_path])
+    assert total == 100
+    assert resident == total
+    assert missing == []
+
+
+def test_dangling_symlink_inside_walked_dir_is_reported(pc, tmp_path: Path) -> None:
+    """A dangling symlink inside a walked directory is listed in missing, not silently skipped"""
+    real_file = tmp_path / "real.gguf"
+    real_file.write_bytes(b"aaaa")  # 4 bytes
+    dangling = tmp_path / "weights.gguf"
+    dangling.symlink_to(tmp_path / "moved-away-target.gguf")
+    resident, total, missing = pc.resident_bytes([tmp_path])
+    assert total == 4
+    assert resident == total
+    assert [Path(m) for m in missing] == [dangling]
+
+
+def test_symlink_cycle_does_not_loop_walk(pc, tmp_path: Path) -> None:
+    """A symlink cycle inside a walked directory does not infinite-loop the walk"""
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / "data.gguf").write_bytes(b"dddddddd")
+    (b / "data.gguf").write_bytes(b"eeeeeeee")
+    # Create a cycle: a/link -> b, b/link -> a
+    (a / "link").symlink_to(b)
+    (b / "link").symlink_to(a)
+    # This should complete without hanging and report both files.
+    resident, total, missing = pc.resident_bytes([tmp_path])
+    assert total == 16
+    assert resident == total
+    assert missing == []
+
+
+def test_symlinked_dirs_on_different_filesystems_both_measured(pc, tmp_path: Path) -> None:
+    """Symlinked dirs on different filesystems with the same root inode number must both be measured.
+
+    Inode numbers are only unique per device; the cycle-pruning set must key on
+    (st_dev, st_ino) to avoid silently skipping a symlinked subtree whose root
+    inode number happens to collide with one already visited.
+
+    /tmp (dev=53, root ino=1) and /dev/shm (dev=27, root ino=1) share root ino=1
+    but are different filesystems. Symlinking to both roots tests the (dev,ino) key.
+    """
+    if os.geteuid() == 0:
+        pytest.skip("root reads through mode bits")
+    # Create a small marker dir under /dev/shm so we can verify it was counted.
+    shm_probe = Path("/dev/shm/probe-r8f")
+    shm_probe.mkdir(exist_ok=True)
+    marker = shm_probe / "marker.gguf"
+    marker.write_bytes(b"m" * 4096)
+    try:
+        # link_a -> /tmp (dev=53, root ino=1), link_b -> /dev/shm (dev=27, root ino=1)
+        # os.walk visits link_a first (a < b). With inode-only dedup, /tmp's root ino=1
+        # is added to visited, then /dev/shm's root ino=1 is pruned — marker.gguf lost.
+        link_a = tmp_path / "link_a"
+        link_a.symlink_to("/tmp")
+        link_b = tmp_path / "link_b"
+        link_b.symlink_to("/dev/shm")
+        resident, total, missing = pc.resident_bytes([tmp_path])
+        # marker.gguf must NOT be silently dropped.
+        marker_in_missing = any("marker.gguf" in m for m in missing)
+        assert not marker_in_missing, (
+            f"marker.gguf silently pruned by inode-only dedup: missing={missing}"
+        )
+        # With the fix, marker is counted. Compare: total with both symlinks
+        # vs total with only link_a (no link_b). The difference must include 4096.
+        r_a, t_a, _ = pc.resident_bytes([link_a])
+        assert total > t_a, (
+            f"marker.gguf not counted: total={total} == /tmp-only={t_a}"
+        )
+    finally:
+        shutil.rmtree(shm_probe, ignore_errors=True)

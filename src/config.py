@@ -259,6 +259,7 @@ class LoadedConfig:
     models: dict[str, ModelAddon] = field(default_factory=dict)
     presets: dict[str, PresetFacts] = field(default_factory=dict)
     models_path: str | None = None # the models.json actually read, if any
+    presets_path: str | None = None # path to the presets INI, for mmproj lookups
 
     def models_dict(self) -> dict[str, dict[str, Any]]:
         """
@@ -358,4 +359,4 @@ def load_config(router_config_path: str, presets_path: str, models_path: str | N
             print(f"[ROUTER] {models_path}: entries for models not in config.json LLM, unused: {unknown}", flush=True)
 
     presets = load_presets(presets_path, list(router.LLM))
-    return LoadedConfig(router=router, models=models, presets=presets, models_path=read_models)
+    return LoadedConfig(router=router, models=models, presets=presets, models_path=read_models, presets_path=presets_path)
