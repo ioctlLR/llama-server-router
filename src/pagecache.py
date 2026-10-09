@@ -10,17 +10,22 @@ model's files to make a reload cold).
 
 from __future__ import annotations
 
-import configparser
 import ctypes
+import json
 import os
 import re
 from pathlib import Path
+
+from config import LoadedConfig, PresetFacts
 
 # Page size for mincore calculations
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 
 # Load libc for mmap and mincore
 _libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+# mincore sets only the least-significant bit of each byte; the rest are undefined.
+_LOW_BIT = bytes(b & 1 for b in range(256))
 
 # Set up mmap signature
 _mmap = _libc.mmap
@@ -65,21 +70,18 @@ def _mincore_pages(addr: int, length: int) -> tuple[int, int]:
         err = ctypes.get_errno()
         raise OSError(err, f"mincore failed: {os.strerror(err)}")
 
-    resident_count = 0
-    for i in range(num_pages):
-        # Each byte is a flag: non-zero means page is resident
-        if bitmap[i] != 0:
-            resident_count += 1
-
     if num_pages == 0:
         return 0, length
+
+    # Only bit 0 of each byte is defined, so mask it before counting.
+    resident_count = bytes(bitmap).translate(_LOW_BIT).count(1)
 
     # Count the last partial page as at most the remaining bytes,
     # so resident and total are on the same scale (bytes, not pages).
     # Only add the last page's bytes when its bitmap entry is set;
     # otherwise it contributes 0.
     last_page_bytes = length - (num_pages - 1) * _PAGE_SIZE
-    last_bitmap_set = bitmap[num_pages - 1] != 0
+    last_bitmap_set = bitmap[num_pages - 1] & 1 != 0
     if last_bitmap_set:
         last_page_resident = min(_PAGE_SIZE, last_page_bytes)
     else:
@@ -121,7 +123,6 @@ def process_path(path: Path, missing: list[str]) -> tuple[int, int]:
                 followlinks=True,
             ):
                 try:
-                    dir_real = os.path.realpath(dirpath)
                     st = os.stat(dirpath)
                     dir_id = (st.st_dev, st.st_ino)
                     if dir_id in visited:
@@ -153,12 +154,9 @@ def process_path(path: Path, missing: list[str]) -> tuple[int, int]:
                             continue
                         if not is_file:
                             continue
-                        try:
-                            r, t = process_file(Path(entry.path), missing)
-                            resident += r
-                            total += t
-                        except PermissionError:
-                            missing.append(entry.path)
+                        r, t = process_file(Path(entry.path), missing)
+                        resident += r
+                        total += t
             return resident, total
     except (OSError, IOError):
         missing.append(str(path))
@@ -211,8 +209,6 @@ def process_file(path: Path, missing: list[str]) -> tuple[int, int]:
         missing.append(str(path))
         return 0, 0
 
-    return 0, 0
-
 
 def resident_bytes(paths: list[Path | str]) -> tuple[int, int, list[str]]:
     """
@@ -242,7 +238,7 @@ def resident_bytes(paths: list[Path | str]) -> tuple[int, int, list[str]]:
     return resident, total, missing
 
 
-def model_files(model_id: str, config: object) -> list[Path]:
+def model_files(model_id: str, config: LoadedConfig) -> list[Path]:
     """
     Resolve a model's weight files from its config.
 
@@ -261,104 +257,45 @@ def model_files(model_id: str, config: object) -> list[Path]:
         preset's model path is always included regardless of existence; only
         shards and mmproj are existence-filtered).
     """
-    from config import LoadedConfig
-
-    if isinstance(config, LoadedConfig):
-        presets = config.presets
-        presets_path = config.presets_path
-    else:
-        presets = getattr(config, "presets", {})
-        presets_path = getattr(config, "presets_path", None)
-
-    if not isinstance(config, LoadedConfig):
-        models_dict = getattr(config, "models_dict", lambda: {})()
-        router_config = getattr(config, "router", None)
-    else:
-        models_dict = config.models_dict()
-        router_config = config.router
-
-    llm_section = getattr(router_config, "LLM", {}) if router_config else {}
-    model_cfg = llm_section.get(model_id)
-
+    model_cfg = config.router.LLM.get(model_id)
     if model_cfg is None:
         return []
 
-    if getattr(model_cfg, "is_strata", False) or (hasattr(model_cfg, "engine") and model_cfg.engine == "strata"):
-        return _strata_model_files(model_id, config)
+    if model_cfg.is_strata:
+        return _strata_model_files(model_cfg.strata_config)
 
-    return _llama_cpp_model_files(model_id, config, presets, presets_path)
+    return _llama_cpp_model_files(config.presets.get(model_id))
 
 
-def _llama_cpp_model_files(model_id: str, config: object, presets: dict, presets_path: str | None) -> list[Path]:
+def _llama_cpp_model_files(preset: PresetFacts | None) -> list[Path]:
     """Resolve llama.cpp model files: main model, shards, mmproj."""
-    preset = presets.get(model_id)
-    if preset is None:
+    if preset is None or not preset.model:
         return []
 
-    model_path_str = getattr(preset, "model", None) if preset else None
-    if not model_path_str:
-        return []
-
-    model_path = Path(model_path_str)
-    files: list[Path] = []
-    files.append(model_path)
+    model_path = Path(preset.model)
+    files: list[Path] = [model_path]
 
     parent = model_path.parent
-    name = model_path.name
-
-    shard_pattern = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$")
-
-    match = shard_pattern.match(name)
+    match = re.match(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", model_path.name)
     if match:
         base = match.group(1)
         total = int(match.group(3))
 
         for i in range(1, total + 1):
-            shard_name = f"{base}-{i:05d}-of-{total:05d}.gguf"
-            shard_path = parent / shard_name
+            shard_path = parent / f"{base}-{i:05d}-of-{total:05d}.gguf"
             if shard_path.is_file():
                 files.append(shard_path)
 
-    # Read mmproj from the presets INI directly, since PresetFacts does not carry it.
-    if presets_path:
-        try:
-            _parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"), strict=False, interpolation=None)
-            _parser.read(presets_path)
-            for section in (model_id, "*"):
-                if _parser.has_option(section, "mmproj"):
-                    mmproj = _parser.get(section, "mmproj")
-                    mmproj = mmproj.strip()
-                    if mmproj:
-                        mmproj_path = Path(mmproj)
-                        if mmproj_path.is_file():
-                            files.append(mmproj_path)
-                    break
-        except (OSError, configparser.Error):
-            pass
+    if preset.mmproj:
+        mmproj_path = Path(preset.mmproj)
+        if mmproj_path.is_file():
+            files.append(mmproj_path)
 
-    unique_files = list(dict.fromkeys(files))
-    return sorted(unique_files)
+    return sorted(dict.fromkeys(files))
 
 
-def _strata_model_files(model_id: str, config: object) -> list[Path]:
+def _strata_model_files(strata_config_path: str | None) -> list[Path]:
     """Resolve Strata model files from strata-config JSON."""
-    import json
-
-    from config import LoadedConfig
-
-    if isinstance(config, LoadedConfig):
-        models_dict = config.models_dict()
-        presets = config.presets
-    else:
-        models_dict = getattr(config, "models_dict", lambda: {})()
-        presets = getattr(config, "presets", {})
-
-    llm_section = getattr(getattr(config, "router", None), "LLM", {}) if hasattr(config, "router") else {}
-    model_cfg = llm_section.get(model_id)
-    if model_cfg is None:
-        return []
-
-    strata_config_path = getattr(model_cfg, "strata_config", None)
     if not strata_config_path:
         return []
 
@@ -378,13 +315,11 @@ def _strata_model_files(model_id: str, config: object) -> list[Path]:
         arg = args[i]
         if arg in path_args:
             if i + 1 < len(args):
-                path_val = args[i + 1]
-                p = Path(path_val)
+                p = Path(args[i + 1])
                 if p.exists():
                     files.append(p)
             i += 2
         else:
             i += 1
 
-    unique_files = list(dict.fromkeys(files))
-    return sorted(unique_files)
+    return sorted(dict.fromkeys(files))

@@ -175,6 +175,7 @@ class PresetFacts:
     ctx_size: int | None = None # "c" / "ctx-size"
     parallel: int | None = None # "np" / "parallel"
     cram: int | None = None # "cram" / "cache-ram", MiB
+    mmproj: str | None = None # multimodal projector file; blank is "not set"
 
     @property
     def context_window(self) -> int | None:
@@ -194,6 +195,7 @@ _PRESET_KEYS: dict[str, tuple[str, ...]] = {
     "ctx_size": ("c", "ctx-size"),
     "parallel": ("np", "parallel"),
     "cram": ("cram", "cache-ram"),
+    "mmproj": ("mmproj",),
 }
 
 
@@ -222,22 +224,27 @@ def load_presets(path: str, model_ids: list[str]) -> dict[str, PresetFacts]:
     if not read:
         return {mid: PresetFacts() for mid in model_ids}
 
-    def value(model_id: str, keys: tuple[str, ...]) -> str | None:
+    def value(model_id: str, keys: tuple[str, ...], raw: bool = False) -> str | None:
         for section in (model_id, "*"):
             for key in keys:
                 if parser.has_option(section, key):
-                    return parser.get(section, key)
+                    return parser.get(section, key, raw=raw)
         return None
 
     facts: dict[str, PresetFacts] = {}
     for mid in model_ids:
         found: dict[str, Any] = {}
         for name, keys in _PRESET_KEYS.items():
-            raw = value(mid, keys)
+            # A path may hold a literal "%", which interpolation would reject.
+            raw = value(mid, keys, raw=(name == "mmproj"))
             if raw is None:
                 continue
             if name == "model":
                 found[name] = raw
+                continue
+            if name == "mmproj":
+                if raw.strip():
+                    found[name] = raw.strip()
                 continue
             try:
                 found[name] = int(raw)
@@ -259,7 +266,6 @@ class LoadedConfig:
     models: dict[str, ModelAddon] = field(default_factory=dict)
     presets: dict[str, PresetFacts] = field(default_factory=dict)
     models_path: str | None = None # the models.json actually read, if any
-    presets_path: str | None = None # path to the presets INI, for mmproj lookups
 
     def models_dict(self) -> dict[str, dict[str, Any]]:
         """
@@ -359,4 +365,4 @@ def load_config(router_config_path: str, presets_path: str, models_path: str | N
             print(f"[ROUTER] {models_path}: entries for models not in config.json LLM, unused: {unknown}", flush=True)
 
     presets = load_presets(presets_path, list(router.LLM))
-    return LoadedConfig(router=router, models=models, presets=presets, models_path=read_models, presets_path=presets_path)
+    return LoadedConfig(router=router, models=models, presets=presets, models_path=read_models)

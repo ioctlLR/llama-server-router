@@ -466,42 +466,45 @@ def test_symlink_cycle_does_not_loop_walk(pc, tmp_path: Path) -> None:
     assert missing == []
 
 
-def test_symlinked_dirs_on_different_filesystems_both_measured(pc, tmp_path: Path) -> None:
-    """Symlinked dirs on different filesystems with the same root inode number must both be measured.
+def test_dirs_with_same_inode_on_different_devices_both_measured(pc, tmp_path: Path, monkeypatch) -> None:
+    """Directories whose inode numbers collide on different devices must both be measured.
 
     Inode numbers are only unique per device; the cycle-pruning set must key on
-    (st_dev, st_ino) to avoid silently skipping a symlinked subtree whose root
-    inode number happens to collide with one already visited.
-
-    /tmp (dev=53, root ino=1) and /dev/shm (dev=27, root ino=1) share root ino=1
-    but are different filesystems. Symlinking to both roots tests the (dev,ino) key.
+    (st_dev, st_ino), not st_ino alone, or a subtree whose root inode number
+    happens to match one already visited (every filesystem root is ino 2, or 1
+    on tmpfs) is silently skipped. Two sibling directories are made to report
+    (dev=1, ino=1) and (dev=2, ino=1) through a patched os.stat, so the test
+    needs no second filesystem.
     """
-    if os.geteuid() == 0:
-        pytest.skip("root reads through mode bits")
-    # Create a small marker dir under /dev/shm so we can verify it was counted.
-    shm_probe = Path("/dev/shm/probe-r8f")
-    shm_probe.mkdir(exist_ok=True)
-    marker = shm_probe / "marker.gguf"
-    marker.write_bytes(b"m" * 4096)
-    try:
-        # link_a -> /tmp (dev=53, root ino=1), link_b -> /dev/shm (dev=27, root ino=1)
-        # os.walk visits link_a first (a < b). With inode-only dedup, /tmp's root ino=1
-        # is added to visited, then /dev/shm's root ino=1 is pruned — marker.gguf lost.
-        link_a = tmp_path / "link_a"
-        link_a.symlink_to("/tmp")
-        link_b = tmp_path / "link_b"
-        link_b.symlink_to("/dev/shm")
-        resident, total, missing = pc.resident_bytes([tmp_path])
-        # marker.gguf must NOT be silently dropped.
-        marker_in_missing = any("marker.gguf" in m for m in missing)
-        assert not marker_in_missing, (
-            f"marker.gguf silently pruned by inode-only dedup: missing={missing}"
-        )
-        # With the fix, marker is counted. Compare: total with both symlinks
-        # vs total with only link_a (no link_b). The difference must include 4096.
-        r_a, t_a, _ = pc.resident_bytes([link_a])
-        assert total > t_a, (
-            f"marker.gguf not counted: total={total} == /tmp-only={t_a}"
-        )
-    finally:
-        shutil.rmtree(shm_probe, ignore_errors=True)
+    root = tmp_path / "root"
+    dir_a = root / "a"
+    dir_b = root / "b"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir()
+    (dir_a / "w.gguf").write_bytes(b"a" * 100)
+    (dir_b / "w.gguf").write_bytes(b"b" * 50)
+
+    fake_ids = {str(dir_a): (1, 1), str(dir_b): (2, 1)}
+    real_stat = os.stat
+
+    class FakeStat:
+        """The real stat_result with st_dev/st_ino overridden"""
+
+        def __init__(self, real: os.stat_result, dev: int, ino: int) -> None:
+            self._real = real
+            self.st_dev = dev
+            self.st_ino = ino
+
+        def __getattr__(self, name: str):
+            return getattr(self._real, name)
+
+    def fake_stat(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        ids = fake_ids.get(os.fspath(path))
+        return FakeStat(result, *ids) if ids else result
+
+    monkeypatch.setattr(pc.os, "stat", fake_stat)
+    resident, total, missing = pc.resident_bytes([root])
+    assert total == 150
+    assert resident == total
+    assert missing == []
