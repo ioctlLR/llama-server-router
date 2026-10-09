@@ -71,7 +71,8 @@ separation between who specifies, who builds and who checks.
   or calls `/models/load`, `/models/unload` or another model's chat endpoint:
   they take the GPU from the session's own model.
 - Do not add `.hermes.md` or `AGENTS.md`: Hermes loads only one project context
-  file, and these sessions rely on `CLAUDE.md` being that file.
+  file, and these sessions rely on `CLAUDE.md` being that file (pi loads
+  `CLAUDE.md` natively; the same rule keeps the two agents on one file).
 - A claim about this box (filesystem, user id, kernel or driver behavior) goes
   into a test, comment or commit message only with the command that showed it
   and its output, run with the terminal tool in this checkout. The first
@@ -116,9 +117,18 @@ cards 4-5 change and the session stops and reports instead of building.
 
 ## Running a phase
 
-The router must be up (`/opt`, started by hand with `run.sh`), and Hermes's
-`~/.hermes/config.yaml` has the provider `llama-server-router` pointing at
-`http://127.0.0.1:11434/v1` with the three models. Then, on `p3-footprint`:
+The router must be up (`/opt`, started by hand with `run.sh`). Sessions run
+under pi: `pi-local-models` (`~/.pi/agent/local-models.json`) discovers the
+router's models as provider `local-model`, and two extensions in
+`~/.pi/agent/extensions/` do what Hermes's toolsets did: `todo.ts` (pi's own
+example, the `todo` tool) and `p3-guard.ts`, which enforces the Guardrails
+instead of asking the model to remember them. The guard activates on `P3_CARD`
+and blocks the GPU-taking commands, `/opt`, process signals, history-rewriting
+git, writes to `AGENTS.md`/`.hermes.md`/`.pi/`, and `git commit` outside a
+review phase (`P3_PHASE`); `P3_THINKING=off` makes it send
+`chat_template_kwargs.enable_thinking=false` for the fast tier. `--hermes` runs
+the phase under Hermes as before (`~/.hermes/config.yaml` provider
+`llama-server-router`). Then, on `p3-footprint`:
 
 ```bash
 scripts/p3-session.py P3.5-2 tests          # fast; then Claude reviews and commits the tests
@@ -129,15 +139,20 @@ scripts/p3-session.py P3.5-2 fix            # mid again; then review, fix, ... u
 
 The launcher builds the prompt from this file (the phase's task, the
 Guardrails section and the card's section), picks the model from the Order
-table through `TIERS`, and starts `hermes chat` in the repo with
-`--checkpoints`, only the `terminal,file,todo` toolsets, and the tier's
-`--reasoning` level if it has one. It refuses another branch, a phase the card
+table through `TIERS`, and starts `pi` in the repo with only the
+`read,bash,edit,write,grep,find,ls,todo` tools, the prompt as the first
+message, and the session named `<card> <phase> r<round>` (under `--hermes`:
+`hermes chat` with `--checkpoints`, the `terminal,file,todo` toolsets and the
+tier's `--reasoning` level). It refuses another branch, a phase the card
 does not have (`—`), tests or implement on a dirty tree (the previous step is
 not committed), review or fix on a clean one (nothing to review), and fix
 before a review round. It numbers the round from the `## Round` headings in
 the review file. `--print` shows the prompt without starting anything. The
-separation between phases is by model and fresh context; Hermes's own
-persistent memory may still carry something across, which is acceptable.
+separation between phases is by model and fresh context (pi keeps no memory
+across sessions; Hermes's persistent memory may carry something across, which
+is acceptable). There is no checkpointing under pi yet: every phase starts
+from a commit, so git is the rollback; `pi install npm:pi-hooks` (its
+`checkpoint` extension) is the later option.
 
 ## Cards
 

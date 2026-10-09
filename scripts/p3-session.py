@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Starts one phase of one P3/P3.5 card as a fresh Hermes session on its model
+Starts one phase of one P3/P3.5 card as a fresh pi session on its model (--hermes for Hermes)
 
 The card's spec, the guardrails and the tier for each phase come from
 docs/p3-local-build.md, so the doc stays the single source; TIERS below maps
@@ -32,13 +32,21 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PLAN = REPO / "docs" / "p3-local-build.md"
 BRANCH = "p3-footprint"
-PROVIDER = "llama-server-router"  # the providers: key in ~/.hermes/config.yaml
+HERMES_PROVIDER = "llama-server-router"  # the providers: key in ~/.hermes/config.yaml
+PI_PROVIDER = "local-model"  # pi-local-models' provider, pointed at the router (~/.pi/agent/models.json)
 # tier -> (model id, Hermes --reasoning level or None for the model's default).
+# Under pi, "none" becomes P3_THINKING=off, which the p3-guard extension turns into
+# chat_template_kwargs.enable_thinking=false on every request (pi-local-models has no knob).
 TIERS: dict[str, tuple[str, str | None]] = {
     "strong": ("Qwen3.8-Flash-Next", None),
     "mid": ("Qwen3.8-27B", None),
     "fast": ("Qwen3.6-35B-A3B", "none"),
 }
+PI_THINKING = {"none": "off"}
+# pi: only the tools a phase needs (Hermes's terminal,file,todo). The todo tool and the
+# guardrail enforcement (bash/path blocks, commit gating by P3_PHASE) are
+# ~/.pi/agent/extensions/todo.ts and p3-guard.ts; the guard activates on P3_CARD.
+PI_TOOLS = "read,bash,edit,write,grep,find,ls,todo"
 PHASES = ("tests", "implement", "review", "fix")
 
 PHASE_TASK = {
@@ -110,6 +118,7 @@ def main() -> None:
     p.add_argument("card", help="card id from the Order table, e.g. P3.5-1")
     p.add_argument("phase", choices=PHASES)
     p.add_argument("--print", action="store_true", help="print the prompt and model, start nothing")
+    p.add_argument("--hermes", action="store_true", help="run the phase under Hermes instead of pi")
     a = p.parse_args()
 
     text = PLAN.read_text()
@@ -154,15 +163,27 @@ def main() -> None:
     fd, path = tempfile.mkstemp(prefix=f"{a.card}-{a.phase}-", suffix=".md")
     with os.fdopen(fd, "w") as f:
         f.write(prompt)
-    print(f"[p3-session] {a.card} {a.phase} on {model} (prompt: {path})", flush=True)
-    # Only the toolsets a phase needs: the full set's schemas cost ~8k prompt tokens,
-    # and browser/delegation/cron would let a session act outside its card.
-    argv = ["hermes", "chat", "--provider", PROVIDER, "-m", model,
-            "--in", str(REPO), "--query-file", path, "--checkpoints",
-            "-t", "terminal,file,todo"]
+    agent = "hermes" if a.hermes else "pi"
+    print(f"[p3-session] {a.card} {a.phase} on {model} via {agent} (prompt: {path})", flush=True)
+    if a.hermes:
+        # Only the toolsets a phase needs: the full set's schemas cost ~8k prompt tokens,
+        # and browser/delegation/cron would let a session act outside its card.
+        argv = ["hermes", "chat", "--provider", HERMES_PROVIDER, "-m", model,
+                "--in", str(REPO), "--query-file", path, "--checkpoints",
+                "-t", "terminal,file,todo"]
+        if reasoning is not None:
+            argv += ["--reasoning", reasoning]
+        os.execvp("hermes", argv)
+    # pi resolves project config, CLAUDE.md and sessions from the cwd; the prompt is the
+    # first message (an @file would arrive as an attachment, not the task).
+    os.chdir(REPO)
+    os.environ["P3_CARD"] = a.card
+    os.environ["P3_PHASE"] = a.phase
     if reasoning is not None:
-        argv += ["--reasoning", reasoning]
-    os.execvp("hermes", argv)
+        os.environ["P3_THINKING"] = PI_THINKING[reasoning]
+    argv = ["pi", "--provider", PI_PROVIDER, "--model", model, "--tools", PI_TOOLS,
+            "--name", f"{a.card} {a.phase} r{rnd}", "--", prompt]
+    os.execvp("pi", argv)
 
 
 if __name__ == "__main__":
