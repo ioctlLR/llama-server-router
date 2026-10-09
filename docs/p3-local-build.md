@@ -31,20 +31,28 @@ build, or P3-0 loses its ROCm case.
 
 ## Why the model changes
 
-Each card runs the same four phases, each as a **fresh session** on the named
+Each card runs the same phases, each as a **fresh session** on the named
 model (fresh context also suits the small models):
 
 1. **Tests** (the card's tests tier): write failing tests from the card's spec alone, without
    seeing an implementation. Tests written by the implementer test what was
-   built, not what was asked.
+   built, not what was asked. The session does not commit: Claude reviews the
+   tests against the spec, fixes them up if needed, and commits them.
 2. **Implement** (the card's implementer): make the tests pass. No test edits
-   except to fix one that contradicts the spec, said so in the commit.
-3. **Review** (strong, or another tier where strong implemented): diff against
-   the spec. A model does not review its own diff. Findings go in
-   `docs/reviews/<card>.md`, each with a file:line and a concrete failure, so
-   the fix session (another model, fresh context) can read them.
-4. **Fix** (the implementer): fix each finding with a test, or answer it, and
-   append the outcome under it in the review file.
+   except to fix one that contradicts the spec, said so in a comment beside
+   it. No commit.
+3. **Review** (strong, or another tier where strong implemented): the
+   uncommitted work against the spec. A model does not review its own diff.
+   Findings go in `docs/reviews/<card>.md` under `## Round <n>`, each with a
+   file:line and a concrete failure, so the fix session (another model, fresh
+   context) can read them. A round with no findings commits the work and the
+   review file.
+4. **Fix** (the implementer): fix each finding of the latest round with a test,
+   or answer it, and append the outcome under it. No commit; the next review
+   round checks the outcomes and the whole of the work again.
+
+Review and fix alternate until a review round finds nothing, so a second or
+third round is the same two commands again, not a new phase.
 
 That is three or four swaps per card, about 40 over the plan, each one a
 recorded load once card 1 lands. The swaps are not an artifact: they are the
@@ -70,13 +78,14 @@ separation between who specifies, who builds and who checks.
   session reported uid 0 and DONTNEED dropping pages on `/tmp`; the box runs
   as uid 1000 and `/tmp` is tmpfs, where DONTNEED drops nothing.
 - Stay inside the card. If the spec is wrong or something outside it blocks
-  you, stop and say so in the commit message (or the review file) instead of
-  redesigning.
+  you, stop and say so in your final message (a reviewer: in the review file)
+  instead of redesigning.
 - Cards run **one at a time**. Two sessions on different models alternate
   swaps on every request; that is P4's thrash test, not build traffic.
-- One commit per phase, message prefixed with the card id, e.g.
-  `(feat) P3.5-1 implement: ...`. The commit style is the repo's (`(feat)`,
-  `(test)`, `(fix)`, `(docs)`).
+- Commit only when your phase says to: the one commit a session makes is a
+  review round with no findings committing the card's work, message prefixed
+  with the card id, e.g. `(feat) P3.5-1: ...`. The commit style is the repo's
+  (`(feat)`, `(test)`, `(fix)`, `(docs)`).
 - Deploys to `/opt` and the hardware steps are done by Andrew or Claude, never
   by a session.
 
@@ -109,24 +118,24 @@ cards 4-5 change and the session stops and reports instead of building.
 
 The router must be up (`/opt`, started by hand with `run.sh`), and Hermes's
 `~/.hermes/config.yaml` has the provider `llama-server-router` pointing at
-`http://127.0.0.1:11434/v1` with the three models. Then, from a clean tree on
-`p3-footprint`:
+`http://127.0.0.1:11434/v1` with the three models. Then, on `p3-footprint`:
 
 ```bash
-scripts/p3-session.py P3.5-2 tests          # fast
+scripts/p3-session.py P3.5-2 tests          # fast; then Claude reviews and commits the tests
 scripts/p3-session.py P3.5-2 implement      # mid
-scripts/p3-session.py P3.5-2 review         # strong
-scripts/p3-session.py P3.5-2 fix            # mid again
+scripts/p3-session.py P3.5-2 review         # strong; commits if it finds nothing
+scripts/p3-session.py P3.5-2 fix            # mid again; then review, fix, ... until a review commits
 ```
 
 The launcher builds the prompt from this file (the phase's task, the
 Guardrails section and the card's section), picks the model from the Order
 table through `TIERS`, and starts `hermes chat` in the repo with
 `--checkpoints`, only the `terminal,file,todo` toolsets, and the tier's
-`--reasoning` level if it has one. It refuses a
-dirty tree or another branch, and a phase the card does not have (`—`).
-`--print` shows the prompt without starting anything. Between phases, check
-`git log --oneline` for the phase's commit before starting the next. The
+`--reasoning` level if it has one. It refuses another branch, a phase the card
+does not have (`—`), tests or implement on a dirty tree (the previous step is
+not committed), review or fix on a clean one (nothing to review), and fix
+before a review round. It numbers the round from the `## Round` headings in
+the review file. `--print` shows the prompt without starting anything. The
 separation between phases is by model and fresh context; Hermes's own
 persistent memory may still carry something across, which is acceptable.
 
