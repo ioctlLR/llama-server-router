@@ -120,7 +120,8 @@ def main() -> None:
     model, reasoning = TIERS[who]
 
     review = REPO / "docs" / "reviews" / f"{a.card}.md"
-    rounds = len(re.findall(r"^## Round ", review.read_text(), re.M)) if review.exists() else 0
+    # Only "## Round <n>" counts: a fix session may add a heading like "## Round 1 Outcomes".
+    rounds = len(re.findall(r"^## Round \d+[ \t]*$", review.read_text(), re.M)) if review.exists() else 0
     rnd = rounds + 1 if a.phase == "review" else rounds
     task = PHASE_TASK[a.phase].format(
         card=a.card, round=rnd,
