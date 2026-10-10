@@ -242,6 +242,27 @@ async def router_reset_history():
     await r.reset_history()
     return {"success": True}
 
+# Load-event endpoints
+
+@app.get("/router/loads")
+async def router_loads(
+    model: str | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    """
+    Returns load-event rows (one per load the scheduler performed), newest first
+
+    Args:
+        model (str | None)  : The model to filter by, or None/"" for all models
+        limit (int)         : Max rows to return, clamped to [0, 100000]; 0 means everything
+
+    Returns:
+        The list of load rows, most recent first
+    """
+    r = get_router()
+    limit = max(0, min(limit, 100000))
+    return await r.get_loads(model or "", limit)
+
 # Dashboard
 
 @app.get("/dash")

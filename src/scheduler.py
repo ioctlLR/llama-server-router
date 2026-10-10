@@ -73,6 +73,8 @@ class Envelope(TypedDict):
 StreamQueue = asyncio.Queue[bytes | Exception | None]
 ForwardResult = httpx.Response | StreamQueue
 HistorySink = Callable[[str, float, float, int, int, int], Awaitable[None]]
+RecordLoadSink = Callable[[dict[str, Any]], Awaitable[None]]
+CacheBytesProvider = Callable[[str], tuple[int, int]]
 
 
 @dataclass(eq=False)
@@ -150,11 +152,15 @@ class Scheduler:
         spawner (Spawner)           : the process factory (asyncio_spawner in production)
         transport (AsyncBaseTransport | None): the httpx transport to reach children (None = network)
         record_history (HistorySink | None) : receives (model, request_time, response_time, prompt_n, predicted_n, cache_n)
+        record_load (RecordLoadSink | None) : receives one dict per load the scheduler performs
+        model_cache_bytes (CacheBytesProvider | None) : model -> (resident, total) page-cache bytes of its files
     """
 
     def __init__(self, config: RouterConfig, presets_path: str, placement: Placement, *,
                  spawner: Spawner = asyncio_spawner, transport: httpx.AsyncBaseTransport | None = None,
-                 record_history: HistorySink | None = None) -> None:
+                 record_history: HistorySink | None = None,
+                 record_load: RecordLoadSink | None = None,
+                 model_cache_bytes: CacheBytesProvider | None = None) -> None:
         self.config = config
         self.settings = config.router
         self.presets_path = presets_path
@@ -166,6 +172,8 @@ class Scheduler:
         self._spawner = spawner
         self._transport = transport
         self._record_history = record_history
+        self._record_load = record_load
+        self._cache_bytes_of = model_cache_bytes
         self._queue: list[Pending] = []
         self._wake = asyncio.Event()
         self._request_lock = asyncio.Lock()
@@ -353,6 +361,17 @@ class Scheduler:
         """Drops replicas whose process exited; the model reloads on its next request."""
         for replica in self.state.dead_replicas():
             print(f"[ROUTER] replica on port {replica.port} (model {replica.model}) died, reaping", flush=True)
+            # The model's other replicas, ready or not: a crash mid top-up leaves its not-yet-ready
+            # siblings, and the times entry must survive them.
+            others = [r for r in self.state.replicas.values()
+                      if r.model == replica.model and r.port != replica.port]
+            if replica.ready:
+                self.state.crashed.add(replica.model) # a crash is a fact, marked where it is observed
+            if not others:
+                # The model's last departure: times tracks residents only, so it drops with the
+                # replica. Popped, not forgotten — the crash mark, not the times entry, carries
+                # the reload trigger.
+                self.state.times.pop(replica.model, None)
             replica.proc.signal(signal.SIGKILL) # an orphaned Strata engine would still hold VRAM
             self.state.remove(replica.port)
 
@@ -423,36 +442,49 @@ class Scheduler:
         if self.state.replicas.get(replica.port) is replica:
             self.state.remove(replica.port)
 
-    async def _spawn_replica(self, port: int, model_id: str) -> LoadFailure | None:
+    async def _spawn_replica(self, port: int, model_id: str) -> tuple[LoadFailure | None, float, float | None]:
         """
         Spawns and loads one replica hosting exactly model_id, retrying a transient stall
 
         Returns:
-            None once the replica is ready, else the last failure
+            (failure, spawn_s, load_s): None once the replica is ready. spawn_s is
+            spawn to listening over the whole attempt window (retries included) and
+            load_s the load POST to ready of the attempt that settled it (None for
+            Strata, which loads before it listens, and when no load ever ran).
         """
+        t0 = time.time()
         failure: LoadFailure | None = None
+        spawn_s = 0.0
+        load_s: float | None = None
         for _attempt in range(self.settings.START_RETRIES):
             started = await self._start_replica(port, model_id)
+            spawn_s = time.time() - t0
             if isinstance(started, LoadFailure):
                 failure = started
                 if failure.fatal:
                     break
                 continue
             replica = started
-            # Only the llama.cpp arm has a load step: Strata loaded its one model before going healthy.
-            failure = (await replica.load(self.client, self.settings.LOAD_POLL_INTERVAL, self.settings.LOAD_POLL_TIMEOUT)
-                       if isinstance(replica, LlamaCppReplica) else None)
+            # Only the llama.cpp arm has a load step: Strata loaded its one model before going healthy,
+            # so its spawn window already covers the load and the row's load_s stays null.
+            if isinstance(replica, LlamaCppReplica):
+                load_t0 = time.time()
+                failure = await replica.load(self.client, self.settings.LOAD_POLL_INTERVAL, self.settings.LOAD_POLL_TIMEOUT)
+                # No ready means no load_s: a failed load's window is not a duration-to-ready.
+                load_s = time.time() - load_t0 if failure is None else None
+            else:
+                failure = None
             if failure is None:
                 replica.ready = True
                 print(f"[ROUTER] replica for {model_id} up on port {port} (pid {replica.proc.pid})", flush=True)
-                return None
+                return None, spawn_s, load_s
             print(f"[ROUTER] {failure.reason}", flush=True)
             # A deterministic load failure hits the same wall on retry, so only retry a transient stall.
             fatal = failure.fatal or not replica.alive
             await self._kill_replica(port)
             if fatal:
                 break
-        return failure
+        return failure, spawn_s, load_s
 
     async def _kill_replica(self, port: int) -> bool:
         """Terminates the replica at port (SIGTERM, grace, SIGKILL) and drops it; False if none or on error."""
@@ -536,20 +568,49 @@ class Scheduler:
             ValueError: If model_id is not configured
             RuntimeError: If no replica could be started
         """
-        return await self._submit(self._load(model_id))
+        return await self._submit(self._load(model_id, "explicit"))
 
-    async def _load(self, model_id: str) -> bool:
+    async def _load(self, model_id: str, trigger: str = "explicit") -> bool:
+        """
+        Loads model_id and records it (one loads row) through the record callback
+
+        trigger is the caller's reason ("explicit" for /models/load, "request" for
+        the queue); a model that was resident and lost every replica to a crash
+        reloads as "reload_after_crash" whatever the caller asked for. A no-op
+        load of an already resident model records nothing.
+
+        Raises:
+            ValueError: If model_id is not configured
+            RuntimeError: If no replica could be started
+        """
         # Guarded here, not only in load_model: the loop's inline load must not plan (and
         # evict) for a model that is not configured, whatever handed add_request the request.
         if model_id not in self.config.LLM:
             raise ValueError(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.LLM)}")
-        plan, lease = await self._lock_for_load(model_id)
-        print(f"[ROUTER] initiate loading of model: {model_id} (gpus {list(lease.gpus)})...", flush=True)
+        started = time.time()
+        plan: LoadPlan | None = None
+        lease: GpuLease | None = None
+        effective = trigger
+        cache = (0, 0)
+        # (spawn_s, load_s, settled) per spawn attempt, taken at record time so a cancel or a
+        # failure inside the spawn block still carries the windows the attempts measured.
+        timings: list[tuple[float, float | None, bool]] = []
+        evicted_done: list[str] = [] # the evictions as they complete, not the plan (a cancel may land mid-eviction)
+        recorded = False # the ok row, once its write has started: a cancel that follows records nothing
         try:
+            plan, lease = await self._lock_for_load(model_id)
+            print(f"[ROUTER] initiate loading of model: {model_id} (gpus {list(lease.gpus)})...", flush=True)
             if plan.already_resident:
                 self.state.touch(model_id, time.time())
                 print(f"[ROUTER] models: {model_id} already present in memory", flush=True)
                 return True
+
+            effective = self._effective_trigger(model_id, plan, trigger)
+            # Read at decision time, before the spawn: the residency this load starts from. Off the
+            # event loop: resident_bytes mmaps and mincores every weight byte, so a multi-GiB model
+            # would otherwise stall every forward on every GPU for the read's duration, inside this
+            # load's exclusive lease. The provider is a pure syscall + byte count, safe in a thread.
+            cache = await asyncio.to_thread(self._model_cache_bytes, model_id)
 
             # 1) evict per-GPU overflow (none when topping up lost replicas)
             if model_id not in plan.loaded:
@@ -557,12 +618,21 @@ class Scheduler:
                       f"(gpus={list(plan.gpus)}, cap={self.settings.MAX_MODELS_PER_GPU}/gpu, policy={self.settings.EVICTION_POLICY})",
                       flush=True)
                 if plan.evict:
-                    ports = [p for mid in plan.evict for p in self.state.model_ports(mid)]
-                    async with asyncio.TaskGroup() as tg:
-                        for port in ports:
-                            tg.create_task(self._kill_replica(port))
-                    for mid in plan.evict:
+                    # One task per evicted model, its kills and its forget together, so the row
+                    # records the evictions as they complete: a cancel mid-eviction records only
+                    # the models that actually left VRAM, not the whole plan.
+                    ports_by_model = {mid: list(self.state.model_ports(mid)) for mid in plan.evict}
+
+                    async def evict(mid: str) -> None:
+                        async with asyncio.TaskGroup() as tg:
+                            for port in ports_by_model[mid]:
+                                tg.create_task(self._kill_replica(port))
                         self.state.forget(mid)
+                        evicted_done.append(mid)
+
+                    async with asyncio.TaskGroup() as tg:
+                        for mid in plan.evict:
+                            tg.create_task(evict(mid))
 
             # 2) spawn missing replicas, one process per replica
             failures: list[LoadFailure] = []
@@ -573,7 +643,8 @@ class Scheduler:
 
                 async def spawn(port: int) -> None:
                     try:
-                        failure = await self._spawn_replica(port, model_id)
+                        failure, s, l = await self._spawn_replica(port, model_id)
+                        timings.append((s, l, failure is None))
                         if failure is not None:
                             failures.append(failure)
                     finally:
@@ -589,14 +660,123 @@ class Scheduler:
                 if up < plan.needed:
                     print(f"[ROUTER] only {up}/{plan.needed} new replicas for {model_id} came up", flush=True)
 
-            self.state.mark_loaded(model_id, time.time())
+            # Settle from the state, not from the load's own count: a replica can die between the
+            # moment it became ready and this line (the /router poll reaps every second), and a
+            # load that ends with the model holding no replica must not write a times entry for
+            # it, nor consume the crash mark that carries the reload trigger.
+            self.reap_dead()
+            if model_id in self.state.loaded_models():
+                self.state.mark_loaded(model_id, time.time())
             print(f"[LOAD/UNLOAD SUCCESS] Successfully loaded {model_id}", flush=True)
             print(f"[LOAD CONFIRMATION] Loaded models: {self.state.loaded_models()}", flush=True)
+            recorded = True
+            await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
+                                                           "ok", None, evicted_done))
             return True
+        except asyncio.CancelledError:
+            # stop() cancelled this load: the row still lands, before stop() returns — unless the ok
+            # row already did, so one load never records two rows (a cancel inside the ok write
+            # settles that write, then the cancel re-raises into this handler).
+            if not recorded:
+                await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
+                                                               "cancelled", None, evicted_done))
+            raise
+        except Exception as exc:
+            await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
+                                                           "failed", str(exc), evicted_done))
+            raise
         finally:
-            await asyncio.shield(lease.release())
+            if lease is not None:
+                await asyncio.shield(lease.release())
             self._wake.set()
-            await self._reconcile_idle_supervisor()
+            if plan is not None:
+                await self._reconcile_idle_supervisor()
+
+    # Load-event recording (the loads table lives in the router's history DB)
+
+    def _effective_trigger(self, model_id: str, plan: LoadPlan | None, trigger: str) -> str:
+        """
+        The recorded trigger for this load
+
+        A model that was resident and lost every replica to a crash reloads
+        because of the crash: reaping marks it in state.crashed, while an
+        eviction, an unload and a settled reload all drop the mark. The marker
+        decides, never the presence of a times entry — a touch that lands in a
+        load's finally can resurrect times for a model that no longer is loaded,
+        and a load that follows no crash must not read as a crash reload.
+        """
+        if plan is not None and model_id not in plan.loaded and model_id in self.state.crashed:
+            return "reload_after_crash"
+        return trigger
+
+    def _model_cache_bytes(self, model_id: str) -> tuple[int, int]:
+        """The page-cache residency of the model's files now (P3.5-1), read at decision time."""
+        if self._cache_bytes_of is None:
+            return 0, 0
+        try:
+            return self._cache_bytes_of(model_id)
+        except Exception:
+            return 0, 0
+
+    def _load_event(self, model_id: str, plan: LoadPlan | None, trigger: str,
+                    cache: tuple[int, int], started: float,
+                    timings: list[tuple[float, float | None, bool]],
+                    outcome: str, error: str | None, evicted: list[str]) -> dict[str, Any]:
+        """
+        One loads row: the load's trigger, outcome, timings and starting residency
+
+        The row's spawn_s/load_s pair is one replica's, chosen here so every outcome
+        carries it (a cancel or a failure inside the spawn block throws no measured
+        window away): the settled replica that settled the load (the longest
+        spawn-to-ready) whenever one settled, so the pair fits inside total_s and a
+        replica that never settled cannot lend its wider stall; only when nothing
+        settled does the widest window stand in, in the failed row where load_s is
+        null by design. No attempt at all (a cancel during the lease wait) leaves
+        both null — a lease wait is not a spawn.
+        """
+        spawn_s: float | None = None
+        load_s: float | None = None
+        if timings:
+            settled = [t for t in timings if t[2]]
+            spawn_s, load_s, _ = max(settled if settled else timings, key=lambda t: t[0] + (t[1] or 0.0))
+        return {
+            "ts": started,
+            "model": model_id,
+            "engine": "strata" if self._model_cfg(model_id).is_strata else "llama.cpp",
+            "gpus": list(plan.gpus) if plan is not None else list(self.placement.gpus_of(model_id)),
+            "trigger": trigger,
+            "outcome": outcome,
+            "error": error,
+            "evicted": sorted(evicted),
+            "spawn_s": spawn_s,
+            "load_s": load_s,
+            "total_s": time.time() - started,
+            "cache_resident_bytes": cache[0],
+            "cache_total_bytes": cache[1],
+        }
+
+    async def _record_load_event(self, event: dict[str, Any]) -> None:
+        """
+        Hands one load event to the record callback, letting the write land even if
+        this task is cancelled (a load cancelled by stop() still records its row)
+
+        The cancel is re-raised after the write settles: the load must surface the
+        cancellation (a stopping router answers no success), and the row is one per
+        load, so the caller records again only if nothing was written yet.
+        """
+        if self._record_load is None:
+            return
+        task = asyncio.ensure_future(self._record_load(event))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # A cancel interrupted the wait; the detached write keeps running and must
+            # settle before the owner's group (and stop) completes.
+            while not task.done():
+                await asyncio.sleep(0)
+            raise
+        except Exception as exc:
+            print(f"[ROUTER] failed to record load event: {exc}", flush=True)
 
     async def unload_model(self, model_id: str) -> None:
         """Unloads a model by terminating all of its replicas."""
@@ -799,7 +979,7 @@ class Scheduler:
                               f">{settings.QUEUE_FORCE_LOAD_TIMEOUT}s, force-loading", flush=True)
                     entry = self._queue.pop(0)
                     try:
-                        await self._load(entry.model) # type: ignore[arg-type]  (a None model is never blocked)
+                        await self._load(entry.model, "request") # type: ignore[arg-type]  (a None model is never blocked)
                     except asyncio.CancelledError:
                         # stop() cancelled the owner mid-load: this entry is in neither the queue nor the forwards.
                         if not entry.future.done():
@@ -815,7 +995,11 @@ class Scheduler:
                 if self._queue:
                     self._wake.set()
                 if entry.model is not None:
-                    self.state.touch(entry.model, time.time())
+                    # Only a loaded model gets a times entry: an inline load returns while its
+                    # finally still runs, so a concurrent unload may forget the model in that
+                    # window, and a touch here would resurrect times for a model with no replica.
+                    if entry.model in self.state.loaded_models():
+                        self.state.touch(entry.model, time.time())
                     candidates = [r for r in self.state.serving_replicas() if r.model == entry.model]
                 else:
                     # A model-less request goes to any ready replica. Never to one still loading:

@@ -13,6 +13,7 @@ the methods here.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
@@ -23,6 +24,7 @@ import httpx
 
 from api_addon import build_models_report
 from config import LoadedConfig, RouterConfig, load_config
+from pagecache import model_files, resident_bytes
 from procs import Spawner, asyncio_spawner
 from replicas import Placement, detect_num_gpus
 from scheduler import Envelope, ForwardResult, Scheduler, Status, StreamQueue
@@ -80,7 +82,10 @@ class LLMRouter:
         # the Vulkan map is validated here, at startup.
         self.placement = Placement.from_config(self.config, detect_num_gpus(self.config))
         self.scheduler = Scheduler(self.config, llama_presets_path, self.placement,
-                                   spawner=spawner, transport=transport, record_history=self.record_history)
+                                   spawner=spawner, transport=transport,
+                                   record_history=self.record_history,
+                                   record_load=self.record_load,
+                                   model_cache_bytes=self.model_cache_bytes)
         self.started_at: float = time.time() # one timestamp behind /v1/models "created" and /api/tags "modified_at"
         self._history_db_path = HISTORY_DB_PATH
         self._history_db_ready = False
@@ -211,6 +216,27 @@ class LLMRouter:
                 await db.execute("ALTER TABLE history ADD COLUMN cache_n INTEGER NOT NULL DEFAULT 0")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_history_model ON history(model)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_history_time ON history(request_time)")
+            # The loads table is new (P3.5-2): a pre-existing DB simply does not have it.
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS loads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    model TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    gpus TEXT NOT NULL,
+                    "trigger" TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    error TEXT,
+                    evicted TEXT,
+                    spawn_s REAL,
+                    load_s REAL,
+                    total_s REAL,
+                    cache_resident_bytes INTEGER NOT NULL DEFAULT 0,
+                    cache_total_bytes INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            await db.execute('CREATE INDEX IF NOT EXISTS idx_loads_model ON loads(model)')
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_loads_time ON loads(ts)")
             await db.commit()
         self._history_db_ready = True
 
@@ -250,6 +276,95 @@ class LLMRouter:
                 await db.commit()
         except Exception as e:
             print(f"[ROUTER] failed to record history: {e}", flush=True)
+
+    def model_cache_bytes(self, model_id: str) -> tuple[int, int]:
+        """
+        How many bytes of the model's weight files are in the page cache right now
+
+        P3.5-1's resident_bytes over the model's resolved files (the preset's
+        model plus shards and mmproj, or the Strata path args); a missing file
+        counts 0/0, not an error. The scheduler reads this at decision time,
+        before a load's spawn.
+
+        Args:
+            model_id (str): The model whose files are measured
+
+        Returns:
+            tuple[int, int]: (resident_bytes, total_bytes)
+        """
+        try:
+            resident, total, _missing = resident_bytes(model_files(model_id, self.loaded))
+            return int(resident), int(total)
+        except Exception as exc:
+            print(f"[ROUTER] could not read page-cache residency for {model_id}: {exc}", flush=True)
+            return 0, 0
+
+    async def record_load(self, event: dict[str, Any]) -> None:
+        """
+        Inserts one loads row, swallowing any storage error
+
+        The scheduler's load callback: one row per load it performs, with its
+        trigger, outcome, timings and the page-cache residency read at decision
+        time (a failed load carries the worker's reason in error).
+
+        Args:
+            event (dict): The load event the scheduler built (_load_event)
+        """
+        try:
+            await self._ensure_history_db()
+            async with aiosqlite.connect(self._history_db_path) as db:
+                await db.execute(
+                    'INSERT INTO loads (ts, model, engine, gpus, "trigger", outcome, error, evicted, '
+                    "spawn_s, load_s, total_s, cache_resident_bytes, cache_total_bytes) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (event["ts"], event["model"], event["engine"], json.dumps(event["gpus"]),
+                     event["trigger"], event["outcome"], event.get("error"),
+                     json.dumps(event.get("evicted") or []),
+                     event["spawn_s"], event["load_s"], event["total_s"],
+                     event["cache_resident_bytes"], event["cache_total_bytes"]),
+                )
+                await db.commit()
+        except Exception as e:
+            print(f"[ROUTER] failed to record load event: {e}", flush=True)
+
+    async def get_loads(
+        self,
+        model: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """
+        Returns load-event rows, most recent first
+
+        Args:
+            model (str)   : The model to filter by; "" for all models
+            limit (int)   : Max rows to return; 0 means no limit
+
+        Returns:
+            The list of load rows as dicts (gpus and evicted decoded from JSON)
+        """
+        await self._ensure_history_db()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if model:
+            clauses.append("model = ?")
+            params.append(model)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        lim = " LIMIT ?" if limit else ""
+        if limit:
+            params.append(limit)
+        async with aiosqlite.connect(self._history_db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                f"SELECT * FROM loads{where} ORDER BY ts DESC, id DESC{lim}",
+                params,
+            )
+            rows: list[dict[str, Any]] = []
+            for row in await cursor.fetchall():
+                d = dict(row)
+                d["gpus"] = json.loads(d["gpus"])
+                d["evicted"] = json.loads(d["evicted"]) if d["evicted"] is not None else []
+                rows.append(d)
+            return rows
 
     async def get_history(
         self,

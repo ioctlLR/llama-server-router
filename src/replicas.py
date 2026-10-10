@@ -377,13 +377,18 @@ class SchedulerState:
     _group_pids, _idle_proc, port_model, inflight, model_gpus, model_loaded_at,
     model_last_used): a replica carries its own model, GPUs, in-flight count,
     readiness and process (with its signalling mode); the idle supervisor is
-    its own field; placement is read-only topology; times are per model.
+    its own field; placement is read-only topology; times are per resident model
+    (a crash of a model's last replica drops its entry).
     """
     placement: Placement
     replicas: dict[int, Replica] = field(default_factory=dict) # port -> replica, from spawn until kill or reap
     reserved: set[int] = field(default_factory=set) # ports handed to a load whose spawn has not registered yet
     idle: IdleSupervisor | None = None
     times: dict[str, ModelTimes] = field(default_factory=dict)
+    # Models whose last departure was a crash, marked by reap where the crash is observed and
+    # dropped by a settled reload, an eviction or an unload: the recorded trigger reads this
+    # marker, never the presence of a times entry (which a late touch can resurrect).
+    crashed: set[str] = field(default_factory=set)
 
     # replicas
 
@@ -461,9 +466,11 @@ class SchedulerState:
         times = self.times.setdefault(model_id, ModelTimes())
         times.loaded_at = now
         times.last_used = now
+        self.crashed.discard(model_id) # a settled reload consumes the crash mark
 
     def forget(self, model_id: str) -> None:
         self.times.pop(model_id, None)
+        self.crashed.discard(model_id) # an eviction or an unload is not a crash
 
     def ages(self, policy: Literal["lru", "fifo"]) -> dict[str, float]:
         """model -> the timestamp the eviction policy ranks by (missing means 0, oldest)."""
@@ -480,3 +487,4 @@ class SchedulerState:
         self.reserved.clear()
         self.idle = None
         self.times.clear()
+        self.crashed.clear()

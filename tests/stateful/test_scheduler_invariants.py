@@ -39,7 +39,7 @@ from hypothesis import HealthCheck, event, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, consumes, invariant, rule
 
-from core.inproc import FakeWorld, Snapshot, snapshot, write_inproc_configs
+from core.inproc import FakeWorld, LoadEventChecks, Snapshot, snapshot, write_inproc_configs
 from router import LLMRouter
 
 pytestmark = pytest.mark.stateful
@@ -229,6 +229,8 @@ class SchedulerMachine(RuleBasedStateMachine):
         self.ctx = InprocRouter(settings_overrides=self.SETTINGS)
         self.ops: list[asyncio.Task] = []
         self.reqs: list[Req] = []
+        # P3.5-2: the loads rows this sequence records are part of the state the machine checks
+        self.recorder = LoadEventChecks(self.ctx.router, self.ctx.world, self.ctx.loop)
 
     @rule(target=requests, model=st.one_of(st.sampled_from(MODEL_IDS), st.none()), stream=st.booleans())
     def send_request(self, model: str | None, stream: bool) -> Req:
@@ -298,12 +300,14 @@ class SchedulerMachine(RuleBasedStateMachine):
             assert not snap.idle_alive, f"idle supervisor alive beside {loaded}"
         elif self.ctx.reconciled_since_crash:
             assert snap.idle_alive, "nothing loaded and no idle supervisor"
+        self.recorder.check_resident_times() # times tracks residents, once everything has settled
         self.ops.clear()
         event(f"loaded after drain: {len(loaded)}")
 
     @invariant()
     def always(self) -> None:
         check_invariants(self.ctx)
+        self.recorder.check()
 
     def teardown(self) -> None:
         spawned = [c for c in self.ctx.world.children.values() if c.kind != "idle"]

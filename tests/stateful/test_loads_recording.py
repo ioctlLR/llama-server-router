@@ -21,9 +21,11 @@ import json
 import shutil
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from core.inproc import FakeWorld, snapshot, write_inproc_configs
@@ -51,12 +53,13 @@ class InprocRouter:
     """One in-process LLMRouter over a fresh fake world, its history DB in a temp dir"""
 
     def __init__(self, models: dict[str, dict[str, Any]] = MODELS,
-                 model_paths: dict[str, Path] | None = None) -> None:
+                 model_paths: dict[str, Path] | None = None,
+                 settings: dict[str, Any] | None = None) -> None:
         self.work_dir = Path(tempfile.mkdtemp(prefix="inproc-loads-"))
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.world = FakeWorld()
-        config_path, presets_path = write_inproc_configs(self.work_dir, models)
+        config_path, presets_path = write_inproc_configs(self.work_dir, models, settings)
         # Point a model's preset at a real file, so its page-cache numbers are not 0/0.
         text = presets_path.read_text()
         for mid, path in (model_paths or {}).items():
@@ -219,6 +222,9 @@ def test_failed_load_records_outcome_failed_with_the_workers_line(ctx: InprocRou
     assert (row["model"], row["trigger"], row["outcome"]) == ("B", "explicit", "failed")
     assert "CUDA OOM: out of memory" in row["error"]
     assert isinstance(row["total_s"], (int, float))
+    # The spawn window ran (the child reached health); only the load never settled.
+    assert isinstance(row["spawn_s"], (int, float))
+    assert row["load_s"] is None
 
 
 def test_failed_request_triggered_load_records_trigger_request(ctx: InprocRouter) -> None:
@@ -320,3 +326,532 @@ def test_the_scheduler_core_does_not_import_sqlite() -> None:
         imported |= {(node.module or "").split(".")[0] for node in ast.walk(tree)
                      if isinstance(node, ast.ImportFrom)}
         assert not imported & {"sqlite3", "aiosqlite"}, name
+
+
+def test_cache_bytes_read_does_not_block_the_event_loop(ctx: InprocRouter) -> None:
+    """The decision-time residency read runs off the loop
+
+    A slow provider (standing in for resident_bytes' mmap+mincore over multi-GiB weights)
+    must not stall the loop that forwards every GPU's traffic, inside the load's lease.
+    """
+    original = ctx.router.scheduler._cache_bytes_of
+
+    def slow(model_id: str) -> tuple[int, int]:
+        time.sleep(0.3)
+        return original(model_id) if original is not None else (0, 0)
+
+    ctx.router.scheduler._cache_bytes_of = slow
+    gaps: list[float] = []
+    last = [ctx.loop.time()]
+
+    async def heartbeat() -> None:
+        while True:
+            now = ctx.loop.time()
+            gaps.append(now - last[0])
+            last[0] = now
+            await asyncio.sleep(0.001)
+
+    hb = ctx.loop.create_task(heartbeat())
+    try:
+        ctx.load("A")
+    finally:
+        hb.cancel()
+        ctx.run(asyncio.gather(hb, return_exceptions=True))
+    assert max(gaps) < 0.1, f"the event loop stalled {max(gaps):.3f}s during the load"
+
+
+class _DelayedTransport(httpx.AsyncBaseTransport):
+    """Wraps the world's transport, delaying one port's requests to one path"""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport, port: int, path: str, delay: float) -> None:
+        self.inner = inner
+        self.port = port
+        self.path = path
+        self.delay = delay
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.port == self.port and request.url.path == self.path:
+            await asyncio.sleep(self.delay)
+        return await self.inner.handle_async_request(request)
+
+
+def _delay_app(app: Any, path: str, delay: float) -> Any:
+    """An ASGI wrapper delaying requests to one path (a fake child's app is swappable)"""
+
+    async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("path") == path:
+            await asyncio.sleep(delay)
+        await app(scope, receive, send)
+
+    return wrapped
+
+
+def _sick_health_app(app: Any) -> Any:
+    """An ASGI wrapper whose /health always answers 503: a replica that never settles"""
+
+    async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("path") == "/health":
+            await send({"type": "http.response.start", "status": 503,
+                        "headers": [(b"content-type", b"application/json")]})
+            await send({"type": "http.response.body", "body": b'{"status": "error"}'})
+            return
+        await app(scope, receive, send)
+
+    return wrapped
+
+
+def test_two_replica_row_timings_are_one_replicas() -> None:
+    """num_instance=2: spawn_s and load_s are the settling replica's pair, not two replicas' maxima"""
+    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    try:
+        delay = 0.25
+        base_spawn = ctx.world.spawn
+
+        async def delayed_spawn(cmd: list[str], env: dict[str, str], mode: Any) -> Any:
+            child = await base_spawn(cmd, env, mode)
+            if child.port == 30000: # the first replica answers /health late
+                child.app = _delay_app(child.app, "/health", delay)
+            return child
+
+        ctx.router.scheduler._spawner = delayed_spawn
+        ctx.router.scheduler._transport = _DelayedTransport(ctx.world.transport, 30001, "/models/load", delay)
+        ctx.load("A")
+        row, = ctx.loads(model="A")
+        assert row["outcome"] == "ok"
+        assert isinstance(row["spawn_s"], (int, float))
+        assert isinstance(row["load_s"], (int, float))
+        # One replica's windows fit inside the load's; two replicas' independent maxima sum past it.
+        assert row["spawn_s"] + row["load_s"] <= row["total_s"] + 1e-6
+    finally:
+        ctx.close()
+
+
+def test_a_partial_load_records_the_settled_replicas_pair() -> None:
+    """num_instance=2 with one replica that never settles: the ok row's pair is the
+    settled replica's (a real load), not the staller's wider window with load_s null"""
+    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    try:
+        base_spawn = ctx.world.spawn
+
+        async def sick_spawn(cmd: list[str], env: dict[str, str], mode: Any) -> Any:
+            child = await base_spawn(cmd, env, mode)
+            if child.port == 30001: # the second replica never becomes healthy
+                child.app = _sick_health_app(child.app)
+            return child
+
+        ctx.router.scheduler._spawner = sick_spawn
+        ctx.load("A")
+        row, = ctx.loads(model="A")
+        assert row["outcome"] == "ok"
+        assert isinstance(row["load_s"], (int, float)) # the settled replica did load
+        # The staller's window (two health timeouts) is wider than the whole load; the row's
+        # pair must be the settled replica's, so it fits inside total_s.
+        assert row["spawn_s"] + row["load_s"] <= row["total_s"] + 1e-6
+    finally:
+        ctx.close()
+
+
+def test_a_failed_health_stall_records_the_spawn_windows_it_measured() -> None:
+    """A replica that never becomes healthy: the failed row carries the measured
+    spawn window (two health-timeout attempts), not null"""
+    ctx = InprocRouter(models={"A": {"num_instance": 1, "gpus": [0]}},
+                       settings={"HEALTH_CHECK_TIMEOUT": 1.0, "START_RETRIES": 2})
+    try:
+        base_spawn = ctx.world.spawn
+
+        async def sick_spawn(cmd: list[str], env: dict[str, str], mode: Any) -> Any:
+            child = await base_spawn(cmd, env, mode)
+            if child.kind == "llama": # never answers /health ok: two 1.0 s probe windows
+                child.app = _sick_health_app(child.app)
+            return child
+
+        ctx.router.scheduler._spawner = sick_spawn
+        with pytest.raises(RuntimeError):
+            ctx.run(ctx.router.load_model("A"))
+        row, = ctx.loads(model="A")
+        assert row["outcome"] == "failed"
+        assert row["load_s"] is None # no load ever ran
+        assert isinstance(row["spawn_s"], (int, float))
+        # Two 1.0 s probe windows, measured: the row prices the stall, and it fits the load.
+        assert 1.9 <= row["spawn_s"] <= row["total_s"]
+    finally:
+        ctx.close()
+
+
+def test_a_cancel_mid_spawn_records_the_settled_replicas_pair() -> None:
+    """num_instance=2: a stop() that lands while the second replica is still probing
+    health keeps the settled replica's measured pair in the cancelled row"""
+    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    try:
+        base_spawn = ctx.world.spawn
+
+        async def slow_spawn(cmd: list[str], env: dict[str, str], mode: Any) -> Any:
+            child = await base_spawn(cmd, env, mode)
+            if child.port == 30001: # the second replica answers /health a full second late
+                child.app = _delay_app(child.app, "/health", 1.0)
+            return child
+
+        ctx.router.scheduler._spawner = slow_spawn
+        task = ctx.loop.create_task(ctx.router.load_model("A"))
+
+        async def stop_once_first_replica_settled() -> None:
+            deadline = ctx.loop.time() + QUIET_TIMEOUT
+            while ctx.loop.time() < deadline:
+                snap = snapshot(ctx.router)
+                first = snap.replicas.get(30000)
+                if first is not None and first.model == "A" and first.alive:
+                    await asyncio.sleep(0.01) # the spawn task appends its pair right after ready
+                    break
+                await asyncio.sleep(0.005)
+            await ctx.router.stop()
+
+        ctx.run(stop_once_first_replica_settled())
+        ctx.run(asyncio.gather(task, return_exceptions=True))
+        row, = ctx.loads(model="A")
+        assert row["outcome"] == "cancelled"
+        # The settled replica's pair survived the cancel: what loading this model costs is measured.
+        assert isinstance(row["spawn_s"], (int, float))
+        assert isinstance(row["load_s"], (int, float))
+        assert row["spawn_s"] + row["load_s"] <= row["total_s"] + 1e-6
+    finally:
+        ctx.close()
+
+
+def test_a_load_cancelled_before_any_spawn_records_null_spawn_s(ctx: InprocRouter) -> None:
+    """A lease wait is not a spawn: the cancelled row's spawn_s is null, not a measured 0.0"""
+    ctx.load("A")
+    ctx.world.hold_chat("A")
+    fut = ctx.send("A")
+    ctx.settle(0.2) # the held chat takes a reader slot on GPU 0
+    # B shares GPU 0 with A, so its load waits for the exclusive lease behind the held chat.
+    task = ctx.loop.create_task(ctx.router.load_model("B"))
+    ctx.settle(0.2)
+    assert not task.done()
+    # The load never reached a serving replica (a snapshot maps a spawned-but-not-ready
+    # replica's model to None, so the replica view cannot show this; model_ports can).
+    assert ctx.router.model_ports("B") == []
+    assert not any(r.model == "B" and r.alive for r in snapshot(ctx.router).replicas.values())
+    ctx.run(ctx.router.stop())
+    ctx.run(asyncio.gather(task, fut, return_exceptions=True))
+    row, = ctx.loads(model="B")
+    assert (row["trigger"], row["outcome"]) == ("explicit", "cancelled")
+    assert row["spawn_s"] is None
+    assert row["load_s"] is None
+
+
+def test_a_load_cancelled_during_the_residency_read_records_no_evictions(ctx: InprocRouter) -> None:
+    """A cancel in the residency-read window evicts nothing: the row says so, and the
+    resident model's replica is still alive at the cancel"""
+    ctx.load("A")
+    original = ctx.router.scheduler._cache_bytes_of
+
+    def slow(model_id: str) -> tuple[int, int]:
+        time.sleep(0.5) # the residency read, in its worker thread, takes half a second
+        return original(model_id) if original is not None else (0, 0)
+
+    ctx.router.scheduler._cache_bytes_of = slow
+    task = ctx.loop.create_task(ctx.router.load_model("B")) # B shares GPU 0, so it would evict A
+
+    a_alive = False
+
+    async def cancel_mid_read() -> None:
+        nonlocal a_alive
+        await asyncio.sleep(0.2) # B's load is in its 0.5 s residency read
+        snap = snapshot(ctx.router)
+        a = [r for r in snap.replicas.values() if r.model == "A"]
+        a_alive = bool(a) and all(r.alive for r in a)
+        await ctx.router.stop()
+
+    ctx.run(cancel_mid_read())
+    ctx.run(asyncio.gather(task, return_exceptions=True))
+    assert a_alive # A was never killed
+    row, = ctx.loads(model="B")
+    assert (row["outcome"], row["evicted"]) == ("cancelled", [])
+
+
+def test_a_load_cancelled_mid_kill_records_only_the_killed_models() -> None:
+    """C on [0, 1] evicts A (GPU 0) and B (GPU 1): a cancel mid-kill of B records only A"""
+    ctx = InprocRouter(models={
+        "A": {"num_instance": 1, "gpus": [0]},
+        "B": {"num_instance": 1, "gpus": [1]},
+        "C": {"num_instance": 1, "gpus": [0, 1]},
+    })
+    try:
+        ctx.load("A")
+        ctx.load("B")
+        b_ports = set(ctx.router.model_ports("B"))
+        original_kill = ctx.router.scheduler._kill_replica
+
+        async def slow_kill(port: int) -> bool:
+            if port in b_ports:
+                await asyncio.sleep(1.0) # stand in for the production kill grace
+            return await original_kill(port)
+
+        ctx.router.scheduler._kill_replica = slow_kill
+        task = ctx.loop.create_task(ctx.router.load_model("C"))
+
+        b_alive = False
+
+        async def cancel_mid_kill() -> None:
+            nonlocal b_alive
+            deadline = ctx.loop.time() + QUIET_TIMEOUT
+            while ctx.loop.time() < deadline:
+                snap = snapshot(ctx.router)
+                a = [r for r in snap.replicas.values() if r.model == "A"]
+                b = [r for r in snap.replicas.values() if r.model == "B"]
+                if not a and b: # A's kill has completed, B's is still in flight
+                    b_alive = all(r.alive for r in b)
+                    break
+                await asyncio.sleep(0.005)
+            await ctx.router.stop()
+
+        ctx.run(cancel_mid_kill())
+        ctx.run(asyncio.gather(task, return_exceptions=True))
+        assert b_alive # B was still resident when the load was cancelled
+        row, = ctx.loads(model="C")
+        assert (row["outcome"], row["evicted"]) == ("cancelled", ["A"])
+    finally:
+        ctx.close()
+
+
+def test_a_load_after_a_racing_unload_is_not_a_crash_reload() -> None:
+    """A touch that lands in a load's finally must not mark a plain load a crash reload
+
+    A request-load of A held on its load POST, a concurrent unload of A queued behind the
+    load's lease, then the release: the load's finally spends the kill grace on the idle
+    supervisor while the unload kills A's replica and forgets the model. The loop's touch of
+    A lands in that window; on the old code it resurrects times[A] and the next load of A
+    records reload_after_crash for a model that never crashed.
+    """
+    ctx = InprocRouter(settings={"GRACEFUL_KILL_TIMEOUT": 0.5})
+    try:
+        base_spawn = ctx.world.spawn
+
+        async def slow_spawn(cmd: list[str], env: dict[str, str], mode: Any) -> Any:
+            child = await base_spawn(cmd, env, mode)
+            # Realistic deaths: a replica needs 0.2 s to tear down after SIGTERM, and the idle
+            # supervisor ignores SIGTERM, dying only on the grace-expiry SIGKILL.
+            if child.kind == "llama":
+                child.slow_term = 0.2
+            elif child.kind == "idle":
+                child.slow_term = 10.0
+            return child
+
+        ctx.router.scheduler._spawner = slow_spawn
+        # The idle supervisor was spawned at start(), before the patch; load and unload C so
+        # the next reconcile spawns a slow one through slow_spawn.
+        ctx.load("C")
+        ctx.run(ctx.router.unload_model("C"))
+
+        ctx.world.hold_load("A")
+        fut = ctx.send("A")
+
+        async def until_writer() -> None:
+            # The inline load of A holds the exclusive lease on GPU 0.
+            while not any(g.writer for g in snapshot(ctx.router).gpus.values()):
+                await asyncio.sleep(0.005)
+        ctx.run(asyncio.wait_for(until_writer(), QUIET_TIMEOUT))
+
+        task = ctx.loop.create_task(ctx.router.unload_model("A")) # queues behind the load's lease
+        ctx.world.release_load("A")
+        ctx.run(asyncio.gather(fut, task, return_exceptions=True))
+        ctx.wait_quiet()
+        assert not ctx.router.scheduler.state.times, "times describes a model with no replica"
+
+        ctx.load("A")
+        rows = ctx.loads(model="A")
+        assert [(r["model"], r["trigger"], r["outcome"]) for r in rows] == [
+            ("A", "explicit", "ok"), ("A", "request", "ok")]
+        assert not ctx.router.scheduler.state.crashed
+    finally:
+        ctx.close()
+
+
+def test_a_stop_during_the_ok_row_write_records_one_ok_row_and_refuses(ctx: InprocRouter) -> None:
+    """A stop() that lands on the ok row's write: the row lands once (the load did settle),
+    and the load surfaces the cancellation — it never answers True for a stopping router"""
+    original = ctx.router.scheduler._record_load
+
+    async def slow(event: dict[str, Any]) -> None:
+        await asyncio.sleep(0.4) # widen the write window a stop() can land in
+        if original is not None:
+            await original(event)
+
+    ctx.router.scheduler._record_load = slow
+    task = ctx.loop.create_task(ctx.router.load_model("A"))
+
+    async def stop_at_the_write() -> None:
+        deadline = ctx.loop.time() + QUIET_TIMEOUT
+        while ctx.loop.time() < deadline:
+            first = snapshot(ctx.router).replicas.get(30000)
+            if first is not None and first.model == "A" and first.alive:
+                await asyncio.sleep(0.05) # the load has entered the 0.4 s write
+                break
+            await asyncio.sleep(0.005)
+        await ctx.router.stop()
+
+    ctx.run(stop_at_the_write())
+    (exc,) = ctx.run(asyncio.gather(task, return_exceptions=True))
+    assert isinstance(exc, RuntimeError) # "Router is stopping", never a normal True
+    rows = ctx.loads()
+    assert len(rows) == 1 # the ok row, not a second cancelled one
+    assert rows[0]["outcome"] == "ok"
+
+
+def test_a_crash_leaves_no_times_for_a_model_with_no_replica(ctx: InprocRouter) -> None:
+    """times tracks residents only: a crash of a model's last replica drops its entry
+
+    The reload trigger rides the crash mark, not the times entry — at a quiet router the
+    dead model has no times, and the next load still records reload_after_crash.
+    """
+    ctx.load("A")
+    ctx.world.by_port[ctx.router.model_ports("A")[0]].crash()
+    ctx.router.scheduler.reap_dead()
+    assert ctx.router.scheduler.state.times == {}, "times describes a model with no replica"
+    assert "A" in ctx.router.scheduler.state.crashed
+    ctx.load("A")
+    row = ctx.loads(model="A")[0]
+    assert (row["trigger"], row["outcome"]) == ("reload_after_crash", "ok")
+    assert not ctx.router.scheduler.state.crashed
+
+
+def test_a_crash_mid_top_up_keeps_times_for_the_loading_sibling() -> None:
+    """The last-departure test counts not-yet-ready siblings
+
+    A loses one of its two replicas to a crash; while the top-up for it is still loading,
+    the surviving ready replica crashes. The not-yet-ready sibling keeps the model's times
+    entry, and the crash mark survives for the reload trigger.
+    """
+    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    try:
+        base_spawn = ctx.world.spawn
+
+        async def slow_spawn(cmd: list[str], env: dict[str, str], mode: Any) -> Any:
+            child = await base_spawn(cmd, env, mode)
+            if child.kind == "llama" and child.port == 30000:
+                # A's 30000 replica settles late, inside the 2.0 s health timeout.
+                child.app = _delay_app(child.app, "/health", 1.0)
+            return child
+
+        ctx.router.scheduler._spawner = slow_spawn
+        ctx.load("A")
+        ctx.world.by_port[30000].crash()
+        ctx.router.scheduler.reap_dead()
+        assert "A" in ctx.router.scheduler.state.times # 30001 keeps the model resident
+
+        task = ctx.loop.create_task(ctx.router.load_model("A")) # top-up, its child settling 1 s late
+
+        async def until_top_up_in_flight() -> None:
+            deadline = ctx.loop.time() + QUIET_TIMEOUT
+            while ctx.loop.time() < deadline:
+                loading = ctx.router.scheduler.state.replicas.get(30000)
+                if loading is not None and not loading.ready:
+                    return
+                await asyncio.sleep(0.005)
+        ctx.run(asyncio.wait_for(until_top_up_in_flight(), QUIET_TIMEOUT))
+
+        ctx.world.by_port[30001].crash() # the last ready replica dies mid top-up
+        ctx.router.scheduler.reap_dead()
+        assert "A" in ctx.router.scheduler.state.times # the loading sibling keeps it
+        assert "A" in ctx.router.scheduler.state.crashed
+
+        ctx.run(asyncio.gather(task, return_exceptions=True))
+        assert task.exception() is None # the top-up settled
+        assert not ctx.router.scheduler.state.crashed # the settled top-up consumes the mark
+        assert ctx.router.scheduler.state.loaded_models() == {"A"}
+    finally:
+        ctx.close()
+
+
+def test_a_load_whose_replica_dies_at_settle_keeps_the_crash_mark() -> None:
+    """The settle reaps before it records: a replica that dies between its ready and the
+    settle line, swept by the /router poll, leaves no times entry, keeps the crash mark,
+    and the next load records reload_after_crash"""
+    ctx = InprocRouter()
+    try:
+        original = ctx.router.scheduler._spawn_replica
+
+        async def crashing(port: int, model_id: str) -> Any:
+            failure, s, l = await original(port, model_id)
+            if failure is None:
+                ctx.world.by_port[port].crash()  # the settled child dies at the door
+                await ctx.router.get_loaded_models()  # the /router poll, in the window
+            return failure, s, l
+
+        ctx.router.scheduler._spawn_replica = crashing
+        ctx.load("A")
+        row = ctx.loads(model="A")[0]
+        assert (row["trigger"], row["outcome"]) == ("explicit", "ok")
+        # The load's own count said the replica came up, but the model holds nothing:
+        assert ctx.router.scheduler.state.times == {}
+        assert "A" in ctx.router.scheduler.state.crashed
+        assert ctx.router.scheduler.state.loaded_models() == set()
+        ctx.router.scheduler._spawn_replica = original
+        ctx.load("A")
+        rows = ctx.loads(model="A")
+        assert [(r["model"], r["trigger"], r["outcome"]) for r in rows] == [
+            ("A", "reload_after_crash", "ok"), ("A", "explicit", "ok")]
+        assert not ctx.router.scheduler.state.crashed
+    finally:
+        ctx.close()
+
+
+def test_a_load_that_ends_with_nothing_resident_keeps_the_crash_mark() -> None:
+    """A load that ends with the model resident on nothing keeps the crash mark
+
+    The second replica's load POST stalls (a real model's load takes tens of
+    seconds); while it stalls, the first (ready) replica dies and the /router poll
+    reaps it. The loading replica dies too, so the load's own count says one came up
+    and it records ok — but the model holds no replica: no times entry, the crash
+    mark kept, and the next load a crash reload.
+    """
+    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    try:
+        base_spawn = ctx.world.spawn
+
+        async def stalled_spawn(cmd: list[str], env: dict[str, str], mode: Any) -> Any:
+            child = await base_spawn(cmd, env, mode)
+            if child.kind == "llama" and child.port == 30001:
+                # The second replica's load POST stalls for 20 s, so its window spans
+                # the first replica's death, the way a real model's load does.
+                child.app = _delay_app(child.app, "/models/load", 20.0)
+            return child
+
+        ctx.router.scheduler._spawner = stalled_spawn
+        task = ctx.loop.create_task(ctx.router.load_model("A"))
+
+        async def until_both_replicas() -> None:
+            deadline = ctx.loop.time() + QUIET_TIMEOUT
+            while ctx.loop.time() < deadline:
+                replicas = ctx.router.scheduler.state.replicas
+                first, second = replicas.get(30000), replicas.get(30001)
+                if first is not None and first.ready and second is not None and not second.ready:
+                    return
+                await asyncio.sleep(0.005)
+        ctx.run(asyncio.wait_for(until_both_replicas(), QUIET_TIMEOUT))
+
+        # The first (ready) replica dies; the /router poll reaps it, as every second in
+        # production. The loading sibling keeps the times entry, the mark is set.
+        ctx.world.by_port[30000].crash()
+        ctx.run(ctx.router.get_loaded_models())
+        assert "A" in ctx.router.scheduler.state.crashed
+
+        # The loading replica dies too: its load request resets, the attempt is fatal, and
+        # the load's own count says one of two came up, so it does not raise.
+        ctx.world.by_port[30001].crash()
+        ctx.run(asyncio.gather(task, return_exceptions=True))
+        assert task.exception() is None
+        ctx.router.scheduler._spawner = base_spawn
+
+        # The load ended with the model resident on nothing: no times entry, mark kept.
+        assert ctx.router.scheduler.state.times == {}
+        assert "A" in ctx.router.scheduler.state.crashed
+        assert ctx.router.scheduler.state.loaded_models() == set()
+
+        ctx.load("A")
+        rows = ctx.loads(model="A")
+        assert [(r["model"], r["trigger"], r["outcome"]) for r in rows] == [
+            ("A", "reload_after_crash", "ok"), ("A", "explicit", "ok")]
+        assert not ctx.router.scheduler.state.crashed
+    finally:
+        ctx.close()
