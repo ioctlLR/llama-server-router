@@ -777,6 +777,24 @@ Still open:
 - Reuse value per model or per model-per-GPU (P4).
 - Cooldown default for `EVICTION_COOLDOWN` (P4, from the thrash test).
 - n-gram table page-cache protection (`mlock` / `vmtouch`) — deferred.
+- `GET /status` is Strata's endpoint (`serve/server.py`, the `/status` branch;
+  `docs/DETAILS.md`: "what the model is doing right now"). The router has no
+  such route, so it 404s through the catch-all for llama.cpp models while a
+  Strata replica answers it. fleetd reads it, so serve the same shape for
+  non-Strata models. Strata's body: `busy`, `queued` always; while busy also
+  `phase` (`reading the prompt` / `thinking` / `answering` / `writing a tool
+  call: NAME` / `tool call complete`), `tool`, `generated`, `elapsed_s`,
+  `tokens_per_s`, `tokens_per_s_mean`, `tail` (last ~600 chars of output),
+  `reasoning_recoveries`; it is behind the API key check. Mapping: `busy`/
+  `queued` from the scheduler (in-flight, queue length); `phase` and `tail`
+  would need the stream forwarder to note SSE deltas (`reasoning_content` vs
+  `content` vs `tool_calls`), `elapsed_s` and `tokens_per_s` from the same
+  forward task; `reasoning_recoveries` is a Strata feature, omit it or `0`.
+  Open: with `MAX_MODELS_PER_GPU >= 2` or several replicas the router has more
+  than one "what the model is doing", so decide whether the route aggregates
+  or takes `?model=`. Register it before the catch-all, off the RWLock (it is
+  a read of scheduler state, like `/instance`, and must not become a reader).
+  Strata's alias now matches the router id by config; no runtime translation.
 
 Deferred by decision:
 
