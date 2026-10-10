@@ -1,0 +1,495 @@
+"""
+P3-2 footprint sampler: ``src/footprint/sampler.py``
+
+Each replica's process tree is sampled every ``INTERVAL_S`` (5 s) and kept in
+a ``WINDOW_S`` (2 h) rolling window per model, like ``GPUMonitor``; per model
+the window gives last, p95 and max of VRAM, anon RAM, mapped RAM and the fault
+rates. ``unattributed`` = sysfs used − Σ trees − the idle supervisor, per pdev.
+The idle supervisor is sampled too, as the control: it must read ~0 VRAM.
+
+The interface these tests fix (the card leaves the shape to the tests):
+
+- ``FootprintSampler(proc_root=..., sysfs_root=..., clock=...)``: the roots
+  default to ``/proc`` and ``/sys/class/drm``, the clock to ``time.time``.
+- ``sample(snapshot)`` takes one sample. *snapshot* is ``Scheduler.inspect()``'s
+  dict, read on the event loop by the caller; ``sample`` itself only reads
+  files, so ``main.py``'s monitor loop runs it through ``asyncio.to_thread``
+  every ``INTERVAL_S``. It never raises on a vanished pid or a missing sysfs.
+  ``main.py`` builds the one sampler and sets it as ``api.footprint_sampler``
+  (P3-6 serves ``report()`` from there); ``report()`` runs on the event loop
+  while a ``sample()`` may be running in its thread, so neither may see the
+  other's half-updated window.
+- ``report()`` is the window as plain data (what P3-6 serves)::
+
+      {"window_s": 7200,
+       "models": {model: {"engine": str,
+                          "replicas": int,       # ready replicas in the latest sample
+                          "samples": int,        # sample points in the window
+                          "vram_bytes":   {"last": int, "p95": int, "max": int},
+                          "anon_bytes":   {...}, "mapped_bytes": {...},
+                          "minflt_per_s": {"last": float|None, "p95": ..., "max": ...},
+                          "majflt_per_s": {...}}},
+       "idle": None | {"samples": int, "vram_bytes": {...}, "anon_bytes": {...},
+                       "mapped_bytes": {...}},
+       "unattributed": {pdev: {"last": int, "p95": int, "max": int}},
+       "device": {pdev: {"used_bytes": int, "total_bytes": int}}}   # latest sysfs read
+
+What is sampled: a replica's tree is ``measure.tree(pid)`` from the pid
+``inspect()`` gives (the spawned process: llama-server's supervisor, Strata's
+serve wrapper), so the worker/engine under it is included. Only ``alive`` and
+``ready`` replicas enter a model's window (a loading replica's footprint is still
+growing, and a dead one's pid may already belong to someone else); a live
+replica that is still loading is nonetheless subtracted from ``unattributed``,
+since its VRAM belongs to it. A model whose every tree is empty this round (all
+its pids vanished) gets no sample point, not a point of zeros.
+
+p95 is the nearest-rank percentile: the ``ceil(0.95 * n)``-th smallest value.
+
+Fault rates are per second between two samples of the same tree (same root
+pid): a root pid seen for the first time contributes no rate, so a respawned
+replica's lifetime counters never read as a burst, and a tree whose counters
+went down (a child exited) contributes 0, never a negative rate. A model's rate
+point is the sum over its trees present in both samples; with none, no point.
+"""
+
+from __future__ import annotations
+
+import math
+import shutil
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.unit
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "proc"
+KiB = 1024
+MiB = 1024 * KiB
+GPU = "0000:03:00.0"   # the R9700 (router GPU 0)
+IGPU = "0000:7b:00.0"  # the iGPU: every engine also opens it
+
+
+@pytest.fixture(scope="module")
+def sampler_mod():
+    # Imported here so a missing module fails these tests one by one, not at collection.
+    from footprint import sampler
+    return sampler
+
+
+# ---------------------------------------------------------------------------
+# fake /proc, fake sysfs, fake clock, inspect() snapshots
+# ---------------------------------------------------------------------------
+
+
+def write_pid(root: Path, pid: int, ppid: int, comm: str = "proc", *,
+              smaps: dict[str, int] | None = None, fdinfo: dict[str, dict[str, str]] | None = None,
+              minflt: int = 0, majflt: int = 0) -> None:
+    """One synthetic /proc/<pid> (rewritten in place if it exists): stat, and
+    optionally smaps_rollup (kB) and DRM fdinfo files"""
+    d = root / str(pid)
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True)
+    (d / "stat").write_bytes(b"%d (" % pid + comm.encode() +
+                             b") S %d %d %d 0 -1 4194304 %d 0 %d 0 99 7 0 0 20 0 1 0 100 0 0\n"
+                             % (ppid, ppid, ppid, minflt, majflt))
+    if smaps is not None:
+        (d / "smaps_rollup").write_text(
+            "00400000-7fff00000000 ---p 00000000 00:00 0                          [rollup]\n"
+            + "".join(f"{key}:{value:>18} kB\n" for key, value in smaps.items()))
+    if fdinfo is not None:
+        (d / "fdinfo").mkdir()
+        for fd, keys in fdinfo.items():
+            (d / "fdinfo" / fd).write_text("pos:\t0\nflags:\t02100002\nmnt_id:\t26\n"
+                                           + "".join(f"{key}:\t{value}\n" for key, value in keys.items()))
+
+
+def drm(client: str, pdev: str = GPU, vram_kib: int = 0) -> dict[str, str]:
+    return {"drm-driver": "amdgpu", "drm-pdev": pdev, "drm-client-id": client,
+            "drm-memory-vram": f"{vram_kib} KiB", "drm-memory-gtt": "0 KiB"}
+
+
+def write_card(root: Path, card: str, pdev: str, used: int, total: int = 32 * 1024 * MiB) -> None:
+    """One card under a fake /sys/class/drm, laid out as P3-0's probe reads it"""
+    d = root / card / "device"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "mem_info_vram_used").write_text(f"{used}\n")
+    (d / "mem_info_vram_total").write_text(f"{total}\n")
+    (d / "uevent").write_text(f"DRIVER=amdgpu\nPCI_ID=1002:7551\nPCI_SLOT_NAME={pdev}\n")
+
+
+class FakeClock:
+    def __init__(self, now: float = 1_000_000.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def replica(model: str, pid: int, *, engine: str = "llama.cpp", ready: bool = True,
+            alive: bool = True) -> dict:
+    """One ``inspect()["replicas"][port]`` entry, every key the scheduler gives"""
+    return {"model": model, "ready": ready, "inflight": 0, "alive": alive, "pid": pid,
+            "engine": engine}
+
+
+def snapshot(replicas: dict[int, dict] | None = None, idle_pid: int | None = None) -> dict:
+    """A ``Scheduler.inspect()``-shaped dict (``idle.pid`` is None when no supervisor runs)"""
+    return {"gpus": {0: {"readers": 0, "writer": False}},
+            "replicas": replicas or {},
+            "idle": {"port": 29999, "pid": idle_pid, "alive": idle_pid is not None},
+            "queued": 0, "forwarding": 0, "status": "inactive", "running": True}
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def proc(tmp_path: Path) -> Path:
+    """Router 100; replica A of model "dense" (supervisor 200 -> worker 201, 4 GiB on the
+    dGPU, plus a 64 KiB client on the iGPU); replica of model "moe" on Strata (wrapper
+    300 -> engine 301, 8 GiB); the idle supervisor 400 (no DRM client at all)."""
+    root = tmp_path / "proc"
+    write_pid(root, 100, 1, "python")
+    write_pid(root, 200, 100, "llama-server", smaps={"Rss": 1000, "Anonymous": 400, "Swap": 0},
+              minflt=100, majflt=1)
+    write_pid(root, 201, 200, "llama-server", smaps={"Rss": 5000, "Anonymous": 3000, "Swap": 100},
+              fdinfo={"3": drm("10", IGPU, 64), "6": drm("11", GPU, 4 * 1024 * 1024)},
+              minflt=1000, majflt=10)
+    write_pid(root, 300, 100, "python", smaps={"Rss": 2000, "Anonymous": 1500, "Swap": 0})
+    write_pid(root, 301, 300, "strata", smaps={"Rss": 9000, "Anonymous": 8000, "Swap": 0},
+              fdinfo={"7": drm("20", GPU, 8 * 1024 * 1024)}, minflt=500, majflt=5)
+    write_pid(root, 400, 100, "llama-server", smaps={"Rss": 300, "Anonymous": 200, "Swap": 0})
+    return root
+
+
+@pytest.fixture
+def sysfs(tmp_path: Path) -> Path:
+    root = tmp_path / "drm"
+    write_card(root, "card1", GPU, used=13 * 1024 * MiB, total=32 * 1024 * MiB)
+    write_card(root, "card2", IGPU, used=2 * 1024 * MiB, total=4 * 1024 * MiB)
+    (root / "version").write_text("2.0.0\n")  # not a card
+    return root
+
+
+@pytest.fixture
+def make(sampler_mod, proc: Path, sysfs: Path, clock: FakeClock):
+    def build(**kwargs):
+        args = {"proc_root": proc, "sysfs_root": sysfs, "clock": clock} | kwargs
+        return sampler_mod.FootprintSampler(**args)
+    return build
+
+
+BOTH = {8080: replica("dense", 200), 8081: replica("moe", 300, engine="strata")}
+
+
+# ---------------------------------------------------------------------------
+# module surface
+# ---------------------------------------------------------------------------
+
+
+def test_cadence_and_window_constants(sampler_mod):
+    assert sampler_mod.INTERVAL_S == 5
+    assert sampler_mod.WINDOW_S == 7200
+
+
+def test_roots_default_to_the_real_ones(sampler_mod):
+    """No roots given: the live /proc and /sys/class/drm, and an empty snapshot
+    samples nothing and raises nothing"""
+    s = sampler_mod.FootprintSampler()
+    s.sample(snapshot())
+    report = s.report()
+    assert report["models"] == {} and report["idle"] is None
+    assert report["window_s"] == 7200
+
+
+# ---------------------------------------------------------------------------
+# one sample: a model is the sum of its replicas' trees
+# ---------------------------------------------------------------------------
+
+
+def test_a_model_is_its_replica_tree_including_the_worker(make):
+    s = make()
+    s.sample(snapshot(BOTH, idle_pid=None))
+    dense = s.report()["models"]["dense"]
+    assert dense["engine"] == "llama.cpp"
+    assert dense["replicas"] == 1 and dense["samples"] == 1
+    # the worker 201 holds the VRAM, under the supervisor 200 inspect() names
+    assert dense["vram_bytes"] == {"last": 4 * 1024 * MiB + 64 * KiB, "p95": 4 * 1024 * MiB + 64 * KiB,
+                                   "max": 4 * 1024 * MiB + 64 * KiB}
+    assert dense["anon_bytes"]["last"] == (400 + 3000 + 100) * KiB
+    assert dense["mapped_bytes"]["last"] == (1000 - 400 + 5000 - 3000) * KiB
+    moe = s.report()["models"]["moe"]
+    assert moe["engine"] == "strata"
+    assert moe["vram_bytes"]["last"] == 8 * 1024 * MiB
+    assert moe["anon_bytes"]["last"] == (1500 + 8000) * KiB
+
+
+def test_first_sample_has_no_fault_rate(make):
+    """A rate needs two samples of the same tree"""
+    s = make()
+    s.sample(snapshot(BOTH))
+    dense = s.report()["models"]["dense"]
+    assert dense["minflt_per_s"] == {"last": None, "p95": None, "max": None}
+    assert dense["majflt_per_s"] == {"last": None, "p95": None, "max": None}
+
+
+def test_two_replicas_of_one_model_are_summed(make, proc: Path):
+    write_pid(proc, 500, 100, "llama-server")
+    write_pid(proc, 501, 500, "llama-server", smaps={"Rss": 100, "Anonymous": 50, "Swap": 0},
+              fdinfo={"6": drm("30", GPU, 1024 * 1024)})
+    s = make()
+    s.sample(snapshot({8080: replica("dense", 200), 8082: replica("dense", 500)}))
+    dense = s.report()["models"]["dense"]
+    assert dense["replicas"] == 2 and dense["samples"] == 1
+    assert dense["vram_bytes"]["last"] == 5 * 1024 * MiB + 64 * KiB
+
+
+def test_the_real_captures_read_as_their_probe_reports(sampler_mod, tmp_path: Path, clock):
+    """The three P3-0 captures merged into one /proc: each model's VRAM is the
+    total its probe report gave (tests/fixtures/proc/<engine>.report.txt)"""
+    root = tmp_path / "proc"
+    for engine in ("llama-vulkan", "llama-rocm", "strata"):
+        shutil.copytree(FIXTURES / engine, root, dirs_exist_ok=True)
+    s = sampler_mod.FootprintSampler(proc_root=root, sysfs_root=tmp_path / "nosys", clock=clock)
+    s.sample(snapshot({8080: replica("Qwen3.8-27B", 738199),
+                       8081: replica("Qwen3-Coder-Next", 738378),
+                       8082: replica("Qwen3.8-Flash-Next", 738585, engine="strata")}))
+    models = s.report()["models"]
+    assert models["Qwen3.8-27B"]["vram_bytes"]["last"] == (12 + 12 + 12 + 31258748) * KiB
+    assert models["Qwen3-Coder-Next"]["vram_bytes"]["last"] == (48 + 28 + 32 + 32490748) * KiB
+    assert models["Qwen3.8-Flash-Next"]["vram_bytes"]["last"] == (32801904 + 32) * KiB
+    assert models["Qwen3.8-Flash-Next"]["anon_bytes"]["last"] == (185936 + 34907560) * KiB
+
+
+# ---------------------------------------------------------------------------
+# which replicas count
+# ---------------------------------------------------------------------------
+
+
+def test_a_loading_replica_is_not_in_its_models_window(make):
+    s = make()
+    s.sample(snapshot({8080: replica("dense", 200, ready=False)}))
+    assert "dense" not in s.report()["models"]
+
+
+def test_a_dead_replica_is_not_sampled_even_if_its_pid_exists(make):
+    """alive=False: the pid may already be someone else's process"""
+    s = make()
+    s.sample(snapshot({8080: replica("dense", 200, alive=False)}))
+    assert "dense" not in s.report()["models"]
+
+
+def test_a_model_whose_trees_all_vanished_gets_no_point(make, clock):
+    s = make()
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    clock.advance(5)
+    s.sample(snapshot({8080: replica("dense", 99999)}))  # pid gone between inspect() and the read
+    dense = s.report()["models"]["dense"]
+    assert dense["samples"] == 1
+    assert dense["vram_bytes"]["last"] == 4 * 1024 * MiB + 64 * KiB
+
+
+# ---------------------------------------------------------------------------
+# the idle supervisor is the control
+# ---------------------------------------------------------------------------
+
+
+def test_the_idle_supervisor_is_sampled_apart_and_reads_zero_vram(make):
+    s = make()
+    s.sample(snapshot(idle_pid=400))
+    report = s.report()
+    assert report["models"] == {}
+    idle = report["idle"]
+    assert idle["samples"] == 1
+    assert idle["vram_bytes"] == {"last": 0, "p95": 0, "max": 0}
+    assert idle["anon_bytes"]["last"] == 200 * KiB
+    assert idle["mapped_bytes"]["last"] == 100 * KiB
+
+
+def test_no_idle_supervisor_reports_none(make):
+    s = make()
+    s.sample(snapshot(BOTH, idle_pid=None))
+    assert s.report()["idle"] is None
+
+
+# ---------------------------------------------------------------------------
+# unattributed and device, per pdev
+# ---------------------------------------------------------------------------
+
+
+def test_unattributed_is_sysfs_used_minus_every_tree_per_pdev(make):
+    s = make()
+    s.sample(snapshot(BOTH, idle_pid=400))
+    report = s.report()
+    assert report["device"] == {GPU: {"used_bytes": 13 * 1024 * MiB, "total_bytes": 32 * 1024 * MiB},
+                                IGPU: {"used_bytes": 2 * 1024 * MiB, "total_bytes": 4 * 1024 * MiB}}
+    gpu = 13 * 1024 * MiB - 4 * 1024 * MiB - 8 * 1024 * MiB
+    igpu = 2 * 1024 * MiB - 64 * KiB
+    assert report["unattributed"] == {GPU: {"last": gpu, "p95": gpu, "max": gpu},
+                                      IGPU: {"last": igpu, "p95": igpu, "max": igpu}}
+
+
+def test_the_idle_supervisors_vram_is_subtracted_too(make, proc: Path):
+    write_pid(proc, 400, 100, "llama-server", fdinfo={"3": drm("40", GPU, 1024)})
+    s = make()
+    s.sample(snapshot(idle_pid=400))
+    report = s.report()
+    assert report["idle"]["vram_bytes"]["last"] == 1024 * KiB
+    assert report["unattributed"][GPU]["last"] == 13 * 1024 * MiB - 1024 * KiB
+
+
+def test_a_loading_replicas_vram_is_not_unattributed(make):
+    s = make()
+    s.sample(snapshot({8080: replica("dense", 200, ready=False)}))
+    assert s.report()["unattributed"][GPU]["last"] == 13 * 1024 * MiB - 4 * 1024 * MiB
+
+
+def test_no_sysfs_means_no_unattributed_and_no_device(make, tmp_path: Path):
+    s = make(sysfs_root=tmp_path / "absent")
+    s.sample(snapshot(BOTH))
+    report = s.report()
+    assert report["unattributed"] == {} and report["device"] == {}
+    assert report["models"]["dense"]["vram_bytes"]["last"] == 4 * 1024 * MiB + 64 * KiB
+
+
+# ---------------------------------------------------------------------------
+# fault rates
+# ---------------------------------------------------------------------------
+
+
+def test_fault_rate_is_the_counter_delta_per_second(make, proc: Path, clock):
+    s = make()
+    s.sample(snapshot(BOTH))
+    clock.advance(10)
+    write_pid(proc, 201, 200, "llama-server", smaps={"Rss": 5000, "Anonymous": 3000, "Swap": 100},
+              fdinfo={"6": drm("11", GPU, 4 * 1024 * 1024)}, minflt=1500, majflt=30)
+    s.sample(snapshot(BOTH))
+    dense = s.report()["models"]["dense"]
+    assert dense["minflt_per_s"]["last"] == pytest.approx(50.0)  # (1500 - 1000) / 10 s
+    assert dense["majflt_per_s"]["last"] == pytest.approx(2.0)   # (30 - 10) / 10 s
+    moe = s.report()["models"]["moe"]
+    assert moe["minflt_per_s"]["last"] == 0.0 and moe["majflt_per_s"]["last"] == 0.0
+
+
+def test_a_respawned_replica_is_not_a_fault_burst(make, proc: Path, clock):
+    """The model's pid changes (crash, reload): the new tree's lifetime counters
+    are not a delta, so no rate point comes from it"""
+    s = make()
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    clock.advance(5)
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    write_pid(proc, 600, 100, "llama-server", smaps={"Rss": 10, "Anonymous": 5, "Swap": 0},
+              fdinfo={"6": drm("60", GPU, 1024)}, minflt=9_000_000, majflt=50_000)
+    clock.advance(5)
+    s.sample(snapshot({8080: replica("dense", 600)}))
+    dense = s.report()["models"]["dense"]
+    assert dense["samples"] == 3
+    assert dense["minflt_per_s"]["max"] == 0.0
+    assert dense["majflt_per_s"]["max"] == 0.0
+    clock.advance(5)
+    write_pid(proc, 600, 100, "llama-server", smaps={"Rss": 10, "Anonymous": 5, "Swap": 0},
+              fdinfo={"6": drm("60", GPU, 1024)}, minflt=9_000_100, majflt=50_010)
+    s.sample(snapshot({8080: replica("dense", 600)}))
+    dense = s.report()["models"]["dense"]
+    assert dense["minflt_per_s"]["last"] == pytest.approx(20.0)
+    assert dense["majflt_per_s"]["last"] == pytest.approx(2.0)
+
+
+def test_counters_going_down_never_make_a_negative_rate(make, proc: Path, clock):
+    """The worker exits and its faults leave the tree's sum: that tree contributes 0"""
+    s = make()
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    shutil.rmtree(proc / "201")
+    clock.advance(5)
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    dense = s.report()["models"]["dense"]
+    assert dense["minflt_per_s"]["last"] == 0.0
+    assert dense["majflt_per_s"]["last"] == 0.0
+
+
+def test_two_samples_at_the_same_instant_give_no_rate(make):
+    s = make()
+    s.sample(snapshot(BOTH))
+    s.sample(snapshot(BOTH))  # clock not advanced
+    rate = s.report()["models"]["dense"]["minflt_per_s"]
+    assert rate["last"] is None or math.isfinite(rate["last"])
+
+
+# ---------------------------------------------------------------------------
+# the window: last, nearest-rank p95, max, pruning
+# ---------------------------------------------------------------------------
+
+
+def set_dense_vram(proc: Path, kib: int) -> None:
+    write_pid(proc, 201, 200, "llama-server", smaps={"Rss": 5000, "Anonymous": 3000, "Swap": 100},
+              fdinfo={"6": drm("11", GPU, kib)}, minflt=1000, majflt=10)
+
+
+def test_last_p95_max_over_the_window(make, proc: Path, clock):
+    """20 points of 20..1 MiB, newest last: last is the newest (1 MiB), max 20 MiB,
+    and the nearest-rank p95 the ceil(0.95 * 20) = 19th smallest, 19 MiB"""
+    s = make()
+    for mib in range(20, 0, -1):
+        set_dense_vram(proc, mib * 1024)
+        s.sample(snapshot({8080: replica("dense", 200)}))
+        clock.advance(5)
+    vram = s.report()["models"]["dense"]["vram_bytes"]
+    assert vram == {"last": 1 * MiB, "p95": 19 * MiB, "max": 20 * MiB}
+
+
+def test_points_older_than_the_window_are_dropped(make, proc: Path, clock):
+    s = make()
+    set_dense_vram(proc, 100 * 1024)
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    clock.advance(7200 - 5)
+    set_dense_vram(proc, 10 * 1024)
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    assert s.report()["models"]["dense"]["vram_bytes"]["max"] == 100 * MiB
+    clock.advance(10)  # the first point is now 7205 s old
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    dense = s.report()["models"]["dense"]
+    assert dense["samples"] == 2
+    assert dense["vram_bytes"]["max"] == 10 * MiB
+
+
+def test_an_unloaded_model_stays_until_its_window_empties(make, clock):
+    """The window outlives the replica (P3-6 reports measured for unloaded models),
+    and report() prunes by the clock even when no sample names the model"""
+    s = make()
+    s.sample(snapshot(BOTH))
+    clock.advance(5)
+    s.sample(snapshot({8081: replica("moe", 300, engine="strata")}))
+    dense = s.report()["models"]["dense"]
+    assert dense["replicas"] == 0 and dense["samples"] == 1
+    clock.advance(7200)
+    assert "dense" not in s.report()["models"]
+
+
+def test_unattributed_has_its_own_window(make, sysfs: Path, clock):
+    s = make()
+    s.sample(snapshot(BOTH))
+    write_card(sysfs, "card1", GPU, used=20 * 1024 * MiB)
+    clock.advance(5)
+    s.sample(snapshot(BOTH))
+    gpu = s.report()["unattributed"][GPU]
+    assert gpu["last"] == 8 * 1024 * MiB
+    assert gpu["max"] == 8 * 1024 * MiB
+    assert s.report()["device"][GPU]["used_bytes"] == 20 * 1024 * MiB
+
+
+def test_models_keep_separate_windows(make, proc: Path, clock):
+    s = make()
+    s.sample(snapshot(BOTH))
+    clock.advance(5)
+    set_dense_vram(proc, 6 * 1024 * 1024)
+    s.sample(snapshot(BOTH))
+    models = s.report()["models"]
+    assert models["dense"]["vram_bytes"]["max"] == 6 * 1024 * MiB
+    assert models["moe"]["vram_bytes"] == {"last": 8 * 1024 * MiB, "p95": 8 * 1024 * MiB,
+                                           "max": 8 * 1024 * MiB}
