@@ -2,8 +2,9 @@
 A fake llama-server for contract tests, serving the endpoints the router touches
 
 Run it like llama-server: python tests/fake/llama_server.py --port N
---models-preset points at an INI whose sections name the models; unknown flags
-(--metrics, --no-models-autoload, ...) are accepted and ignored.
+--models-preset points at an INI whose sections name the models;
+--no-models-autoload is honoured on GET /props?model=X (without it the fake
+loads X, as llama.cpp does); other unknown flags (--metrics, ...) are ignored.
 
 Shapes follow what src/router.py reads, verified against it:
 - GET /health        -> {"status": "ok"} (the router's readiness probe)
@@ -14,7 +15,8 @@ Shapes follow what src/router.py reads, verified against it:
 - POST /models/unload-> 200, marks it not loaded
 - POST /v1/chat/completions -> OpenAI completion (stream and non-stream) with
                         usage + timings, 400 while the model is not loaded
-- GET /props         -> llama.cpp props
+- GET /props         -> llama.cpp props; ?model=X answers for X
+                        (default_generation_settings.n_ctx), 400 if X is not loaded
 - GET /metrics       -> Prometheus text
 
 Failure and timing injection, for the router's load-failure and cancel paths:
@@ -71,18 +73,21 @@ def parse_preset(path: str | None) -> dict[str, dict[str, Any]]:
     return models
 
 
-def create_app(preset_path: str | None) -> FastAPI:
+def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
     """
     Builds the FastAPI app for one fake llama-server instance
 
     Args:
         preset_path (str | None): INI naming the models this instance serves
+        autoload (bool)         : False under --no-models-autoload; True makes a
+                                  GET /props?model=X load X, as llama.cpp does
 
     Returns:
         FastAPI: the app, with model load state kept on app.state
     """
     app = FastAPI()
     app.state.presets = parse_preset(preset_path)
+    app.state.autoload = autoload
     app.state.loaded: set[str] = set()
     app.state.loading: set[str] = set()
     # model -> exit code of the worker that failed loading it
@@ -224,7 +229,20 @@ def create_app(preset_path: str | None) -> FastAPI:
                 "usage": usage, "timings": timings}
 
     @app.get("/props")
-    async def props() -> dict[str, Any]:
+    async def props(model: str | None = None):
+        if model is not None:
+            if model not in app.state.presets:
+                return JSONResponse(status_code=404, content={"error": f"unknown model {model!r}"})
+            if model not in app.state.loaded:
+                if not app.state.autoload:
+                    return JSONResponse(status_code=400,
+                                        content={"error": {"message": f"model {model!r} is not loaded",
+                                                           "type": "model_not_loaded"}})
+                # llama.cpp with autoload on loads whatever a request names, in this process
+                app.state.loaded.add(model)
+            preset = app.state.presets[model]
+            return {"model_alias": model, "model_path": preset["model"], "total_slots": 1,
+                    "default_generation_settings": {"n_ctx": preset["c"], "params": {}}}
         first = next(iter(app.state.presets.values()), {"c": 512, "model": ""})
         return {"role": "chat", "capabilities": {"model": True, "projector": False},
                 "model_path": first["model"], "model_alias": "fake", "webui": "",
@@ -255,6 +273,7 @@ def main() -> None:
     parser.add_argument("--port", type=int)
     parser.add_argument("--models-preset", default=None)
     parser.add_argument("--list-devices", action="store_true")
+    parser.add_argument("--no-models-autoload", action="store_true")
     args, _unknown = parser.parse_known_args()
     if args.list_devices:
         # The shape a Vulkan build prints: an iGPU enumerated ahead of the dGPU.
@@ -264,7 +283,8 @@ def main() -> None:
         return
     if args.port is None:
         parser.error("--port is required")
-    uvicorn.run(create_app(args.models_preset), host=args.host, port=args.port,
+    uvicorn.run(create_app(args.models_preset, autoload=not args.no_models_autoload),
+                host=args.host, port=args.port,
                 log_level="warning")
 
 

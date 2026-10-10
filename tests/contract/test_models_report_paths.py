@@ -87,6 +87,9 @@ def test_addon_path_prices_and_stamps_every_row(tmp_path: Path) -> None:
         assert priced["context_length"] == 2048
         # upstream meta survives the addon overlay (idle supervisor proxy is live)
         assert priced["meta"]["arch"] == "llama"
+        # the discovery fields follow context_length, not llama.cpp's own n_ctx
+        assert priced["max_model_len"] == 2048
+        assert priced["meta"]["n_ctx"] == 2048
     finally:
         proc.stop()
 
@@ -107,11 +110,17 @@ def test_filter_path_stamps_configured_models_without_upstream_rows(tmp_path: Pa
         ghost = rows["Ghost-p2"]
         assert ghost["owned_by"] == "llama-router"
         assert ghost["object"] == "model"
+        # no preset window, so nothing to mirror
+        assert "max_model_len" not in ghost and "meta" not in ghost
         # rows the fake does serve keep llama.cpp's own stamp and meta
         served = rows["FakeModel0-p2"]
         assert served["created"] == CREATED
         assert served["owned_by"] == "llama.cpp"
         assert served["context_length"] == 512  # per_slot_ctx: 1024 // 2 slots
+        # llama.cpp's meta.n_ctx is the whole 1024 across both slots; clients get one slot's
+        assert served["max_model_len"] == 512
+        assert served["meta"]["n_ctx"] == 512
+        assert served["meta"]["n_ctx_train"] == 1024
     finally:
         proc.stop()
 
@@ -132,5 +141,6 @@ def test_synthesize_path_stamps_rows_with_no_supervisor(tmp_path: Path) -> None:
             assert row["owned_by"] == "llama-router"
             assert row["context_length"] == 512  # per_slot_ctx: 1024 // 2 slots
             assert row["meta"] == {"n_ctx_train": 512, "n_ctx": 512}
+            assert row["max_model_len"] == 512
     finally:
         proc.stop()

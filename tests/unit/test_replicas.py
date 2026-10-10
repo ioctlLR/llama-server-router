@@ -88,7 +88,8 @@ def test_placement_masks_and_vulkan_map() -> None:
 
 def test_commands() -> None:
     assert llama_command("/bin/ls", 30000, "/p.ini") == ["/bin/ls", "--host", "0.0.0.0", "--port", "30000",
-                                                        "--models-preset", "/p.ini", "--metrics"]
+                                                        "--models-preset", "/p.ini",
+                                                        "--no-models-autoload", "--metrics"]
     assert idle_command("/bin/ls", 29999, "/p.ini")[-2:] == ["--no-models-autoload", "--metrics"]
     cfg = ModelCfg.model_validate({"engine": "strata", "venv": "/opt/strata/.venv", "strata-config": "/opt/s.json"})
     cmd = strata_command(cfg, 30001, "0,1")

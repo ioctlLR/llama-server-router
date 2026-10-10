@@ -221,8 +221,9 @@ class FakeWorld:
             app.state.presets = {model: {"c": 1024, "model": f"/models/{model}.gguf", "fail": None}}
             app.state.loaded.add(model)
         else:
-            kind = "idle" if "--no-models-autoload" in cmd else "llama"
-            app = create_app(_flag(cmd, "--models-preset"))
+            # Replicas and the idle supervisor share an argv; only the idle one sees no device.
+            kind = "idle" if env.get("CUDA_VISIBLE_DEVICES") == "" else "llama"
+            app = create_app(_flag(cmd, "--models-preset"), autoload="--no-models-autoload" not in cmd)
         app.state.load_gates = self.load_gates
         app.state.chat_gates = self.chat_gates
         app.state.fail_loads = self.fail_loads

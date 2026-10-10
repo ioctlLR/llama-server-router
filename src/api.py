@@ -684,6 +684,10 @@ async def proxy(full_path: str, request: Request):
             envelope["model"] = parsed["model"]
     except (json.JSONDecodeError, UnicodeDecodeError):
         pass
+    # a bodiless request names its model in the query (llama.cpp's GET /props?model=X),
+    # and must reach X's replica: another replica would answer for the wrong model
+    if "model" not in envelope and request.query_params.get("model"):
+        envelope["model"] = request.query_params["model"]
 
     # model doesn't exist
     requested_model = envelope.get("model", None)
