@@ -263,6 +263,21 @@ local models see little organic traffic and a calendar week would prove nothing.
    `scripts/soak-exercise.py`. Run the one-shot hardware exit
    criteria first (Strata nonzero VRAM, KV dense + hybrid, n-gram as mapped,
    Strata sizing line parses), then collect.
+
+   **Recorders deployed 2026-10-10** (P3.5-1 + P3.5-2, `/opt` at `452b6d7`,
+   backup `~/backups/llama-server-router-opt-2026-10-10.tar.gz`). The same
+   deploy carried the models-discovery fixes (`max_model_len`/`meta.n_ctx`,
+   `?model=` routing, `--no-models-autoload` on replicas) and the shutdown fix
+   (a signal mid-generation stopped the models only after uvicorn drained the
+   stream, 56 s measured on Strata, orphaning Strata's engine if the router was
+   killed in that window; now they stop at the signal). `soak-exercise.py`
+   passed 19/19 once its process filter stopped matching a `tee` of the router
+   log, and `/router/loads` held all ten of its loads with the right triggers.
+   **Caveat for P3.5:** the page-cache pair is not predictive for Strata: its
+   files total 97.5 GB (pack + first GGUF shard) but ~75 MB is resident even
+   right after a load, so the engine does not leave its weights in the page
+   cache and its reload stays ~17 s either way. The llama.cpp rows are
+   meaningful (27B: 4 s fully cached, Coder-Next: 26 s cold).
 5. **Collection is a sample count, not a week**: each model loaded repeatedly at
    varied context fill (`scripts/benchmark-prompt-cache.py` drives this), warm
    and forced-cold reloads for P3.5, plus whatever the local-model work adds.

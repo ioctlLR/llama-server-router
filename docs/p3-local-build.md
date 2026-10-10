@@ -110,7 +110,7 @@ Recorders first, so every later swap and load is data.
 |---|---|---|---|---|
 | 1 | P3.5-1 page-cache residency | mid | fast | strong |
 | 2 | P3.5-2 load-event recorder | fast | mid | strong |
-| — | **deploy** (cards 1-2); every later swap is recorded | | | |
+| — | **deploy** (cards 1-2), **done 2026-10-10** (`452b6d7`); every later swap is recorded | | | |
 | 3 | P3-0 fdinfo probe (gate) | — | strong | mid |
 | — | **hardware**: probe with `--dump` while 27B and Coder-Next are each loaded, fixtures into `tests/fixtures/proc/`; `llama-fit-params` once per llama.cpp model on an empty card, output into `tests/fixtures/fit/` | | | |
 | 4 | P3-1 process-tree ledger | fast | mid | strong |
