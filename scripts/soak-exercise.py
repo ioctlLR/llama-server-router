@@ -34,7 +34,9 @@ import time
 
 import httpx
 
-ENGINE_PROCS = re.compile(r"llama-server|Strata/engine/strata|serve/server\.py")
+# Anchored to the executable: a process merely naming a path under llama-server-router
+# (a `tee .../router.log` capturing the router's output) is not an engine.
+ENGINE_PROCS = re.compile(r"^\S*llama-server(\s|$)|^\S*Strata/engine/strata(\s|$)|^\S*python\S*\s+\S*serve/server\.py")
 
 
 class Run:
