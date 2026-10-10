@@ -47,8 +47,10 @@ model (fresh context also suits the small models):
    that fails on the tree (an invariant in the Hypothesis machines where the
    defect is one case of a rule, with the found sequence pinned beside it),
    and the finding in `docs/reviews/<card>.md` under `## Round <n>` names those
-   tests, the file:line and why it matters, not the fix. A round with no
-   findings commits the work, the tests and the review file.
+   tests, the file:line and why it matters, not the fix. Probes are written
+   into `tests/stateful/` from the start, and a later round reads only the
+   latest round of the review file: the suite checks the earlier outcomes. A
+   round with no findings commits the work, the tests and the review file.
 4. **Fix** (the implementer): make the latest round's tests pass by changing
    the implementation, never the tests, and append the outcome under each
    finding. A test it thinks is wrong stays failing with `Outcome: disputed`,

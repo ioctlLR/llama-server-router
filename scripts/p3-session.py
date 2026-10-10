@@ -69,11 +69,17 @@ implementation. Run the full suite; everything passes. Do not commit: the work
 is reviewed before it is committed.""",
     "review": """\
 Phase: REVIEW card {card}, round {round}. You own the tests and nothing else:
-write only under `tests/` and to `docs/reviews/{card}.md` (scratch probes go in
-/tmp), never the implementation. The work under review is uncommitted:
+write only under `tests/` and to `docs/reviews/{card}.md`, never the
+implementation. The work under review is uncommitted:
 `git status` lists it, `git diff` shows the changes to tracked files, and an
 untracked file is new (read it whole, except `docs/reviews/{card}.md`). Read it
 against the spec below and run the full suite.{tampered}{earlier}
+
+Probe in the test tree, not in /tmp: a randomized probe is a Hypothesis machine
+or an invariant added to the ones under `tests/stateful/`, written there from
+the start, so it stays for the next round instead of being rebuilt; first see
+whether the invariants already there cover what you want to probe. /tmp is
+only for a one-off check you will not keep.
 
 Each real defect becomes a test that fails because of it, in the tier CLAUDE.md
 names. Where the defect is one case of a rule the state should always keep (a
@@ -109,12 +115,16 @@ a finding without a test is fixed or `Outcome: declined, <why>`. Run the full
 suite; everything passes except the tests you disputed. Do not commit: the next
 review round checks the outcomes.""",
 }
-EARLIER_ROUNDS = """ The earlier rounds are in `docs/reviews/{card}.md`
-(`grep -n '^## \\|Outcome:'` finds them): check each `Outcome:` against the
-code and its tests. Decide each `Outcome: disputed` under the latest round:
-if the fix round is right, correct or remove the test and say so; if not, say
-why the test stands (it stays a finding). Then review the whole of the work
-again, not only what the fixes changed."""
+EARLIER_ROUNDS = """ Read only the latest round of `docs/reviews/{card}.md`
+(`grep -n '^## '` gives its first line; read from there to the end), not the
+earlier ones: every earlier finding is pinned by a test, so the suite checks
+those outcomes, and the round after each one already read it. For each finding
+of the latest round, its tests passing is the check; read the fix's diff only
+to see that it fixes the rule rather than special-casing the test's input
+(that is a finding). Decide each `Outcome: disputed`: if the fix round is
+right, correct or remove the test and say so; if not, say why the test stands
+(it stays a finding). Then review the whole of the work again, not only what
+the fixes changed."""
 TAMPERED = """ These files under `tests/` changed after the fix round
 started, and a fix round may not touch tests: {files}. Read `git diff` of each
 first; restore what weakened a test, and treat the change as a finding."""
