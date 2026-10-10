@@ -38,6 +38,7 @@ memory values carry a " KiB" suffix; there is no NVIDIA driver on this box
 import argparse
 import shutil
 import sys
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -152,6 +153,13 @@ def drm_clients_for_pid(pid: int, proc_root: str | Path) -> list[DrmClient]:
     return out
 
 
+def read_stat(pid: int, proc_root: str | Path) -> str:
+    """<proc_root>/<pid>/stat as text whatever the comm holds: the comm is the
+    task's raw name bytes, so a fixed codec with replacement keeps an 8-bit
+    name from raising (the fields the probe reads are ASCII after it)."""
+    return (Path(proc_root) / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+
+
 def read_ppid(pid: int, proc_root: str | Path) -> int | None:
     """Field 4 of <proc_root>/<pid>/stat: split after the last `) ` so a comm
     containing spaces and parens (e.g. `strata worker (x)`) parses.
@@ -162,7 +170,7 @@ def read_ppid(pid: int, proc_root: str | Path) -> int | None:
     not as a short line: 14008 reads of /proc/*/stat over 10 s beside 8
     threads spawning /bin/true gave 0 malformed lines and 54 OSErrors."""
     try:
-        stat = (Path(proc_root) / str(pid) / "stat").read_text()
+        stat = read_stat(pid, proc_root)
     except OSError:
         return None
     tail = stat.rpartition(") ")[2].split()
@@ -176,7 +184,7 @@ def read_ppid(pid: int, proc_root: str | Path) -> int | None:
 
 def read_comm(pid: int, proc_root: str | Path) -> str:
     try:
-        stat = (Path(proc_root) / str(pid) / "stat").read_text()
+        stat = read_stat(pid, proc_root)
     except OSError:
         return "?"
     # comm is between the first "(" and the last ")"; it may contain spaces
@@ -205,11 +213,15 @@ def trees_under(router_pid: int, proc_root: str | Path) -> list[tuple[int, list[
             children.setdefault(ppid, []).append(int(entry.name))
     trees: list[tuple[int, list[int]]] = []
     for child in sorted(children.get(router_pid, [])):
-        pids, queue = [], [child]
+        # One scan is not atomic: a reused pid can put a cycle in the ppids.
+        pids, queue, seen = [], deque([child]), {child}
         while queue:
-            pid = queue.pop(0)
+            pid = queue.popleft()
             pids.append(pid)
-            queue.extend(sorted(children.get(pid, [])))
+            for kid in sorted(children.get(pid, [])):
+                if kid not in seen:
+                    seen.add(kid)
+                    queue.append(kid)
         trees.append((child, pids))
     return trees
 

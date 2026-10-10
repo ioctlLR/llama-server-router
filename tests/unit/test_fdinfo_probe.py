@@ -560,3 +560,17 @@ def test_main_verdict_is_na_when_delta_is_at_or_below_baseline(
     out = capsys.readouterr().out
     assert "0000:03:00.0 within 5%: n/a" in out
     assert "at or below baseline" in out
+
+
+def test_probe_terminates_on_a_ppid_cycle_and_reads_byte_names(probe, tmp_path: Path) -> None:
+    """The two P3-1 review findings in the probe's own walk: a non-atomic scan can
+    put a ppid cycle under the router (pid reuse: here the router's own ppid
+    reads as its grandchild), and a comm is raw bytes"""
+    root = tmp_path / "proc"
+    mkpid(root, 100, "python", 202)  # the cycle 100 -> 200 -> 201 -> 202 -> 100
+    mkpid(root, 200, "python", 100)
+    mkpid(root, 201, "x", 200)
+    mkpid(root, 202, "x", 201)
+    (root / "201" / "stat").write_bytes(b"201 (caf\xe9\xff) S 200 201 201 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+    assert probe.trees_under(100, root) == [(200, [200, 201, 202, 100])]
+    assert probe.read_comm(201, root) == "caf\ufffd\ufffd"

@@ -22,6 +22,7 @@ sampler of live trees must survive process churn.
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 
 PROC_ROOT = Path("/proc")
@@ -115,10 +116,10 @@ def tree(pid: int, proc_root: str | Path = PROC_ROOT) -> list[int]:
         if ppid is not None:
             children.setdefault(ppid, []).append(int(entry.name))
     out: list[int] = []
-    queue = [pid]
+    queue = deque([pid])
     visited = {pid}
     while queue:
-        current = queue.pop(0)
+        current = queue.popleft()
         out.append(current)
         for child in sorted(children.get(current, [])):
             if child not in visited:
