@@ -36,13 +36,21 @@ PLAN = REPO / "docs" / "p3-local-build.md"
 BRANCH = "p3-footprint"
 HERMES_PROVIDER = "llama-server-router"  # the providers: key in ~/.hermes/config.yaml
 PI_PROVIDER = "local-model"  # pi-local-models' provider, pointed at the router (~/.pi/agent/models.json)
-# tier -> (model id, Hermes --reasoning level or None for the model's default).
+# tier -> (model id, Hermes --reasoning level or None for the model's default,
+#          per-request sampling overrides or None for the preset's).
 # Under pi, "none" becomes P3_THINKING=off, which the p3-guard extension turns into
-# chat_template_kwargs.enable_thinking=false on every request (pi-local-models has no knob).
-TIERS: dict[str, tuple[str, str | None]] = {
-    "strong": ("Qwen3.8-Flash-Next", None),
-    "mid": ("Qwen3.8-27B", None),
-    "fast": ("Qwen3.6-35B-A3B", "none"),
+# chat_template_kwargs.enable_thinking=false on every request (pi-local-models has no knob),
+# and the sampling dict travels as P3_SAMPLING (JSON), which the guard merges into every
+# request body; llama.cpp takes a request's sampling over the preset's. Hermes gets neither
+# sampling knob, only --reasoning.
+# fast thinks: writing tests from a spec and reviewing are reasoning work. fast-nothink is
+# the same model for the fully specified implement cards, with Qwen's non-thinking sampling
+# (temp 0.7, top-p 0.8; the 35B-A3B preset carries the thinking-mode 0.6 / 0.95).
+TIERS: dict[str, tuple[str, str | None, dict[str, float] | None]] = {
+    "strong": ("Qwen3.8-Flash-Next", None, None),
+    "mid": ("Qwen3.8-27B", None, None),
+    "fast": ("Qwen3.6-35B-A3B", None, None),
+    "fast-nothink": ("Qwen3.6-35B-A3B", "none", {"temperature": 0.7, "top_p": 0.8}),
 }
 PI_THINKING = {"none": "off"}
 # pi: only the tools a phase needs (Hermes's terminal,file,todo). The todo tool and the
@@ -183,7 +191,7 @@ def main() -> None:
     who = row["implement"] if a.phase == "fix" else row[a.phase]
     if who not in TIERS:
         sys.exit(f"card {a.card} has no {a.phase} phase ({who!r} in the Order table)")
-    model, reasoning = TIERS[who]
+    model, reasoning, sampling = TIERS[who]
 
     review = REPO / "docs" / "reviews" / f"{a.card}.md"
     # Only "## Round <n>" counts: a fix session may add a heading like "## Round 1 Outcomes".
@@ -217,7 +225,8 @@ def main() -> None:
     ])
 
     if a.print:
-        print(f"# model: {model}\n\n{prompt}")
+        print(f"# model: {model} (tier {who}; thinking {'off' if reasoning == 'none' else 'default'}; "
+              f"sampling {json.dumps(sampling) if sampling else 'preset'})\n\n{prompt}")
         return
     branch = git("rev-parse", "--abbrev-ref", "HEAD")
     if branch != BRANCH:
@@ -236,8 +245,10 @@ def main() -> None:
     with os.fdopen(fd, "w") as f:
         f.write(prompt)
     agent = "hermes" if a.hermes else "pi"
-    print(f"[p3-session] {a.card} {a.phase} on {model} via {agent} (prompt: {path})", flush=True)
+    print(f"[p3-session] {a.card} {a.phase} on {model} (tier {who}) via {agent} (prompt: {path})", flush=True)
     if a.hermes:
+        if sampling:
+            print(f"[p3-session] Hermes has no sampling override; {who}'s {sampling} is not applied", flush=True)
         # Only the toolsets a phase needs: the full set's schemas cost ~8k prompt tokens,
         # and browser/delegation/cron would let a session act outside its card.
         argv = ["hermes", "chat", "--provider", HERMES_PROVIDER, "-m", model,
@@ -251,8 +262,13 @@ def main() -> None:
     os.chdir(REPO)
     os.environ["P3_CARD"] = a.card
     os.environ["P3_PHASE"] = a.phase
+    # Only this tier's knobs reach the guard, not whatever a parent shell exported.
+    os.environ.pop("P3_THINKING", None)
+    os.environ.pop("P3_SAMPLING", None)
     if reasoning is not None:
         os.environ["P3_THINKING"] = PI_THINKING[reasoning]
+    if sampling:
+        os.environ["P3_SAMPLING"] = json.dumps(sampling)
     argv = ["pi", "--provider", PI_PROVIDER, "--model", model, "--tools", PI_TOOLS,
             "--name", f"{a.card} {a.phase} r{rnd}", "--", prompt]
     os.execvp("pi", argv)

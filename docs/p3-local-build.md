@@ -19,7 +19,8 @@ a swap** (measured: 27B ~4-8 s, 35B-A3B ~9 s cold, Flash-Next ~17-23 s; the
 |---|---|---|---|---|
 | strong | `Qwen3.8-Flash-Next` | Strata | strongest (~Haiku); 200k context, ~63 tok/s | **Reviewer** of most cards; implementer of the cards that are mostly reasoning (fdinfo investigation, KV math) |
 | mid | `Qwen3.8-27B` | llama.cpp Vulkan | thinking, tuned for low token use; fully in VRAM, ~40 tok/s; best of the three on agentic, tool-use and coding benchmarks; 200k per slot | **Implementer** of most cards; writes the tests that need reasoning |
-| fast | `Qwen3.6-35B-A3B` | llama.cpp Vulkan | MoE run non-thinking (`TIERS` reasoning `none`: pi sends `enable_thinking=false`); fully in VRAM; 200k per slot, 3 slots | **Test writer** from the card's spec; implementer of the fully specified cards (parsers against fixture lines, endpoint wiring, dashboard, docs) |
+| fast | `Qwen3.6-35B-A3B` | llama.cpp Vulkan | MoE (~3B active), thinking, so the thinking costs little wall time; the preset's sampling (temp 0.6, top-p 0.95) is Qwen's thinking-mode set; fully in VRAM; 200k per slot, 3 slots | **Test writer** from the card's spec; reviewer of P3-4. Writing tests from a spec is reasoning work: P3.5-2's non-thinking tests missed spec cases Claude had to add |
+| fast-nothink | `Qwen3.6-35B-A3B` | llama.cpp Vulkan | the same model with thinking off and Qwen's non-thinking sampling (temp 0.7, top-p 0.8, sent per request) | **Implementer** of the fully specified cards (parsers against fixture lines, endpoint wiring, dashboard, docs), and so their fix rounds |
 
 The roles were first assigned the other way round (27B as the
 instruction-follower, Coder-Next as the coder); card P3.5-1 ran that way, and
@@ -119,10 +120,10 @@ Recorders first, so every later swap and load is data.
 | — | **deploy** (cards 3-5); footprints accumulate | | | |
 | 6 | P3-3 GGUF reader | fast | mid | strong |
 | 7 | P3-4 estimator (weights, KV per layer, buffers) | mid | strong | fast |
-| 8 | P3-5 engine log parsers | mid | fast | strong |
-| 9 | P3-6 `GET /router/footprint` | mid | fast | strong |
+| 8 | P3-5 engine log parsers | mid | fast-nothink | strong |
+| 9 | P3-6 `GET /router/footprint` | mid | fast-nothink | strong |
 | 10 | P3-7 fit-oracle diff script | fast | mid | strong |
-| 11 | P3-8 dashboard tile + docs | — | fast | strong |
+| 11 | P3-8 dashboard tile + docs | — | fast-nothink | strong |
 | — | **deploy** (install `gguf` into `/opt`'s venv); hardware exit checks; collection | | | |
 
 Card 3 is a gate: if fdinfo does not report a Vulkan `llama-server`'s VRAM,
@@ -141,8 +142,13 @@ git, writes to `AGENTS.md`/`.hermes.md`/`.pi/`, and `git commit` outside a
 review phase (`P3_PHASE`); a review writes only `tests/` and its review file
 in the repo, and a fix nothing under `tests/` (its write/edit tools and shell
 redirects; the launcher snapshots `tests/` when a fix starts and tells the next
-review which files changed anyway). `P3_THINKING=off` makes it send
-`chat_template_kwargs.enable_thinking=false` for the fast tier. `--hermes` runs
+review which files changed anyway). A tier's thinking and sampling reach
+requests through the guard too (pi has no command-line knob for either):
+`P3_THINKING=off` makes it send `chat_template_kwargs.enable_thinking=false`,
+and `P3_SAMPLING` (JSON, e.g. `{"temperature": 0.7, "top_p": 0.8}`) is merged
+into every request body, which llama.cpp prefers over the preset's sampling;
+the launcher sets both from `TIERS` (`fast-nothink` uses both). Hermes takes
+only `--reasoning`, so `--hermes` runs a tier's sampling at the preset's. `--hermes` runs
 the phase under Hermes as before (`~/.hermes/config.yaml` provider
 `llama-server-router`). Then, on `p3-footprint`:
 
