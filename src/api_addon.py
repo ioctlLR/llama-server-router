@@ -331,4 +331,30 @@ def build_models_report(
                 entry["context_length"] = ctx
                 entry["meta"] = {"n_ctx_train": ctx, "n_ctx": ctx}
             data.append(entry)
-    return {"object": "list", "data": [ensure_openai_fields(row, created) for row in data]}
+    return {"object": "list", "data": [ensure_openai_fields(discovery_fields(row), created) for row in data]}
+
+
+def discovery_fields(row: dict[str, Any]) -> dict[str, Any]:
+    """
+    Mirrors a row's context_length into the fields clients actually discover it by
+
+    No client reads a top-level context_length from a generic OpenAI-compatible
+    listing. llama.cpp-aware clients (Hermes, Crush, Zed, Goose) read meta.n_ctx,
+    and vLLM-aware ones (Continue, LiteLLM, pi-local-models) read max_model_len;
+    without them each falls back to its own default (128k, 1M, ...). meta.n_ctx is
+    overwritten, not kept: llama.cpp's is the whole context across slots, which a
+    client would overrun, and it is absent while a model is unloaded.
+
+    Args:
+        row (dict): A report row, after context_length is settled
+
+    Returns:
+        dict: A copy with max_model_len and meta.n_ctx set (unchanged without a context_length)
+    """
+    ctx = row.get("context_length")
+    if not isinstance(ctx, int) or ctx <= 0:
+        return row
+    out = dict(row)
+    out["max_model_len"] = ctx
+    out["meta"] = {**(out.get("meta") or {}), "n_ctx": ctx}
+    return out

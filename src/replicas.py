@@ -203,14 +203,21 @@ class Placement:
 
 
 def llama_command(exe: str, port: int, presets_path: str) -> list[str]:
-    """A bare llama-server multi-model supervisor on port, serving the whole preset."""
-    return [exe, "--host", "0.0.0.0", "--port", str(port), "--models-preset", presets_path, "--metrics"]
+    """
+    A bare llama-server multi-model supervisor on port, serving the whole preset
+
+    It autoloads nothing: the router loads the one model through POST /models/load.
+    With autoload on, any request naming another preset model (a client's
+    `GET /props?model=X` probe) made the supervisor load X itself, on this
+    replica's GPUs and outside the router's accounting.
+    """
+    return [exe, "--host", "0.0.0.0", "--port", str(port), "--models-preset", presets_path,
+            "--no-models-autoload", "--metrics"]
 
 
 def idle_command(exe: str, port: int, presets_path: str) -> list[str]:
-    """The idle metadata supervisor: the bare supervisor that autoloads nothing."""
-    return [exe, "--host", "0.0.0.0", "--port", str(port), "--models-preset", presets_path,
-            "--no-models-autoload", "--metrics"]
+    """The idle metadata supervisor: a replica's argv; its empty device env is what makes it idle."""
+    return llama_command(exe, port, presets_path)
 
 
 def strata_command(cfg: ModelCfg, port: int, mask: str) -> list[str]:
