@@ -245,6 +245,17 @@ model like `GPUMonitor`; per model: last, p95, max of VRAM, anon, mapped, fault
 rate. `unattributed` = sysfs used − Σ trees − the idle supervisor. The idle
 supervisor is sampled too and must read ~0 VRAM (it is the control).
 
+Wiring facts (not design; the shape is the tests'): the pids come from
+`Scheduler.inspect()` (`replicas[port]` carries `model`, `pid`, `engine`;
+`idle` carries `pid`), each tree from P3-1's `measure.tree`/`vram_bytes`/`ram`.
+sysfs is per card (`/sys/class/drm/card*/device/mem_info_vram_used`, the card's
+pdev from `device/uevent`'s `PCI_SLOT_NAME`, as P3-0's probe reads it), so
+`unattributed` is per pdev, against the trees' `per_pdev`. Every reader takes a
+root (proc, sysfs) and the sampler a clock, so the tests run on fixture trees
+and fake time, with no `main.py` and no real `/proc`. Fault rate is faults per
+second between two samples of the same tree; a replica respawned under a new
+pid (counters reset) or gone must not produce a negative or spurious rate.
+
 ### P3-3 GGUF reader
 
 Add `gguf` (PyPI) to `docker/requirements.txt`. `src/footprint/gguf_meta.py`:
