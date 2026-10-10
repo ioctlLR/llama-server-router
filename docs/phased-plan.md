@@ -474,6 +474,49 @@ visibly.
   for the draft head) -> 7356 slots`) parses into the same units the estimator
   uses; if it cannot, the estimator has no ground truth to be diffed against.
 
+### P3-0 fdinfo probe (gate): dev box results (2026-10-10)
+
+Probe: `scripts/fdinfo-probe.py`, unit-pinned by `tests/unit/test_fdinfo_probe.py`.
+Run on the dev box (kernel 7.0.0-38-generic, amdgpu, uid 1000) against the
+live router (pid 554339) while its only loaded model was Qwen3.8-Flash-Next
+on Strata — the session's own model. The 27B (llama.cpp **Vulkan**, the
+global `llama-server-executable`) and Coder-Next (llama.cpp **ROCm**, its
+per-model `llama-server-executable` = `build-rocm/bin/llama-server` in
+`configs/config.json`) runs are a hardware step: loading them would evict
+the session. The ROCm run decides the gate for Coder-Next **independently**
+of the Vulkan one: ROCm allocates through `/dev/kfd`, and whether those
+buffers show in the render node's `drm-memory-vram` is exactly the open
+question the gate exists for, so a Vulkan pass says nothing about it.
+
+| tree (Strata, Qwen3.8-Flash-Next) | card | tree sum, deduped by (pdev, client id) | sysfs `mem_info_vram_used` | within 5%? |
+|---|---|---|---|---|
+| pid 555961 → engine 555963 | card1 dGPU `0000:03:00.0` | 32194.4 MiB (client 447) | 32398.4 MiB, scan delta 0.0 MiB (3 samples) | **yes** (diff 0.6%; unattributed 204.1 MiB) |
+| same tree | card2 iGPU `0000:7b:00.0` | 0.0 MiB — 32 KiB (client 448) | 1627.9 MiB | no — the card's VRAM users are desktop clients (gnome-shell 1.16 GiB, browsers); the replica's 32 KiB is reported and small |
+
+- The whole 31.4 GiB sits in the tree's **grandchild** (engine 555963, child
+  of the serve wrapper 555961): a parent-only scan reads 0, a tree scan
+  reads the model. fdinfo sees the Vulkan/RADV client — this box has no
+  NVIDIA driver (`/proc/driver/nvidia` absent), so the NVML fallback had
+  nothing to cross-check here.
+- The 204 MiB `unattributed` on card1 belongs to no process: scanning every
+  pid's fdinfo (`grep drm-pdev /proc/*/fdinfo/*`) shows the only other
+  card1 clients are ptyxis, Xwayland, resources and gnome-text-edit at
+  0–12 KiB each — the floor is display scanout (4 DP outputs). The ledger's
+  `unattributed` row makes it visible rather than absorbing it.
+- Baseline-insensitive: for any idle floor F in [0, 204 MiB] (the
+  unattributed reading bounds it), tree vs (used − F) stays within 0.7%.
+  A hardware step records the true idle floor as `--baseline-mib`.
+- `--dump DIR` fixtures replay: probing `--proc-root DIR` reproduces the
+  same tree sums from the copied `stat`/`smaps_rollup`/fdinfo files, so
+  P3-1 starts with a real engine's proc tree (tmpfs `/tmp` on this box —
+  move fixtures into the checkout before committing them).
+
+Hardware step per engine (Andrew/Claude), with 27B and Coder-Next loaded:
+
+    scripts/fdinfo-probe.py <router-pid>                    # tree sums vs sysfs
+    scripts/fdinfo-probe.py <router-pid> --dump <fixture-dir>
+    scripts/fdinfo-probe.py <router-pid> --baseline-mib <idle floor>
+
 ## P3.5 — Reload cost, measured
 
 Eviction optimizes reload cost, and it cannot be calibrated before it is
