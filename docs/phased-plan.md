@@ -271,8 +271,9 @@ local models see little organic traffic and a calendar week would prove nothing.
    (a signal mid-generation stopped the models only after uvicorn drained the
    stream, 56 s measured on Strata, orphaning Strata's engine if the router was
    killed in that window; now they stop at the signal). `soak-exercise.py`
-   passed 19/19 once its process filter stopped matching a `tee` of the router
-   log, and `/router/loads` held all ten of its loads with the right triggers.
+   passed 18/19; the one failure was its process filter matching a `tee` of the
+   router log as an orphan (the 27B worker was gone, VRAM back to 57 MiB; filter
+   fixed in `452b6d7`, not re-run), and `/router/loads` held all ten of its loads with the right triggers.
    **Caveat for P3.5:** the page-cache pair is not predictive for Strata: its
    files total 97.5 GB (pack + first GGUF shard) but ~75 MB is resident even
    right after a load, so the engine does not leave its weights in the page
