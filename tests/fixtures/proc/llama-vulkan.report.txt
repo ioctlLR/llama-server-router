@@ -1,0 +1,13 @@
+[fdinfo-probe] router pid 738128; proc root /proc; 1 tree(s); 4 duplicate client(s) dropped
+[fdinfo-probe] tree 738199 (llama-server) pids 738199 738249: vram holders [738199, 738249], gtt 1669.1 MiB
+[fdinfo-probe]   pid 738199 fd 3: driver=amdgpu pdev=0000:7b:00.0 client=508 vram=0.0 MiB gtt=2.0 MiB
+[fdinfo-probe]   pid 738199 fd 5: driver=amdgpu pdev=0000:03:00.0 client=509 vram=0.0 MiB gtt=2.0 MiB
+[fdinfo-probe]   pid 738249 fd 3: driver=amdgpu pdev=0000:7b:00.0 client=510 vram=0.0 MiB gtt=2.0 MiB
+[fdinfo-probe]   pid 738249 fd 6: driver=amdgpu pdev=0000:03:00.0 client=511 vram=30526.1 MiB gtt=1663.1 MiB
+[fdinfo-probe]   tree vram pdev 0000:03:00.0 = 30526.1 MiB
+[fdinfo-probe]   tree vram pdev 0000:7b:00.0 = 0.0 MiB
+[fdinfo-probe] total (deduped): vram 30526.2 MiB gtt 1669.1 MiB
+[fdinfo-probe] sysfs card1 pdev 0000:03:00.0 mem_info_vram_used before=30583.5 MiB after=30583.5 MiB delta=0.0 MiB
+[fdinfo-probe] sysfs card2 pdev 0000:7b:00.0 mem_info_vram_used before=1666.1 MiB after=1666.1 MiB delta=0.0 MiB
+[fdinfo-probe] pdev 0000:03:00.0 within 5%: yes (tree 30526.1 MiB vs sysfs delta 30526.5 MiB, diff 0.0%, unattributed 57.4 MiB)
+[fdinfo-probe] pdev 0000:7b:00.0 within 5%: no (tree 0.0 MiB vs sysfs delta 1609.1 MiB, diff 100.0%, unattributed 1666.0 MiB)

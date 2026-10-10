@@ -1,0 +1,11 @@
+[fdinfo-probe] router pid 738128; proc root /proc; 1 tree(s); 0 duplicate client(s) dropped
+[fdinfo-probe] tree 738585 (python) pids 738585 738587: vram holders [738587], gtt 10.1 MiB
+[fdinfo-probe]   pid 738587 fd 7: driver=amdgpu pdev=0000:03:00.0 client=520 vram=32033.1 MiB gtt=8.1 MiB
+[fdinfo-probe]   pid 738587 fd 8: driver=amdgpu pdev=0000:7b:00.0 client=521 vram=0.0 MiB gtt=2.0 MiB
+[fdinfo-probe]   tree vram pdev 0000:03:00.0 = 32033.1 MiB
+[fdinfo-probe]   tree vram pdev 0000:7b:00.0 = 0.0 MiB
+[fdinfo-probe] total (deduped): vram 32033.1 MiB gtt 10.1 MiB
+[fdinfo-probe] sysfs card1 pdev 0000:03:00.0 mem_info_vram_used before=32237.2 MiB after=32237.2 MiB delta=0.0 MiB
+[fdinfo-probe] sysfs card2 pdev 0000:7b:00.0 mem_info_vram_used before=1651.7 MiB after=1651.7 MiB delta=0.0 MiB
+[fdinfo-probe] pdev 0000:03:00.0 within 5%: yes (tree 32033.1 MiB vs sysfs delta 32180.2 MiB, diff 0.5%, unattributed 204.1 MiB)
+[fdinfo-probe] pdev 0000:7b:00.0 within 5%: no (tree 0.0 MiB vs sysfs delta 1594.7 MiB, diff 100.0%, unattributed 1651.6 MiB)

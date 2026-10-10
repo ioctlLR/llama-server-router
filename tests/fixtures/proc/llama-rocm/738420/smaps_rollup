@@ -1,0 +1,23 @@
+60f1483e2000-7fff8fa23000 ---p 00000000 00:00 0                          [rollup]
+Rss:            23212304 kB
+Pss:            23114386 kB
+Pss_Dirty:      22835788 kB
+Pss_Anon:         445756 kB
+Pss_File:         128398 kB
+Pss_Shmem:      22540232 kB
+Shared_Clean:     190164 kB
+Shared_Dirty:          0 kB
+Private_Clean:    186352 kB
+Private_Dirty:  22835788 kB
+Referenced:     23062084 kB
+Anonymous:        445756 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB

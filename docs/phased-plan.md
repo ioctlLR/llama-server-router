@@ -517,6 +517,35 @@ Hardware step per engine (Andrew/Claude), with 27B and Coder-Next loaded:
     scripts/fdinfo-probe.py <router-pid> --dump <fixture-dir>
     scripts/fdinfo-probe.py <router-pid> --baseline-mib <idle floor>
 
+**Hardware step, done 2026-10-10 (Claude): the gate passes on all three
+engines.** The deployed router (`/opt`, `510a1f6`) loaded each model in turn
+on the dGPU, and the probe ran with the measured idle floor (router stopped,
+nothing loaded: card1 `mem_info_vram_used` = 57 MiB) as `--baseline-mib 57`:
+
+| engine (model) | fdinfo tree, deduped | sysfs used − 57 MiB | diff | unattributed |
+|---|---|---|---|---|
+| llama.cpp Vulkan (Qwen3.8-27B) | 30526.1 MiB, all in the worker (grandchild) | 30526.5 MiB | 0.0% | 57.4 MiB |
+| llama.cpp ROCm (Qwen3-Coder-Next) | 31729.3 MiB, all in the worker | 31876.4 MiB | 0.5% | 204.1 MiB |
+| Strata HIP (Qwen3.8-Flash-Next) | 32033.1 MiB, all in the engine | 32180.2 MiB | 0.5% | 204.1 MiB |
+
+- **ROCm allocations do show in the render node's fdinfo**, so P3-1 and P3-2
+  go ahead as written. The open question was whether `/dev/kfd` buffers
+  would be invisible there; they are not.
+- **Correction to the 204 MiB reading above:** it is not display scanout.
+  The idle floor is 57 MiB, and the Vulkan engine leaves exactly that
+  unattributed. Both HIP engines (llama.cpp ROCm and Strata) leave 204 MiB,
+  i.e. **~147 MiB per ROCm process that fdinfo does not report** (runtime/KFD
+  allocations, presumably). P3-2's `unattributed` will show it whenever a HIP
+  engine is resident; it is inside the 5% gate.
+- The Vulkan worker shows 4 duplicate `(pdev, client id)` sightings (one
+  client seen through several fds), which the dedup drops.
+- Fixtures, committed: `tests/fixtures/proc/{llama-vulkan,llama-rocm,strata}/`
+  (each replays as `--proc-root` to the same sums, router pid 738128) with
+  the probe's report beside each; `tests/fixtures/fit/` holds
+  `llama-fit-params` for each llama.cpp model on the empty card (see its
+  README for what the fit leaves out: `mmproj` and the MTP draft model, so
+  27B's projected 25571 MiB undercounts its measured 30526 MiB).
+
 ## P3.5 — Reload cost, measured
 
 Eviction optimizes reload cost, and it cannot be calibrated before it is
