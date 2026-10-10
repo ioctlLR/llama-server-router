@@ -43,13 +43,23 @@ model (fresh context also suits the small models):
    it. No commit.
 3. **Review** (strong, or another tier where strong implemented): the
    uncommitted work against the spec. A model does not review its own diff.
-   Findings go in `docs/reviews/<card>.md` under `## Round <n>`, each with a
-   file:line and a concrete failure, so the fix session (another model, fresh
-   context) can read them. A round with no findings commits the work and the
-   review file.
-4. **Fix** (the implementer): fix each finding of the latest round with a test,
-   or answer it, and append the outcome under it. No commit; the next review
-   round checks the outcomes and the whole of the work again.
+   The reviewer owns the tests and only the tests: each defect becomes a test
+   that fails on the tree (an invariant in the Hypothesis machines where the
+   defect is one case of a rule, with the found sequence pinned beside it),
+   and the finding in `docs/reviews/<card>.md` under `## Round <n>` names those
+   tests, the file:line and why it matters, not the fix. A round with no
+   findings commits the work, the tests and the review file.
+4. **Fix** (the implementer): make the latest round's tests pass by changing
+   the implementation, never the tests, and append the outcome under each
+   finding. A test it thinks is wrong stays failing with `Outcome: disputed`,
+   and the next review round corrects it or says why it stands. No commit; the
+   next review round checks the outcomes and the whole of the work again.
+
+The split is there because prose findings were lossy: the reviewer built its
+repros as scripts in `/tmp` and threw them away, the fixer rewrote them as
+pins of its own reading, and twice an `Outcome:` its own pins passed was not
+true (P3.5-2 rounds 3 and 5). A failing test the fixer cannot edit pins the
+defect, and it cannot be a misremembered claim.
 
 Review and fix alternate until a review round finds nothing, so a second or
 third round is the same two commands again, not a new phase.
@@ -125,7 +135,10 @@ example, the `todo` tool) and `p3-guard.ts`, which enforces the Guardrails
 instead of asking the model to remember them. The guard activates on `P3_CARD`
 and blocks the GPU-taking commands, `/opt`, process signals, history-rewriting
 git, writes to `AGENTS.md`/`.hermes.md`/`.pi/`, and `git commit` outside a
-review phase (`P3_PHASE`); `P3_THINKING=off` makes it send
+review phase (`P3_PHASE`); a review writes only `tests/` and its review file
+in the repo, and a fix nothing under `tests/` (its write/edit tools and shell
+redirects; the launcher snapshots `tests/` when a fix starts and tells the next
+review which files changed anyway). `P3_THINKING=off` makes it send
 `chat_template_kwargs.enable_thinking=false` for the fast tier. `--hermes` runs
 the phase under Hermes as before (`~/.hermes/config.yaml` provider
 `llama-server-router`). Then, on `p3-footprint`:

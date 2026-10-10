@@ -8,8 +8,8 @@ a tier to the model serving it, so a model swap is one line here:
 
     scripts/p3-session.py P3.5-2 tests        # the card's tests tier writes the failing tests
     scripts/p3-session.py P3.5-2 implement    # its implement tier makes them pass
-    scripts/p3-session.py P3.5-2 review       # its review tier reviews the uncommitted work
-    scripts/p3-session.py P3.5-2 fix          # the implement tier answers the review
+    scripts/p3-session.py P3.5-2 review       # its review tier pins each defect as a failing test
+    scripts/p3-session.py P3.5-2 fix          # the implement tier makes them pass, tests untouched
     scripts/p3-session.py P3.5-1 review --print   # show the prompt, start nothing
 
 Only a review round with no findings commits. The tests are left uncommitted
@@ -22,6 +22,8 @@ count of `## Round` headings in docs/reviews/<card>.md.
 """
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -66,27 +68,72 @@ the change. If the card has no tests, write the tests you need with the
 implementation. Run the full suite; everything passes. Do not commit: the work
 is reviewed before it is committed.""",
     "review": """\
-Phase: REVIEW card {card}, round {round}. Do not change any code. The work under
-review is uncommitted: `git status` lists it, `git diff` shows the changes to
-tracked files, and an untracked file is new (read it whole). Read it against the
-spec below and run the full suite.{earlier} Append `## Round {round}` to
-`docs/reviews/{card}.md` with one numbered finding per real defect, each with
-file:line, what is wrong, and a concrete input or sequence that shows it; a
-failing test is a finding. A style preference is not a finding. If there are no
-findings and the suite passes, say under the heading why you are confident, then
-commit everything (the work and the review file) as
-`(feat) {card}: <what it does>`. Otherwise do not commit.""",
+Phase: REVIEW card {card}, round {round}. You own the tests and nothing else:
+write only under `tests/` and to `docs/reviews/{card}.md` (scratch probes go in
+/tmp), never the implementation. The work under review is uncommitted:
+`git status` lists it, `git diff` shows the changes to tracked files, and an
+untracked file is new (read it whole, except `docs/reviews/{card}.md`). Read it
+against the spec below and run the full suite.{tampered}{earlier}
+
+Each real defect becomes a test that fails because of it, in the tier CLAUDE.md
+names. Where the defect is one case of a rule the state should always keep (a
+scheduler or recorder invariant), state the rule as an invariant in the
+Hypothesis machines under `tests/stateful/`, so the whole class is caught, and
+pin the sequence you found only as a regression example beside it. Assert on
+what the system does (rows written, HTTP responses, `inspect()`) rather than on
+private state, so the fix is free to choose its shape; if the defect is in
+private state, say so in the finding. Make each test deterministic with the
+harness's holds, gates and crashes, never with sleeps; extend
+`tests/core/inproc.py` if it lacks the lever. Run the suite again: your new
+tests fail on this tree, and nothing else does.
+
+Append `## Round {round}` to `docs/reviews/{card}.md` with one numbered finding
+per defect: file:line, what is wrong, the test(s) that pin it with the line of
+failure output each one gives now, and why it matters. Do not prescribe the fix;
+the tests are the requirement. A defect no test can show (prose, docs) is a
+finding only with the reason no test can show it. A style preference is not a
+finding. If there are no findings and the suite passes, say under the heading
+why you are confident, then commit everything (the work, the tests and the
+review file) as `(feat) {card}: <what it does>`. Otherwise do not commit.""",
     "fix": """\
 Phase: FIX card {card}, round {round}. Read `## Round {round}` in
-`docs/reviews/{card}.md`. For each finding, fix it with a test that would have
-caught it, or answer it under the finding if it is wrong (say why). Append
-`Outcome: fixed, <what changed>` or `Outcome: declined, <why>` under each one.
-Run the full suite; everything passes. Do not commit: the next review round
-checks the outcomes.""",
+`docs/reviews/{card}.md`, and only that round: `grep -n '^## '` on the file
+gives its first line, then read from there to the next heading. Each finding
+names the tests that pin it, and they fail now. Make them pass by changing the
+implementation. Do not touch anything under `tests/`, by any tool: the reviewer
+owns the tests, and the next round is told about any change there. If a test is
+wrong (it contradicts the spec, or forbids every correct fix), leave it failing
+and answer under the finding `Outcome: disputed, <test>: <why>`; the next review
+round decides. Otherwise append `Outcome: fixed, <what changed>` under each one;
+a finding without a test is fixed or `Outcome: declined, <why>`. Run the full
+suite; everything passes except the tests you disputed. Do not commit: the next
+review round checks the outcomes.""",
 }
-EARLIER_ROUNDS = """ The earlier rounds are in `docs/reviews/{card}.md`:
-check each `Outcome:` against the code, then review the whole of the work
+EARLIER_ROUNDS = """ The earlier rounds are in `docs/reviews/{card}.md`
+(`grep -n '^## \\|Outcome:'` finds them): check each `Outcome:` against the
+code and its tests. Decide each `Outcome: disputed` under the latest round:
+if the fix round is right, correct or remove the test and say so; if not, say
+why the test stands (it stays a finding). Then review the whole of the work
 again, not only what the fixes changed."""
+TAMPERED = """ These files under `tests/` changed after the fix round
+started, and a fix round may not touch tests: {files}. Read `git diff` of each
+first; restore what weakened a test, and treat the change as a finding."""
+
+
+def tests_snapshot() -> dict[str, str]:
+    """Hash of every file under tests/ that differs from HEAD (deleted ones as "-")"""
+    # -z: unquoted paths, and a rename's origin as its own entry after the new path.
+    out = subprocess.run(["git", "-C", str(REPO), "status", "-z", "--untracked-files=all", "--", "tests"],
+                         capture_output=True, text=True, check=True).stdout
+    snap = {}
+    entries = iter(out.split("\0")[:-1])
+    for entry in entries:
+        if entry[0] in "RC":
+            next(entries)
+        path = entry[3:]
+        f = REPO / path
+        snap[path] = hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() else "-"
+    return snap
 
 
 def section(text: str, heading: str) -> str:
@@ -132,8 +179,16 @@ def main() -> None:
     # Only "## Round <n>" counts: a fix session may add a heading like "## Round 1 Outcomes".
     rounds = len(re.findall(r"^## Round \d+[ \t]*$", review.read_text(), re.M)) if review.exists() else 0
     rnd = rounds + 1 if a.phase == "review" else rounds
+    # The fix phase may not touch tests/; the guard blocks its write/edit tools, and this
+    # snapshot (taken when a fix starts, compared when the next review starts) catches bash.
+    snap_file = REPO / git("rev-parse", "--git-path", f"p3-tests-{a.card}.json")
+    tampered = ""
+    if a.phase == "review" and snap_file.exists():
+        old, new = json.loads(snap_file.read_text()), tests_snapshot()
+        if changed := sorted(p for p in old.keys() | new.keys() if old.get(p) != new.get(p)):
+            tampered = TAMPERED.format(files=", ".join(f"`{p}`" for p in changed))
     task = PHASE_TASK[a.phase].format(
-        card=a.card, round=rnd,
+        card=a.card, round=rnd, tampered=tampered,
         earlier=EARLIER_ROUNDS.format(card=a.card) if a.phase == "review" and rounds else "")
 
     prompt = "\n\n".join([
@@ -144,6 +199,11 @@ def main() -> None:
         "Background, read only what the card needs: docs/p3-local-build.md (this plan), "
         "docs/phased-plan.md (P3 / P3.5 scope and exit criteria), docs/scheduler-budgets.md "
         "(footprint terms and the VRAM ledger). CLAUDE.md is already in your context.",
+        "Reading files: these documents and the source files are long, and a read stops "
+        "at 50 KB, so a plain read of a large file shows only its start. Grep first "
+        "(`grep -n '^#' <doc>` for a document's headings, `grep -n <name>` for a symbol), "
+        "then read only the lines you need with an offset and limit. Never read a whole "
+        "document up front.",
     ])
 
     if a.print:
@@ -159,6 +219,8 @@ def main() -> None:
         sys.exit(f"working tree is clean; there is no uncommitted work to {a.phase}")
     if a.phase == "fix" and not rounds:
         sys.exit(f"{review.relative_to(REPO)} has no review round to answer")
+    if a.phase == "fix":
+        snap_file.write_text(json.dumps(tests_snapshot(), indent=1, sort_keys=True))
 
     fd, path = tempfile.mkstemp(prefix=f"{a.card}-{a.phase}-", suffix=".md")
     with os.fdopen(fd, "w") as f:
