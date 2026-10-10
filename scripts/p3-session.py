@@ -11,6 +11,7 @@ a tier to the model serving it, so a model swap is one line here:
     scripts/p3-session.py P3.5-2 review       # its review tier pins each defect as a failing test
     scripts/p3-session.py P3.5-2 fix          # the implement tier makes them pass, tests untouched
     scripts/p3-session.py P3.5-1 review --print   # show the prompt, start nothing
+    scripts/p3-session.py P3.5-2 tests --headless # run the phase to the end with no TUI, then exit
 
 Only a review round with no findings commits. The tests are left uncommitted
 for Claude to review and commit; implement, then review and fix rounds as many
@@ -184,6 +185,9 @@ def main() -> None:
     p.add_argument("phase", choices=PHASES)
     p.add_argument("--print", action="store_true", help="print the prompt and model, start nothing")
     p.add_argument("--hermes", action="store_true", help="run the phase under Hermes instead of pi")
+    p.add_argument("--headless", action="store_true",
+                   help="no TUI: run the phase to its end, print the final answer and exit "
+                        "(pi -p, Hermes --oneshot); the session is still saved")
     a = p.parse_args()
 
     text = PLAN.read_text()
@@ -245,7 +249,13 @@ def main() -> None:
     with os.fdopen(fd, "w") as f:
         f.write(prompt)
     agent = "hermes" if a.hermes else "pi"
-    print(f"[p3-session] {a.card} {a.phase} on {model} (tier {who}) via {agent} (prompt: {path})", flush=True)
+    print(f"[p3-session] {a.card} {a.phase} on {model} (tier {who}) via {agent}"
+          f"{' headless' if a.headless else ''} (prompt: {path})", flush=True)
+    if a.headless:
+        # A headless agent may read a piped stdin as more prompt; it gets nothing.
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull, 0)
+        os.close(devnull)
     if a.hermes:
         if sampling:
             print(f"[p3-session] Hermes has no sampling override; {who}'s {sampling} is not applied", flush=True)
@@ -256,6 +266,8 @@ def main() -> None:
                 "-t", "terminal,file,todo"]
         if reasoning is not None:
             argv += ["--reasoning", reasoning]
+        if a.headless:
+            argv.append("--oneshot")
         os.execvp("hermes", argv)
     # pi resolves project config, CLAUDE.md and sessions from the cwd; the prompt is the
     # first message (an @file would arrive as an attachment, not the task).
@@ -270,7 +282,10 @@ def main() -> None:
     if sampling:
         os.environ["P3_SAMPLING"] = json.dumps(sampling)
     argv = ["pi", "--provider", PI_PROVIDER, "--model", model, "--tools", PI_TOOLS,
-            "--name", f"{a.card} {a.phase} r{rnd}", "--", prompt]
+            "--name", f"{a.card} {a.phase} r{rnd}"]
+    if a.headless:
+        argv.append("--print")
+    argv += ["--", prompt]
     os.execvp("pi", argv)
 
 
