@@ -230,9 +230,12 @@ the tree sum is within 5% of the sysfs delta. No library code.
 `src/footprint/measure.py`, every reader taking a `proc_root` (default
 `/proc`) so tests run on a fake tree: `tree(pid)` from `/proc/*/stat` ppids;
 `vram_bytes(pids)` from fdinfo with the P3-0 dedup; `ram(pids)` from
-`smaps_rollup` (`RssAnon + Swap` as anon, `Rss - RssAnon` as mapped) and
-`minflt`/`majflt` from `stat`. Tests use the real `/proc` files P3-0's `--dump`
-captured, one set per engine. Duplicate client ids across two pids count once.
+`smaps_rollup` (`Anonymous + Swap` as anon, `Rss - Anonymous` as mapped;
+`smaps_rollup` has no `RssAnon`, that is `/proc/<pid>/status`'s name for the
+same pages) and `minflt`/`majflt` from `stat`, in the same result. Tests use
+the real `/proc` files P3-0's `--dump` captured, one set per engine. Duplicate
+client ids across two pids count once. The committed tests
+(`tests/unit/test_measure.py`) pin the return shapes.
 
 ### P3-2 footprint sampler
 
