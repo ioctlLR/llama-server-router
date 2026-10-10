@@ -12,22 +12,23 @@ models.
 The Order table names **tiers**, not models; `TIERS` in `scripts/p3-session.py`
 maps each tier to the model serving it, so a model swap is one line there. All
 three models pin GPU 0 at `MAX_MODELS_PER_GPU = 1`, so **every change of tier is
-a swap** (measured warm: 27B ~8 s, Coder-Next ~20 s, Flash-Next ~18-23 s).
+a swap** (measured: 27B ~4-8 s, 35B-A3B ~9 s cold, Flash-Next ~17-23 s; the
+`loads` table records every one since the 2026-10-10 deploy).
 
 | Tier | Model now | Engine | Why this tier | Role |
 |---|---|---|---|---|
-| strong | `Qwen3.8-Flash-Next` | Strata | strongest (~Haiku); 128k context | **Reviewer** of most cards; implementer of the cards that are mostly reasoning (fdinfo investigation, KV math) |
+| strong | `Qwen3.8-Flash-Next` | Strata | strongest (~Haiku); 200k context, ~63 tok/s | **Reviewer** of most cards; implementer of the cards that are mostly reasoning (fdinfo investigation, KV math) |
 | mid | `Qwen3.8-27B` | llama.cpp Vulkan | thinking, tuned for low token use; fully in VRAM, ~40 tok/s; best of the three on agentic, tool-use and coding benchmarks; 200k per slot | **Implementer** of most cards; writes the tests that need reasoning |
-| fast | `Qwen3-Coder-Next` | llama.cpp ROCm | non-thinking, partly in system RAM, ~25 tok/s | **Test writer** from the card's spec; implementer of the fully specified cards (parsers against fixture lines, endpoint wiring, dashboard, docs) |
+| fast | `Qwen3.6-35B-A3B` | llama.cpp Vulkan | MoE run non-thinking (`TIERS` reasoning `none`: pi sends `enable_thinking=false`); fully in VRAM; 200k per slot, 3 slots | **Test writer** from the card's spec; implementer of the fully specified cards (parsers against fixture lines, endpoint wiring, dashboard, docs) |
 
 The roles were first assigned the other way round (27B as the
 instruction-follower, Coder-Next as the coder); card P3.5-1 ran that way, and
 Coder-Next's implement session misread `mincore(2)` and stalled. From P3.5-2 on
-the table uses the tiers above. The fast tier is meant to move to
-`Qwen3.6-35B-A3B` run non-thinking (`--reasoning none`) once it is downloaded
-and benchmarked; its preset is roughed in, commented out, in `/opt`'s
-`presets.ini`. If Coder-Next leaves the config, run the new model on the ROCm
-build, or P3-0 loses its ROCm case.
+the table uses the tiers above. The fast tier has since moved from
+`Qwen3-Coder-Next` (Qwen3, llama.cpp ROCm, partly in system RAM, ~25 tok/s) to
+`Qwen3.6-35B-A3B`. Coder-Next stays in `/opt`'s config as a non-tier model: it
+is the only ROCm engine, and P3-0's hardware step needs it loaded for the ROCm
+case. If it ever leaves the config, run another model on the ROCm build first.
 
 ## Why the model changes
 

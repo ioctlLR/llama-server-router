@@ -156,10 +156,11 @@ def read_ppid(pid: int, proc_root: str | Path) -> int | None:
     """Field 4 of <proc_root>/<pid>/stat: split after the last `) ` so a comm
     containing spaces and parens (e.g. `strata worker (x)`) parses.
 
-    A partial read of a pid churning mid-scan (`300 (unterminated`, no `) `
-    separator) yields no ppid, like a vanished pid: the process joins no
-    tree and the scan survives, honoring drm_clients_for_pid's churn
-    contract for the whole scan path."""
+    A malformed line (`300 (unterminated`, no `) ` separator; a damaged
+    --proc-root fixture) yields no ppid, like a vanished pid: the process
+    joins no tree and the scan survives. Live churn shows up as OSError,
+    not as a short line: 14008 reads of /proc/*/stat over 10 s beside 8
+    threads spawning /bin/true gave 0 malformed lines and 54 OSErrors."""
     try:
         stat = (Path(proc_root) / str(pid) / "stat").read_text()
     except OSError:
