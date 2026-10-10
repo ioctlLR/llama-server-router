@@ -25,6 +25,8 @@ Failure and timing injection, for the router's load-failure and cancel paths:
   worker's error line to stderr, the way a llama-server worker that dies
   loading does (the router's INI loader ignores the key; llama.cpp never sees
   this file in tests).
+- a `fake-stream-s = <seconds>` key spreads a streamed completion's chunks
+  over that long, so a generation is still in flight when a test acts.
 - in-process users (tests/core/inproc.py) can hold a load or a generation open
   through app.state.load_gates / app.state.chat_gates ({model: asyncio.Event};
   a closed gate keeps the model "loading" or the completion pending), swap
@@ -69,6 +71,7 @@ def parse_preset(path: str | None) -> dict[str, dict[str, Any]]:
             "c": parser.getint(section, "c", fallback=512),
             "model": parser.get(section, "model", fallback=f"/models/{section}.gguf"),
             "fail": parser.get(section, "fake-fail", fallback=None),
+            "stream_s": parser.getfloat(section, "fake-stream-s", fallback=0.0),
         }
     return models
 
@@ -209,13 +212,18 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
         ident = f"chatcmpl-{uuid.uuid4().hex[:12]}"
 
         if body.get("stream"):
-            def events():
+            # A model's fake-stream-s stretches the stream (absent for the in-process idle supervisor's presets).
+            pause = app.state.presets.get(model, {}).get("stream_s", 0.0) / 3
+
+            async def events():
                 head = {"id": ident, "object": "chat.completion.chunk", "created": CREATED,
                         "model": model, "logprobs": None}
                 for delta in [{"role": "assistant"}, {"content": content[:5]}, {"content": content[5:]}]:
                     chunk = dict(head, choices=[{"index": 0, "delta": delta, "logprobs": None,
                                                  "finish_reason": None}])
                     yield f"data: {json.dumps(chunk)}\n\n"
+                    if pause:
+                        await asyncio.sleep(pause)
                 final = dict(head, choices=[{"index": 0, "delta": {}, "logprobs": None,
                                              "finish_reason": "stop"}],
                              usage=usage, timings=timings)

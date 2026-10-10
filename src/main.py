@@ -24,7 +24,7 @@ async def _shutdown(router: LLMRouter):
     Args:
         router (LLMRouter): The router whose replicas should be stopped
     """
-    print("[main] shutting down router ...", flush=True)
+    print(f"[main] shutting down router (loaded: {sorted(await router.get_loaded_models())}) ...", flush=True)
     try:
         await router.stop()
     except Exception as exc:
@@ -100,17 +100,35 @@ async def main():
 
     api_port = router.config.api_port
     config = uvicorn.Config(app=api.app, host=ROUTER_HOST, port=api_port, log_level="info")
-    server = uvicorn.Server(config)
+    loop = asyncio.get_running_loop()
+    shutdown: asyncio.Task[None] | None = None
+
+    def _begin_shutdown():
+        """Stops the models now, once, beside uvicorn's drain; the finally below awaits it."""
+        nonlocal shutdown
+        if shutdown is None:
+            print("\n[main] received shutdown signal, stopping models first", flush=True)
+            shutdown = asyncio.create_task(_shutdown(router))
+
+    class _Server(uvicorn.Server):
+        # uvicorn installs its own SIGINT/SIGTERM handler while serve() runs and drains
+        # in-flight requests before returning, which waits out a whole generation (or an
+        # agent's run). Stopping the router at the signal instead frees the models first,
+        # and its cancelled forwards end those streams, so the drain finishes at once.
+        def handle_exit(self, sig, frame):
+            super().handle_exit(sig, frame)
+            loop.call_soon_threadsafe(_begin_shutdown) # a signal handler, between bytecodes: schedule, don't run
+
+    server = _Server(config)
 
     def _signal_handler():
-        """Asks uvicorn to exit; the shutdown itself runs once, in the finally below."""
-        print("\n[main] received shutdown signal", flush=True)
+        """A signal outside serve(), or uvicorn's re-raise after it: the same one shutdown."""
         server.should_exit = True
+        _begin_shutdown()
 
-    # uvicorn captures SIGINT/SIGTERM while serve() runs and re-raises the signal
-    # after it returns, which lands here. Stopping the router or the loop from
-    # this handler would race the finally's shutdown and exit 1 under asyncio.run.
-    loop = asyncio.get_running_loop()
+    # uvicorn re-raises the signal after serve() returns, which lands here. Stopping
+    # the loop from this handler would exit 1 under asyncio.run, so it only joins the
+    # one shutdown task the finally awaits.
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _signal_handler)
 
@@ -119,7 +137,10 @@ async def main():
     except Exception as exc:
         print(f"[main] uvicorn exited with error: {exc}", flush=True)
     finally:
-        # Anything still tracked gets stopped, whatever the lifecycle status says.
+        if shutdown is not None:
+            await shutdown
+        # Anything still tracked gets stopped, whatever the lifecycle status says (and a
+        # request that slipped in before uvicorn closed its listener restarts the router).
         if router.has_children() or router.status.value not in ("inactive", "error"):
             await _shutdown(router)
 
