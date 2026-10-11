@@ -117,7 +117,7 @@ Recorders first, so every later swap and load is data.
 | — | **hardware**, **done 2026-10-10** (gate passes on all three engines): probe with `--dump` while 27B and Coder-Next are each loaded, fixtures into `tests/fixtures/proc/`; `llama-fit-params` once per llama.cpp model on an empty card, output into `tests/fixtures/fit/` | | | |
 | 4 | P3-1 process-tree ledger | fast | mid | strong |
 | 5 | P3-2 footprint sampler | fast | mid | strong |
-| — | **deploy** (cards 3-5); footprints accumulate | | | |
+| — | **deploy** (cards 3-5), **done 2026-10-10** (`0664e96`, by Claude); footprints accumulate | | | |
 | 6 | P3-3 GGUF reader | fast | mid | strong |
 | 7 | P3-4 estimator (weights, KV per layer, buffers) | mid | strong | fast |
 | 8 | P3-5 engine log parsers | mid | fast-nothink | strong |

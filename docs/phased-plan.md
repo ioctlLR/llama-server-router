@@ -279,6 +279,17 @@ local models see little organic traffic and a calendar week would prove nothing.
    right after a load, so the engine does not leave its weights in the page
    cache and its reload stays ~17 s either way. The llama.cpp rows are
    meaningful (27B: 4 s fully cached, Coder-Next: 26 s cold).
+
+   **Footprint sampler deployed 2026-10-10** (P3-0 probe, P3-1 ledger, P3-2
+   sampler; `/opt` at `0664e96`, backup
+   `~/backups/llama-server-router-opt-2026-10-10-p3.tar.gz`; no new
+   dependencies). SIGINT stopped the router in 3 s with Strata loaded, no
+   orphan, card1 back to 57 MiB. Before the deploy the sampler, run by hand
+   against the live Flash-Next replica, read its tree at 31.5 GiB VRAM and
+   204 MiB `unattributed` on the dGPU (P3-0's HIP figure), one sample in
+   0.18 s. The window is in memory only until P3-6 serves it. The router now
+   runs detached (`setsid sh -c './run.sh 2>&1 | tee -i -a router.log'`), not
+   in a terminal.
 5. **Collection is a sample count, not a week**: each model loaded repeatedly at
    varied context fill (`scripts/benchmark-prompt-cache.py` drives this), warm
    and forced-cold reloads for P3.5, plus whatever the local-model work adds.
