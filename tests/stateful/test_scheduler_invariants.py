@@ -356,11 +356,13 @@ def test_cancel_while_model_is_loading(ctx: InprocRouter) -> None:
     assert any(r.model is None or r.model == "B" for r in snap.replicas.values())
 
     ctx.router.cancel_request(req.future)
+    req.abandoned = True
     ctx.settle()
     check_invariants(ctx)
     ctx.world.release_load("B")
     snap = wait_quiet(ctx, [], [req])
     check_invariants(ctx)
+    assert not req.future.done(), "not forwarded after the load: its client left"
     assert not snap.gpus[0].writer and not snap.gpus[0].swapping
     assert {r.model for r in snap.replicas.values()} == {"B"}
     assert all(r.inflight == 0 for r in snap.replicas.values())

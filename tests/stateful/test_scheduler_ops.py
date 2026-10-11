@@ -230,11 +230,40 @@ def test_in_flight_request_at_stop_gets_an_answer_but_an_abandoned_one_stays_qui
     """A client that left (cancel_request) gets no exception set; a stop() cancel does answer"""
     h.world.hold_chat("A")
     gone = h.send("A")
-    h.settle()
+    h.run(asyncio.wait_for(h.world.chats_parked("A"), 10.0))
+    forward = h.sched._forwards[gone]
     h.sched.cancel_request(gone)
-    h.settle()
+    h.run(asyncio.wait_for(asyncio.wait({forward}), 10.0)) # its cleanup has run, however slow the loop
     assert not gone.done(), "an abandoned future is left alone (nobody reads it)"
-    assert h.sched.inspect()["forwarding"] == 0
+    view = h.sched.inspect()
+    assert view["forwarding"] == 0
+    assert all(r["inflight"] == 0 for r in view["replicas"].values()) and view["gpus"][0]["readers"] == 0
+
+
+def test_a_client_gone_while_its_model_loads_is_not_forwarded(h: Harness) -> None:
+    """
+    A request whose model the scheduler loads inline is in neither the queue nor the forwards
+    until the load returns, so cancel_request used to find nothing and the request was forwarded
+    after the load, generating for nobody on a slot and GPU 0's reader. The load itself goes on.
+    Found making the test above deterministic: its 20 ms settle sometimes ended mid-load.
+    """
+    h.world.hold_load("A")
+    h.world.hold_chat("A")
+    gone = h.send("A")
+    h.run(asyncio.wait_for(h.world.loads_parked("A"), 10.0))
+    view = h.sched.inspect()
+    assert view["queued"] == 0 and view["forwarding"] == 0, "popped for the load, not dispatched"
+    h.sched.cancel_request(gone)
+    h.world.release_load("A")
+    after = h.send("A") # add_request waits out the inline load (it holds the request lock)
+    h.run(asyncio.wait_for(h.world.chats_parked("A"), 10.0))
+    assert set(h.sched._forwards) == {after}, "only the request whose client stayed is forwarded"
+    h.world.release_chat("A")
+    h.wait_for(after)
+    assert after.result().status_code == 200
+    assert not gone.done(), "an abandoned future is left alone (nobody reads it)"
+    view = h.sched.inspect()
+    assert all(r["inflight"] == 0 for r in view["replicas"].values()) and view["gpus"][0]["readers"] == 0
 
 
 def test_submit_then_stop_in_the_same_iteration_does_not_hang(h: Harness) -> None:

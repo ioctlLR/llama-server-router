@@ -195,6 +195,9 @@ class FakeWorld:
         self.fail_loads: dict[str, str] = {}
         # model -> (exit code, stderr line): the next child spawned for it dies at once, before it listens
         self.die_on_spawn: dict[str, tuple[int, str]] = {}
+        # ("load" | "chat", model) -> how many loads / completions have reached its held gate, ever
+        self.parked: dict[tuple[str, str], int] = {}
+        self._parked_changed = asyncio.Event()
         self.transport = PortTransport(self)
         self._next_pid = 1000
 
@@ -238,6 +241,7 @@ class FakeWorld:
         app.state.load_gates = self.load_gates
         app.state.chat_gates = self.chat_gates
         app.state.fail_loads = self.fail_loads
+        app.state.on_parked = self._on_parked
         pid = self._next_pid
         self._next_pid += 1
         child = FakeChild(pid=pid, port=port, kind=kind, cmd=list(cmd), env=env,
@@ -273,6 +277,36 @@ class FakeWorld:
         gate = self.chat_gates.pop(model, None)
         if gate is not None:
             gate.set()
+
+    # Waiting on these replaces sleeping "long enough": a test acts once the router is
+    # provably at the point it means, however slowly the loop got there.
+
+    def _on_parked(self, gate: str, model: str) -> None:
+        self.parked[(gate, model)] = self.parked.get((gate, model), 0) + 1
+        self._parked_changed.set()
+
+    async def _until_parked(self, gate: str, model: str, count: int) -> None:
+        while self.parked.get((gate, model), 0) < count:
+            self._parked_changed.clear()
+            await self._parked_changed.wait()
+
+    async def loads_parked(self, model: str, count: int = 1) -> None:
+        """
+        Returns once count loads of model have reached its held load gate
+
+        The load that parked there holds its GPUs' writers, has its replica
+        spawned and is polling /models for the model to come up.
+        """
+        await self._until_parked("load", model, count)
+
+    async def chats_parked(self, model: str, count: int = 1) -> None:
+        """
+        Returns once count completions for model have reached its held chat gate
+
+        A forward parked there has been dispatched, holds its replica's slot and
+        its GPU readers, and is waiting on the generation: in flight.
+        """
+        await self._until_parked("chat", model, count)
 
     def release_all(self) -> None:
         for model in list(self.load_gates):
