@@ -106,8 +106,12 @@ async def main():
             status_timeline.record(router.gpu_statuses())
             if time.monotonic() - last_sample >= footprint_sampler.INTERVAL_S:
                 last_sample = time.monotonic()
-                snapshot = router.inspect()
-                await asyncio.to_thread(footprint.sample, snapshot)
+                # A sampler bug must not end the loop the GPU charts depend on.
+                try:
+                    snapshot = router.inspect()
+                    await asyncio.to_thread(footprint.sample, snapshot)
+                except Exception as exc:
+                    print(f"[footprint] sample failed: {exc!r}", flush=True)
             await asyncio.sleep(1.0)
 
     asyncio.create_task(_monitor_loop())
