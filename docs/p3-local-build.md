@@ -169,7 +169,10 @@ tier's `--reasoning` level). It refuses another branch, a phase the card
 does not have (`—`), tests or implement on a dirty tree (the previous step is
 not committed), review or fix on a clean one (nothing to review), and fix
 before a review round. It numbers the round from the `## Round` headings in
-the review file. `--print` shows the prompt without starting anything. The
+the review file. `--print` shows the prompt without starting anything.
+`<card> snapshot` retakes the `tests/` snapshot: run it after fixing a round by
+hand (no fix session), or the next review reports the previous review's own
+test changes as tampering. The
 separation between phases is by model and fresh context (pi keeps no memory
 across sessions; Hermes's persistent memory may carry something across, which
 is acceptable). There is no checkpointing under pi yet: every phase starts

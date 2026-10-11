@@ -12,6 +12,7 @@ a tier to the model serving it, so a model swap is one line here:
     scripts/p3-session.py P3.5-2 fix          # the implement tier makes them pass, tests untouched
     scripts/p3-session.py P3.5-1 review --print   # show the prompt, start nothing
     scripts/p3-session.py P3.5-2 tests --headless # run the phase to the end with no TUI, then exit
+    scripts/p3-session.py P3.5-2 snapshot         # retake the tests/ snapshot after a hand-made fix
 
 Only a review round with no findings commits. The tests are left uncommitted
 for Claude to review and commit; implement, then review and fix rounds as many
@@ -182,13 +183,23 @@ def git(*args: str) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("card", help="card id from the Order table, e.g. P3.5-1")
-    p.add_argument("phase", choices=PHASES)
+    p.add_argument("phase", choices=PHASES + ("snapshot",),
+                   help="a phase, or snapshot: retake the tests/ snapshot the next review compares against")
     p.add_argument("--print", action="store_true", help="print the prompt and model, start nothing")
     p.add_argument("--hermes", action="store_true", help="run the phase under Hermes instead of pi")
     p.add_argument("--headless", action="store_true",
                    help="no TUI: run the phase to its end, print the final answer and exit "
                         "(pi -p, Hermes --oneshot); the session is still saved")
     a = p.parse_args()
+
+    if a.phase == "snapshot":
+        # A round fixed by hand rather than by a fix session: the next review compares tests/
+        # with the snapshot the last fix session took, so without a retake it reports the
+        # previous review's own test changes as tampering.
+        snap = REPO / git("rev-parse", "--git-path", f"p3-tests-{a.card}.json")
+        snap.write_text(json.dumps(tests_snapshot(), indent=1, sort_keys=True))
+        print(f"[p3-session] {a.card}: tests/ snapshot retaken ({snap})", flush=True)
+        return
 
     text = PLAN.read_text()
     row = card_row(text, a.card)
