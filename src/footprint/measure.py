@@ -33,6 +33,7 @@ _STAT_MINLEN = 10
 _STAT_PPID = 1
 _STAT_MINFLT = 7
 _STAT_MAJFLT = 9
+_STAT_STARTTIME = 19
 
 # smaps_rollup values carry a " kB" suffix
 _KIB = 1024
@@ -86,6 +87,20 @@ def _ppid(proc_root: Path, pid: int) -> int | None:
         return None
     try:
         return int(tail[_STAT_PPID])
+    except ValueError:
+        return None
+
+
+def faults(pid: int, proc_root: str | Path = PROC_ROOT) -> tuple[int, int, int] | None:
+    """``(starttime, minflt, majflt)`` of one process from one read of its stat:
+    the lifetime counters together with the identity they belong to, so a rate
+    is only ever a delta of one process's own counters; None if the pid is gone
+    or the line cannot carry them."""
+    tail = _stat_tail(Path(proc_root), pid)
+    if tail is None or len(tail) <= _STAT_STARTTIME:
+        return None
+    try:
+        return int(tail[_STAT_STARTTIME]), int(tail[_STAT_MINFLT]), int(tail[_STAT_MAJFLT])
     except ValueError:
         return None
 

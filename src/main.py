@@ -2,6 +2,7 @@ import asyncio
 import os
 import signal
 import sys
+import time
 import traceback
 
 import uvicorn
@@ -10,6 +11,7 @@ import api
 from config import ConfigError
 from router import LLMRouter
 from monitor import AMDGPUMonitor, GPUMonitor, StatusTimeline
+from footprint import sampler as footprint_sampler
 from translate.translate import TranslationService
 
 ROUTER_CONFIG_PATH  = os.environ.get("ROUTER_CONFIG_PATH", "/configs/config.json")
@@ -81,6 +83,11 @@ async def main():
     status_timeline = StatusTimeline()
     api.status_timeline = status_timeline
 
+    # Footprint sampling (P3-2): one sampler, sampled every INTERVAL_S off the
+    # event loop below; P3-6 serves report() from api.footprint_sampler.
+    footprint = footprint_sampler.FootprintSampler()
+    api.footprint_sampler = footprint
+
     try:
         translation_service = TranslationService()
         api.translation_service = translation_service
@@ -89,11 +96,18 @@ async def main():
         print(f"[main] Translation service unavailable: {exc}", flush=True)
 
     async def _monitor_loop():
-        """Polls GPU stats and records router status every second."""
+        """Polls GPU stats and records router status every second, and samples
+        the replica footprint every footprint_sampler.INTERVAL_S (off the event
+        loop: sample() reads /proc and /sys)."""
+        last_sample = 0.0
         while True:
             if gpu_monitor:
                 await asyncio.to_thread(gpu_monitor.poll)
             status_timeline.record(router.gpu_statuses())
+            if time.monotonic() - last_sample >= footprint_sampler.INTERVAL_S:
+                last_sample = time.monotonic()
+                snapshot = router.inspect()
+                await asyncio.to_thread(footprint.sample, snapshot)
             await asyncio.sleep(1.0)
 
     asyncio.create_task(_monitor_loop())

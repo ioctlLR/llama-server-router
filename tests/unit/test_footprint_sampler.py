@@ -15,6 +15,9 @@ The interface these tests fix (the card leaves the shape to the tests):
   dict, read on the event loop by the caller; ``sample`` itself only reads
   files, so ``main.py``'s monitor loop runs it through ``asyncio.to_thread``
   every ``INTERVAL_S``. It never raises on a vanished pid or a missing sysfs.
+  ``replicas[port]`` and ``idle`` carry ``alive``: an entry whose process is
+  gone (a crash, a supervisor reaped lazily) is owed no point and no
+  subtraction, whatever pid it lists — the number may be someone else's.
   ``main.py`` builds the one sampler and sets it as ``api.footprint_sampler``
   (P3-6 serves ``report()`` from there); ``report()`` runs on the event loop
   while a ``sample()`` may be running in its thread, so neither may see the
@@ -22,7 +25,8 @@ The interface these tests fix (the card leaves the shape to the tests):
 - ``report()`` is the window as plain data (what P3-6 serves)::
 
       {"window_s": 7200,
-       "models": {model: {"engine": str,
+       "models": {model: {"engine": str,       # the engine the latest sample named, one
+                          #                        time base with the replicas count below
                           "replicas": int,       # ready replicas in the latest sample
                           "samples": int,        # sample points in the window
                           "vram_bytes":   {"last": int, "p95": int, "max": int},
@@ -32,7 +36,8 @@ The interface these tests fix (the card leaves the shape to the tests):
        "idle": None | {"samples": int, "vram_bytes": {...}, "anon_bytes": {...},
                        "mapped_bytes": {...}},
        "unattributed": {pdev: {"last": int, "p95": int, "max": int}},
-       "device": {pdev: {"used_bytes": int, "total_bytes": int}}}   # latest sysfs read
+       "device": {pdev: {"used_bytes": int, "total_bytes": int}}}   # the latest sysfs read:
+       #  a card the read answered is in it; one it did not (dark, gone) is not
 
 What is sampled: a replica's tree is ``measure.tree(pid)`` from the pid
 ``inspect()`` gives (the spawned process: llama-server's supervisor, Strata's
@@ -45,11 +50,21 @@ its pids vanished) gets no sample point, not a point of zeros.
 
 p95 is the nearest-rank percentile: the ``ceil(0.95 * n)``-th smallest value.
 
-Fault rates are per second between two samples of the same tree (same root
-pid): a root pid seen for the first time contributes no rate, so a respawned
-replica's lifetime counters never read as a burst, and a tree whose counters
-went down (a child exited) contributes 0, never a negative rate. A model's rate
-point is the sum over its trees present in both samples; with none, no point.
+The window is pruned by the injected clock, whatever it does between two samples:
+no point older than ``WINDOW_S`` is reported. The default clock is ``time.time``,
+the wall clock (``time.monotonic`` is the one documented as "cannot go backward"),
+and the clock is injected, so a step backwards is input the sampler must take — a
+sample stamped behind an older one leaves the window when it ages out, it does not
+sit in the report as a current measurement.
+
+Fault rates are per second between two samples of the same tree — a tree is a set
+of processes, each named by its ``(pid, starttime)``, so a process seen for the
+first time (a new process wearing a recycled number, or a child that just joined
+the tree) contributes no rate: a respawned replica's and a joining worker's
+lifetime counters never read as a burst, and the sample after rates them from
+their own counters; and a process whose counters went down contributes 0, never a
+negative rate. A model's rate point is the sum over the processes present in both
+samples; with none, no point.
 """
 
 from __future__ import annotations
@@ -358,6 +373,34 @@ def test_no_sysfs_means_no_unattributed_and_no_device(make, tmp_path: Path):
     assert report["models"]["dense"]["vram_bytes"]["last"] == 4 * 1024 * MiB + 64 * KiB
 
 
+def test_a_sysfs_read_that_answers_no_card_leaves_no_card_in_the_report(make, sysfs: Path, clock):
+    """``device`` is the latest sysfs read, so the report has exactly the cards
+    that read answered. The cards leaving is a real move (a driver reload, a GPU
+    taken from the box, every card wedged at once): the read answers nothing, and
+    the rows of the read before it must go with it — a card that is gone, shown
+    with the used_bytes it had when it was last readable, is a card the dashboard
+    will keep drawing as present for the rest of the process's life. /proc keeps
+    answering throughout, so the trees are still sampled."""
+    s = make()
+    s.sample(snapshot(BOTH, idle_pid=400))
+    assert set(s.report()["device"]) == {GPU, IGPU}
+    shutil.rmtree(sysfs / "card2")          # one card leaves sysfs, the other answers
+    clock.advance(5)
+    s.sample(snapshot(BOTH, idle_pid=400))
+    report = s.report()
+    assert set(report["device"]) == {GPU}, f"the report presents {report['device']} as this read"
+    assert report["device"][GPU]["used_bytes"] == 13 * 1024 * MiB
+    shutil.rmtree(sysfs)                    # /sys/class/drm answers nothing at all
+    clock.advance(5)
+    s.sample(snapshot(BOTH, idle_pid=400))
+    report = s.report()
+    assert report["device"] == {}, (
+        f"no card answered this read and the report still presents {report['device']}: those "
+        "used_bytes were read before the cards left"
+    )
+    assert report["models"]["dense"]["vram_bytes"]["last"] == 4 * 1024 * MiB + 64 * KiB
+
+
 # ---------------------------------------------------------------------------
 # fault rates
 # ---------------------------------------------------------------------------
@@ -399,6 +442,53 @@ def test_a_respawned_replica_is_not_a_fault_burst(make, proc: Path, clock):
     dense = s.report()["models"]["dense"]
     assert dense["minflt_per_s"]["last"] == pytest.approx(20.0)
     assert dense["majflt_per_s"]["last"] == pytest.approx(2.0)
+
+
+def test_a_process_joining_the_tree_is_not_a_fault_burst(make, proc: Path, clock):
+    """A child spawns under the supervisor (llama.cpp's supervisor respawning its
+    worker, Strata's serve wrapper spawning its engine): the tree's counter sum
+    jumps by that process's *lifetime* counters. A rate is the delta of one
+    process that was in both samples, so the join contributes none — 9,000,000
+    lifetime minor faults are not 1,800,000/s of generation — and the sample
+    after it rates the new process from its own counters."""
+    s = make()
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    clock.advance(5)
+    write_pid(proc, 201, 200, "llama-server", smaps={"Rss": 5000, "Anonymous": 3000, "Swap": 100},
+              fdinfo={"6": drm("11", GPU, 4 * 1024 * 1024)}, minflt=1500, majflt=30)
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    dense = s.report()["models"]["dense"]
+    assert dense["minflt_per_s"]["last"] == pytest.approx(100.0)   # (1500 - 1000) / 5 s
+    assert dense["majflt_per_s"]["last"] == pytest.approx(4.0)     # (30 - 10) / 5 s
+
+    clock.advance(5)
+    write_pid(proc, 202, 200, "llama-server", smaps={"Rss": 10, "Anonymous": 5, "Swap": 0},
+              minflt=9_000_000, majflt=50_000)     # a child joins, lifetime counters and all
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    dense = s.report()["models"]["dense"]
+    assert dense["samples"] == 3
+    assert dense["minflt_per_s"]["last"] == pytest.approx(0.0), (
+        f"the joining child reads as {dense['minflt_per_s']['last']} minflt/s: the previous "
+        "sample never saw this process, so its lifetime counters are no delta"
+    )
+    assert dense["minflt_per_s"]["max"] == pytest.approx(100.0), (
+        f"the model's window has a max of {dense['minflt_per_s']['max']} minflt/s: a process "
+        "that joined the tree contributed its lifetime counters as a burst"
+    )
+    assert dense["majflt_per_s"]["max"] == pytest.approx(4.0)
+
+    clock.advance(5)
+    write_pid(proc, 201, 200, "llama-server", smaps={"Rss": 5000, "Anonymous": 3000, "Swap": 100},
+              fdinfo={"6": drm("11", GPU, 4 * 1024 * 1024)}, minflt=2000, majflt=40)
+    write_pid(proc, 202, 200, "llama-server", smaps={"Rss": 10, "Anonymous": 5, "Swap": 0},
+              minflt=9_000_100, majflt=50_010)
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    dense = s.report()["models"]["dense"]
+    assert dense["minflt_per_s"]["last"] == pytest.approx((500 + 100) / 5), (
+        f"the sample after the join rates the tree at {dense['minflt_per_s']['last']} minflt/s, "
+        "not the delta of each of its processes: the new process has no baseline"
+    )
+    assert dense["majflt_per_s"]["last"] == pytest.approx((10 + 10) / 5)
 
 
 def test_counters_going_down_never_make_a_negative_rate(make, proc: Path, clock):
@@ -458,6 +548,40 @@ def test_points_older_than_the_window_are_dropped(make, proc: Path, clock):
     assert dense["vram_bytes"]["max"] == 10 * MiB
 
 
+def test_a_clock_step_backwards_leaves_no_point_outside_the_window(make, proc: Path, clock):
+    """The clock is injected and its default is ``time.time``, the wall clock, which
+    a clock correction steps backwards (``time.monotonic`` is the one documented not
+    to go backward; ``.venv/bin/python -c "import time; print(time.monotonic.__doc__)"
+    → "Monotonic clock, cannot go backward."). The window's rule — no point older than
+    ``WINDOW_S`` is reported — has to survive that. A sample taken during the step is
+    stamped *behind* the one before it, so a window that prunes left-to-right stops at
+    the first in-window point and keeps the stale one after it: the report then serves
+    a 7201-second-old measurement as part of the current 2-hour window, and it keeps
+    doing so until the clock climbs back over its stamp."""
+    s = make()
+    set_dense_vram(proc, 10 * 1024)                                  # 10 MiB, stamped T
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    clock.advance(-60)                                               # the clock steps back
+    set_dense_vram(proc, 100 * 1024)                                 # 100 MiB, stamped T-60
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    clock.advance(7201)                       # T+7141: the newest point is now 7201 s old
+
+    dense = s.report()["models"]["dense"]
+    assert dense["samples"] == 1, (
+        f"the window reports {dense['samples']} points: its newest stamp is 7201 s old, "
+        "past the 2-hour window"
+    )
+    assert dense["vram_bytes"] == {"last": 10 * MiB, "p95": 10 * MiB, "max": 10 * MiB}, (
+        f"the model's window is {dense['vram_bytes']}: the point stamped behind the step "
+        "(100 MiB) is older than the window and is being reported as part of it"
+    )
+    gpu = s.report()["unattributed"][GPU]
+    assert gpu == {"last": 13 * 1024 * MiB - 10 * MiB, "p95": 13 * 1024 * MiB - 10 * MiB,
+                   "max": 13 * 1024 * MiB - 10 * MiB}, (
+        f"the card's window is {gpu}: its stamp-older point is past the window too"
+    )
+
+
 def test_an_unloaded_model_stays_until_its_window_empties(make, clock):
     """The window outlives the replica (P3-6 reports measured for unloaded models),
     and report() prunes by the clock even when no sample names the model"""
@@ -493,3 +617,217 @@ def test_models_keep_separate_windows(make, proc: Path, clock):
     assert models["dense"]["vram_bytes"]["max"] == 6 * 1024 * MiB
     assert models["moe"]["vram_bytes"] == {"last": 8 * 1024 * MiB, "p95": 8 * 1024 * MiB,
                                            "max": 8 * 1024 * MiB}
+
+
+# ---------------------------------------------------------------------------
+# the contract main.py and P3-6 rely on: what a sample never does, what a
+# card is, and where the sampling runs
+# ---------------------------------------------------------------------------
+
+
+def test_a_sample_raises_nothing_over_files_a_live_proc_hands_it(
+        sampler_mod, tmp_path: Path, clock):
+    """The sampler runs for weeks beside process churn, so no file a live
+    /proc or /sys can hand it ends a window: an 8-bit comm (the kernel writes
+    the task name as raw bytes), an fdinfo entry that is a directory, a stat
+    line with nothing after the comm, a card whose vram file is unreadable
+    (what a wedged amdgpu serves), a card with no uevent, and a sysfs root
+    that is a plain file."""
+    root = tmp_path / "proc"
+    write_pid(root, 100, 1, "python")
+    d = root / "200"
+    d.mkdir()
+    (d / "stat").write_bytes(b"200 (\xb5\xff\xffbytes) S 100 100 100 0 -1 4194304 10 0 1 0 1 1 0 0 20 0 1 0 100 0 0\n")
+    (d / "smaps_rollup").write_text("Rss:  not-a-number kB\nAnonymous: 1 kB\n")
+    (d / "fdinfo").mkdir()
+    (d / "fdinfo" / "3").mkdir()                      # an entry that is a directory
+    (d / "fdinfo" / "7").write_text("drm-pdev:\t0000:03:00.0\ndrm-client-id:\t9\ndrm-memory-vram:\tnot-a-number\n")
+    (root / "201" / "stat").parent.mkdir(parents=True)
+    (root / "201" / "stat").write_bytes(b"201 (x)\n")  # nothing after the comm
+    write_pid(root, 400, 100, "llama-server")
+
+    drm = tmp_path / "drm"
+    write_card(drm, "card1", GPU, used=4 * 1024 * MiB)
+    (drm / "card1" / "device" / "mem_info_vram_used").write_text("device is not responding\n")
+    (drm / "card2" / "device").mkdir(parents=True)     # a card with no uevent
+    (drm / "version").write_text("2.0.0\n")
+    s = sampler_mod.FootprintSampler(proc_root=root, sysfs_root=drm, clock=clock)
+    s.sample(snapshot({8080: replica("dense", 200)}, idle_pid=400))
+    report = s.report()
+    assert report["device"] == {}                       # the unreadable card is no card
+    assert report["unattributed"] == {}
+    assert report["idle"]["vram_bytes"]["last"] == 0
+    assert report["models"]["dense"]["vram_bytes"]["last"] == 0
+    assert report["models"]["dense"]["anon_bytes"]["last"] == 1024
+
+
+def test_sysfs_entries_that_are_not_cards_are_skipped(make, tmp_path: Path):
+    """The layout a live /sys/class/drm has, measured on this box
+    (`ls /sys/class/drm/`: card1, six card1-<connector> dirs, card2, four
+    card2-<connector> dirs, renderD128, renderD129, version, and no
+    cardN-device — `ls -d /sys/class/drm/card*-device` says no such file).
+
+    A connector's `device` is `../../cardN` (`ls -l /sys/class/drm/card1-DP-1/device`)
+    and its uevent is the card's own class uevent, `MAJOR=226 MINOR=1
+    DEVNAME=dri/card1 DEVTYPE=drm_minor` with no PCI_SLOT_NAME
+    (`cat /sys/class/drm/card1/uevent`), so a connector is not a card. A
+    renderD node's `device/uevent` does name the PCI slot
+    (`grep -c PCI_SLOT_NAME /sys/class/drm/renderD128/device/uevent` -> 1), so
+    it names its own card's pdev: keyed by pdev, that card is one entry and is
+    subtracted from `unattributed` once, not twice. `version` is a file."""
+    drm = tmp_path / "drm"
+    write_card(drm, "card1", GPU, used=4 * 1024 * MiB + 1024 * KiB)
+    write_card(drm, "card2", IGPU, used=512 * KiB)
+    (drm / "card1-DP-1").mkdir()
+    (drm / "card1-DP-1" / "device").symlink_to(drm / "card1")   # .. -> the card's own dir
+    (drm / "card1" / "uevent").write_text("MAJOR=226\nMINOR=1\nDEVNAME=card1\n")
+    (drm / "renderD128").mkdir()
+    (drm / "renderD128" / "device").symlink_to(drm / "card1" / "device")
+    (drm / "version").write_text("2.0.0\n")
+    s = make(sysfs_root=drm)
+    s.sample(snapshot({8080: replica("dense", 200)}))
+    report = s.report()
+    assert set(report["device"]) == {GPU, IGPU}
+    assert report["device"][GPU]["used_bytes"] == 4 * 1024 * MiB + 1024 * KiB
+    # dense's worker holds 4 GiB on the dGPU and 64 KiB on the iGPU
+    assert report["unattributed"][GPU]["last"] == 1024 * KiB
+    assert report["unattributed"][IGPU]["last"] == 448 * KiB
+
+
+def test_an_idle_supervisor_listed_dead_is_never_sampled(make, proc: Path):
+    """The supervisor's process died and it is reaped lazily: ``inspect()`` keeps
+    listing it with its pid and ``alive=False``, and the kernel may hand that
+    number to the next process. Its tree is owed no control point and no
+    subtraction: reading it would report a stranger's tree as the router's idle
+    control and take its VRAM out of ``unattributed``."""
+    write_pid(proc, 400, 100, "llama-server", smaps={"Rss": 300, "Anonymous": 200, "Swap": 0},
+              fdinfo={"3": drm("40", GPU, 512)})
+    dead = {"port": 29999, "pid": 400, "alive": False}
+    s = make()
+    s.sample(snapshot(idle_pid=None) | {"idle": dead})
+    report = s.report()
+    assert report["idle"] is None, (
+        f"the scheduler says the supervisor's process is gone and the control reports {report['idle']}"
+    )
+    assert report["unattributed"][GPU]["last"] == 13 * 1024 * MiB, (
+        "a dead supervisor's tree was subtracted from the card: its VRAM is released "
+        "with its process, so subtracting it undercounts the card"
+    )
+    clock_now = s.report()
+    assert clock_now["idle"] is None
+
+
+def test_a_sample_in_flight_never_shows_the_loop_a_half_updated_window(make, proc: Path, clock):
+    """``report()`` runs on the event loop while ``sample()`` runs in a worker
+    thread (main.py's ``asyncio.to_thread``), and the model's point is the sum of
+    its replicas' trees. A sample caught between two replicas' reads must not
+    reach the loop: a window updated replica by replica would be served as a
+    measurement of the model, and P3-6 cannot tell it from a whole sample.
+
+    The second replica's DRM fd is a pipe whose reader is gated by the test, so
+    the sample stops between the two trees — no sleeps, and the point the window
+    must show is the last whole sample's."""
+    import json
+    import os
+    import threading
+
+    both = {8080: replica("dense", 200), 8081: replica("dense", 300)}
+    s = make()
+    s.sample(snapshot(both))
+    before = s.report()["models"]["dense"]["vram_bytes"]["last"]
+    assert before == 12 * 1024 * MiB + 64 * KiB      # 4 GiB + 8 GiB + the iGPU client
+
+    shutil.rmtree(proc / "301" / "fdinfo")
+    (proc / "301" / "fdinfo").mkdir()
+    fifo = proc / "301" / "fdinfo" / "7"
+    os.mkfifo(fifo)
+    reader_arrived = threading.Event()
+    let_through = threading.Event()
+
+    def serve() -> None:
+        fd = os.open(fifo, os.O_WRONLY)               # returns once the reader is there
+        reader_arrived.set()
+        let_through.wait()
+        os.write(fd, b"drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t20\n"
+                   b"drm-memory-vram:\t16777216 KiB\ndrm-memory-gtt:\t0 KiB\n")
+        os.close(fd)
+
+    threading.Thread(target=serve, daemon=True).start()
+    clock.advance(5)
+    inflight = threading.Thread(target=s.sample, args=(snapshot(both),), daemon=True)
+    inflight.start()
+    assert reader_arrived.wait(timeout=10), "the sample never reached the second tree's VRAM read"
+
+    mid = s.report()                                  # the event loop, mid-sample
+    assert json.dumps(mid)                            # plain data, mid-sample too
+    assert mid["models"]["dense"]["vram_bytes"]["last"] == before, (
+        f"the loop was served a window with {mid['models']['dense']['vram_bytes']['last']} bytes "
+        f"while a sample had read only the first of the model's two trees"
+    )
+    assert mid["models"]["dense"]["samples"] == 1, (
+        f"the loop saw {mid['models']['dense']['samples']} samples for a sample that has not finished"
+    )
+
+    let_through.set()
+    inflight.join(timeout=10)
+    assert not inflight.is_alive(), "the sample never finished"
+    after = s.report()["models"]["dense"]
+    assert after["samples"] == 2
+    assert after["vram_bytes"]["last"] == 20 * 1024 * MiB + 64 * KiB
+
+
+def test_main_samples_the_window_off_the_loop_at_the_cadence():
+    """main.py's monitor loop: one sampler, published on api for P3-6, and
+    ``sample()`` only ever as the call ``asyncio.to_thread`` runs, so the /proc
+    and /sys reads never sit on the event loop that forwards every GPU"""
+    import ast
+
+    tree = ast.parse((Path(__file__).resolve().parents[2] / "src" / "main.py").read_text())
+    built = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and n.func.attr == "FootprintSampler"]
+    assert len(built) == 1, "main.py must own exactly one sampler"
+    published = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Attribute) and t.attr == "footprint_sampler"
+                         and isinstance(t.value, ast.Name) and t.value.id == "api"
+                         for t in n.targets)]
+    assert len(published) == 1, "the sampler is published as api.footprint_sampler"
+    threaded = [n for n in ast.walk(tree)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "to_thread" and n.args
+                and isinstance(n.args[0], ast.Attribute) and n.args[0].attr == "sample"]
+    on_loop = [n for n in ast.walk(tree)
+               if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+               and n.func.attr == "sample" and isinstance(n.func.value, ast.Name)
+               and n.func.value.id == "footprint"]
+    assert len(threaded) == 1, "sample() runs through asyncio.to_thread"
+    assert not on_loop, "sample() is never called on the event loop"
+    gated = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "INTERVAL_S"]
+    assert gated, "the cadence is the sampler's INTERVAL_S, not a literal"
+
+
+def test_the_published_sampler_global_declares_a_type_that_resolves():
+    """``api.footprint_sampler`` is the handle P3-6 serves ``report()`` from, and
+    its declared type must resolve. A module annotation is not decorative: PEP
+    649 (this box's 3.14) stores it lazily, so a string forward reference inside
+    a ``| None`` union sits inert at import and raises
+    ``TypeError: unsupported operand type(s) for |: 'str' and 'NoneType'`` the
+    first time anything resolves the module's annotations (``typing.get_type_hints``,
+    ``inspect``, pydantic/FastAPI models); on a Python before 3.14, where a
+    module-level annotation is evaluated as the module runs, the same line
+    raises at import and the router never starts. The deployments do not pin
+    3.14: docker installs the distro's ``python3`` (docker/Dockerfile) and the
+    Nix package uses ``python3`` (package.nix)."""
+    import typing
+
+    import api
+    from footprint.sampler import FootprintSampler
+
+    try:
+        hints = typing.get_type_hints(api)
+    except TypeError as exc:
+        pytest.fail(f"api.py's module annotations do not evaluate: {exc}")
+    assert FootprintSampler in typing.get_args(hints["footprint_sampler"]), (
+        f"api.footprint_sampler is declared {hints['footprint_sampler']!r}: the sampler's type "
+        "is named as a string, which no resolver can look up in api's namespace"
+    )

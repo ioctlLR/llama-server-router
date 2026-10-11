@@ -1,0 +1,330 @@
+"""
+P3-2 footprint sampler: sample each replica's process tree on a cadence and
+keep a rolling window per model.
+
+``FootprintSampler(proc_root=..., sysfs_root=..., clock=...)`` — the roots
+default to ``/proc`` and ``/sys/class/drm``, the clock to ``time.time``, so
+tests run on fixture trees and fake time with no ``main.py`` and no real
+``/proc``. ``main.py`` builds the one sampler, sets it as
+``api.footprint_sampler`` (P3-6 serves ``report()`` from there) and runs
+``sample()`` through ``asyncio.to_thread`` every ``INTERVAL_S`` (5 s) from
+its monitor loop; ``report()`` runs on the event loop while a ``sample()``
+may be running in its thread, so a lock keeps each window whole to both.
+
+``sample(snapshot)`` takes one sample. *snapshot* is ``Scheduler.inspect()``'s
+dict, read on the event loop by the caller: ``replicas[port]`` carries
+``model``, ``ready``, ``alive``, ``pid``, ``engine`` and ``idle`` carries
+``pid`` (None when no supervisor runs) and ``alive`` — a supervisor whose
+process died and has not been reaped is listed with its pid and
+``alive=False``, and its tree is then someone else's, so the control is
+sampled only while it is alive. Each tree comes from P3-1's
+``measure.tree``/``vram_bytes``/``ram``:
+
+- a replica's tree is ``measure.tree(pid)`` from the spawned root pid
+  (llama-server's supervisor, Strata's serve wrapper), so the worker/engine
+  under it is included;
+- only ``alive`` and ``ready`` replicas enter a model's window (a loading
+  replica's footprint is still growing, and a dead one's pid may already
+  belong to someone else);
+- a live replica that is still loading is nonetheless subtracted from
+  ``unattributed``, since its VRAM belongs to it;
+- a model whose every tree is empty this round (all its pids vanished) gets
+  no sample point, not a point of zeros;
+- the idle supervisor is sampled too, as the control: it must read ~0 VRAM.
+
+``unattributed`` = sysfs used − Σ trees − the idle supervisor, per pdev.
+sysfs is per card (``<sysfs_root>/card*/device/mem_info_vram_used``, the
+card's pdev from ``device/uevent``'s ``PCI_SLOT_NAME``, as P3-0's probe reads
+it), so ``unattributed`` is per pdev, against the trees' ``per_pdev``.
+
+Fault rates are faults per second between two samples of the same
+*process*, never of a tree's sum: a tree is several processes (supervisor and
+worker, wrapper and engine), each named by ``(pid, starttime)`` (stat field
+22 — the kernel's answer to "who wears this pid number now"). A process seen
+for the first time contributes no rate, so neither a pid number the kernel
+recycled nor a child that joined the tree between two samples (a respawned
+worker, a Strata engine started under its wrapper) reads its lifetime
+counters as a burst, and a process that left the tree takes its counters
+with it instead of making the sum go down. A model's rate point is the sum
+over its processes present in both samples; with none, no point.
+
+``report()`` is the window as plain data: per model the last, p95 and max of
+VRAM, anon RAM, mapped RAM and the fault rates (p95 is the nearest-rank
+percentile, the ``ceil(0.95 * n)``-th smallest value), per pdev the same for
+``unattributed`` (its own window), and ``device`` the latest sysfs read.
+Points older than ``WINDOW_S`` (2 h) are pruned by the clock, so a model's
+window outlives the replica that filled it.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Callable
+
+from . import measure
+
+INTERVAL_S = 5
+WINDOW_S = 7200
+
+PROC_ROOT = Path("/proc")
+SYSFS_ROOT = Path("/sys/class/drm")
+
+
+def _p95(values: list) -> int | float:
+    """Nearest-rank p95: the ``ceil(0.95 * n)``-th smallest value, exact
+    integer arithmetic (no float rank)."""
+    rank = (95 * len(values) + 99) // 100
+    return sorted(values)[rank - 1]
+
+
+def _summary(values: list) -> dict:
+    """``last``/``p95``/``max`` over a window's values, the latest sample
+    last; all ``None`` when the window is empty (the fault-rate shape)."""
+    if not values:
+        return {"last": None, "p95": None, "max": None}
+    return {"last": values[-1], "p95": _p95(values), "max": max(values)}
+
+
+def _sysfs_int(path: Path) -> int | None:
+    """One sysfs attribute as an int; None if missing, unreadable or non-numeric."""
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+class _ModelWindow:
+    """One model's rolling window: its byte points (in sample order) and its
+    fault-rate points, plus what the latest sample says about it."""
+
+    __slots__ = ("engine", "replicas", "points", "minflt", "majflt")
+
+    def __init__(self) -> None:
+        self.engine: str | None = None
+        self.replicas = 0        # ready replicas in the latest sample
+        self.points: deque = deque()  # (t, vram, anon, mapped)
+        self.minflt: deque = deque()  # (t, rate)
+        self.majflt: deque = deque()
+
+
+class FootprintSampler:
+    """Samples replica trees on a cadence and keeps a 2-hour window per model."""
+
+    def __init__(self, proc_root: str | Path = PROC_ROOT,
+                 sysfs_root: str | Path = SYSFS_ROOT,
+                 clock: Callable[[], float] = time.time) -> None:
+        self._proc_root = Path(proc_root)
+        self._sysfs_root = Path(sysfs_root)
+        self._clock = clock
+        # report() (event loop) and sample() (worker thread) both touch the
+        # windows, so neither may see the other's half-updated one.
+        self._lock = threading.Lock()
+        self._models: dict[str, _ModelWindow] = {}
+        self._idle: deque = deque()   # (t, vram, anon, mapped)
+        self._unattributed: dict[str, deque] = {}  # pdev -> (t, value)
+        self._device: dict[str, dict] = {}
+        # (pid, starttime) -> (t, minflt, majflt) of every process of every
+        # sampled tree, for fault rates: the pair names the process, so a
+        # recycled pid number or a child joining a tree never diffs a
+        # stranger's lifetime counters
+        self._procs: dict[tuple[int, int], tuple[float, int, int]] = {}
+
+    # ------------------------------------------------------------------
+    # one sample
+    # ------------------------------------------------------------------
+
+    def sample(self, snapshot: dict) -> None:
+        """One sample from a ``Scheduler.inspect()``-shaped *snapshot*.
+
+        Reads files only (no scheduler state), so ``main.py`` runs it through
+        ``asyncio.to_thread``. Never raises on a vanished pid or a missing
+        sysfs: a sampler of live trees must survive process churn.
+        """
+        now = self._clock()
+
+        # Every alive replica's tree, read off the lock: file IO.
+        # model -> [(engine, vram, ram, {(pid, starttime): (minflt, majflt)})] for the ready
+        # ones; subtract: per_pdev of every alive tree (ready or still
+        # loading).
+        models: dict[str, list] = {}
+        ready_count: dict[str, int] = {}
+        subtract: list[dict[str, int]] = []
+        for port in sorted((snapshot.get("replicas") or {})):
+            r = snapshot["replicas"][port]
+            if r.get("alive") and r.get("ready"):
+                model = r["model"]
+                ready_count[model] = ready_count.get(model, 0) + 1
+            pid = r.get("pid")
+            if pid is None or not r.get("alive"):
+                continue  # a dead replica's pid may already be someone else's
+            pids = measure.tree(pid, self._proc_root)
+            if not pids:
+                continue  # vanished between inspect() and the read: no tree
+            vram = measure.vram_bytes(pids, self._proc_root)
+            ram = measure.ram(pids, self._proc_root)
+            subtract.append(vram["per_pdev"])
+            if r.get("ready"):
+                # each process's counters with its identity, read off the lock
+                procs = {}
+                for p in pids:
+                    f = measure.faults(p, self._proc_root)
+                    if f is not None:
+                        procs[(p, f[0])] = (f[1], f[2])
+                models.setdefault(r["model"], []).append((r.get("engine"), vram, ram, procs))
+
+        # The idle supervisor, the control: it must read ~0 VRAM.
+        idle = snapshot.get("idle") or {}
+        idle_pid = idle.get("pid")
+        idle_point = None
+        if idle_pid is not None and idle.get("alive", True):
+            pids = measure.tree(idle_pid, self._proc_root)
+            if pids:
+                vram = measure.vram_bytes(pids, self._proc_root)
+                ram = measure.ram(pids, self._proc_root)
+                subtract.append(vram["per_pdev"])
+                idle_point = (now, vram["vram_bytes"], ram["anon_bytes"], ram["mapped_bytes"])
+
+        devices = self._read_sysfs()
+
+        with self._lock:
+            for model, trees in models.items():
+                rec = self._models.setdefault(model, _ModelWindow())
+                vram = sum(t[1]["vram_bytes"] for t in trees)
+                anon = sum(t[2]["anon_bytes"] for t in trees)
+                mapped = sum(t[2]["mapped_bytes"] for t in trees)
+                rec.points.append((now, vram, anon, mapped))
+                rec.engine = trees[0][0] or rec.engine
+                # fault rates: per process, (pid, starttime), present in both
+                # samples; a first sighting (recycled pid number, a child that
+                # joined the tree) records its counters and adds no rate
+                min_rate = maj_rate = 0.0
+                rated = 0
+                for *_, procs in trees:
+                    for key, (minflt, majflt) in procs.items():
+                        prev = self._procs.get(key)
+                        self._procs[key] = (now, minflt, majflt)
+                        if prev is None:
+                            continue  # first sighting of this process: no rate
+                        dt = now - prev[0]
+                        if dt <= 0:
+                            continue  # same instant: no rate, no division
+                        # a process's lifetime counters only grow; clamp anyway
+                        min_rate += max(0, minflt - prev[1]) / dt
+                        maj_rate += max(0, majflt - prev[2]) / dt
+                        rated += 1
+                if rated:
+                    rec.minflt.append((now, min_rate))
+                    rec.majflt.append((now, maj_rate))
+            # the latest sample's view for every known model: one that unloaded
+            # since its last point (or whose ready replicas' trees all vanished)
+            # reports 0 replicas
+            for model, rec in self._models.items():
+                rec.replicas = ready_count.get(model, 0)
+            if idle_point is not None:
+                self._idle.append(idle_point)
+            # The report's `device` is the latest sysfs read, so a read that
+            # answers no card (wedged, gone, unreadable root) replaces it with
+            # the empty map: the cards that left are not presented again, and
+            # their unattributed rows age out with the window
+            self._device = devices
+            for pdev, dev in devices.items():
+                attributed = sum(per.get(pdev, 0) for per in subtract)
+                self._unattributed.setdefault(pdev, deque()).append(
+                    (now, dev["used_bytes"] - attributed))
+            self._prune(now)
+
+    # ------------------------------------------------------------------
+    # the window as plain data
+    # ------------------------------------------------------------------
+
+    def report(self) -> dict:
+        """The window as plain data: per model last/p95/max of VRAM, anon,
+        mapped and the fault rates; the idle control; ``unattributed`` per
+        pdev (its own window); ``device`` the latest sysfs read."""
+        now = self._clock()
+        with self._lock:
+            self._prune(now)
+            models = {}
+            for name, rec in self._models.items():
+                if not rec.points:
+                    continue
+                models[name] = {
+                    "engine": rec.engine,
+                    "replicas": rec.replicas,
+                    "samples": len(rec.points),
+                    "vram_bytes": _summary([p[1] for p in rec.points]),
+                    "anon_bytes": _summary([p[2] for p in rec.points]),
+                    "mapped_bytes": _summary([p[3] for p in rec.points]),
+                    "minflt_per_s": _summary([r for _, r in rec.minflt]),
+                    "majflt_per_s": _summary([r for _, r in rec.majflt]),
+                }
+            idle = None
+            if self._idle:
+                idle = {
+                    "samples": len(self._idle),
+                    "vram_bytes": _summary([p[1] for p in self._idle]),
+                    "anon_bytes": _summary([p[2] for p in self._idle]),
+                    "mapped_bytes": _summary([p[3] for p in self._idle]),
+                }
+            unattributed = {pdev: _summary([v for _, v in points])
+                            for pdev, points in self._unattributed.items() if points}
+            device = {pdev: dict(dev) for pdev, dev in self._device.items()}
+        return {"window_s": WINDOW_S, "models": models, "idle": idle,
+                "unattributed": unattributed, "device": device}
+
+    # ------------------------------------------------------------------
+    # internals
+    # ------------------------------------------------------------------
+
+    def _read_sysfs(self) -> dict[str, dict]:
+        """The cards under ``sysfs_root`` as ``pdev -> {used_bytes, total_bytes}``,
+        the pdev from ``device/uevent``'s ``PCI_SLOT_NAME`` (as P3-0's probe
+        reads it); ``{}`` when the root is missing."""
+        try:
+            entries = list(self._sysfs_root.iterdir())
+        except OSError:
+            return {}
+        devices: dict[str, dict] = {}
+        for entry in entries:
+            device = entry / "device"
+            pdev = None
+            try:
+                for line in (device / "uevent").read_text().splitlines():
+                    if line.startswith("PCI_SLOT_NAME="):
+                        pdev = line.split("=", 1)[1].strip()
+            except OSError:
+                continue
+            if not pdev:
+                continue  # not a card (no device/uevent)
+            used = _sysfs_int(device / "mem_info_vram_used")
+            if used is None:
+                continue
+            devices[pdev] = {"used_bytes": used,
+                             "total_bytes": _sysfs_int(device / "mem_info_vram_total") or 0}
+        return devices
+
+    def _prune(self, now: float) -> None:
+        """Drop points (and the tree records behind the rates) older than the
+        window; called under the lock, from sample() and report() alike.
+
+        The test is the stamp against the horizon, not the position in the
+        deque: the clock is the wall clock (``time.time``), a clock correction
+        steps it backwards, and a sample taken after the step is stamped
+        *behind* an older point — popping from the left would stop at the
+        first in-window stamp and keep every stale point behind it."""
+        horizon = now - WINDOW_S
+        for rec in self._models.values():
+            rec.points = deque(p for p in rec.points if p[0] >= horizon)
+            rec.minflt = deque(p for p in rec.minflt if p[0] >= horizon)
+            rec.majflt = deque(p for p in rec.majflt if p[0] >= horizon)
+        self._models = {name: rec for name, rec in self._models.items() if rec.points}
+        self._idle = deque(p for p in self._idle if p[0] >= horizon)
+        self._unattributed = {
+            pdev: deque(pt for pt in pts if pt[0] >= horizon)
+            for pdev, pts in self._unattributed.items()}
+        self._unattributed = {p: pts for p, pts in self._unattributed.items() if pts}
+        # a process not resampled for a window is "seen for the first time" again
+        self._procs = {key: t for key, t in self._procs.items() if t[0] >= horizon}

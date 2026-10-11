@@ -18,6 +18,16 @@ core/
 │                  spawns into an in-process copy of ../fake/llama_server.py,
 │                  crashable, with held loads/generations and injected failures;
 │                  snapshot() reads LLMRouter.inspect() for the invariants
+├── fakeproc.py    a fake /proc and a fake /sys/class/drm: processes (stat with a
+│                  starttime, smaps_rollup, one DRM client per pid) in trees,
+│                  cards whose mem_info_vram_used is the world's own truth and
+│                  can stop answering (wedged, file gone, no card at all), the
+│                  idle supervisor dying where it stands, and the
+│                  inspect()-shaped snapshot of them, so a footprint test can
+│                  state what the sampler must report (the ledger closing per
+│                  pdev, a rate being one process's delta) without reading it;
+│                  gate_fdinfo stops one read on a pipe, so the loop can be
+│                  served a report between two reads of one sample
 └── conftest.py    the cfg, preflight and router fixtures, re-exported by ../conftest.py
 ```
 

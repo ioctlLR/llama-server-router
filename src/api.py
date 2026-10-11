@@ -13,6 +13,7 @@ from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
 import ollama_compat
 import openai_spec
+from footprint.sampler import FootprintSampler
 
 app = FastAPI()
 
@@ -23,6 +24,7 @@ app.mount("/dash/assets", StaticFiles(directory=Path(__file__).parent / "dash" /
 router: LLMRouter | None = None
 gpu_monitor: GPUMonitor | None = None  # set by main.py
 status_timeline: StatusTimeline | None = None  # set by main.py
+footprint_sampler: FootprintSampler | None = None  # set by main.py
 translation_service: TranslationService | None = None  # set by main.py
 
 
