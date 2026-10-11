@@ -30,8 +30,9 @@ Failure and timing injection, for the router's load-failure and cancel paths:
 - in-process users (tests/core/inproc.py) can hold a load or a generation open
   through app.state.load_gates / app.state.chat_gates ({model: asyncio.Event};
   a closed gate keeps the model "loading" or the completion pending), swap
-  app.state.fail_loads at runtime, and redirect the worker log through
-  app.state.log.
+  app.state.fail_loads at runtime, redirect the worker log through
+  app.state.log, and hear through app.state.on_parked when a load or a
+  completion starts waiting on its gate.
 """
 
 import argparse
@@ -101,6 +102,7 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
     # in-process hooks (unused when run as a subprocess)
     app.state.load_gates: dict[str, asyncio.Event] = {}
     app.state.chat_gates: dict[str, asyncio.Event] = {}
+    app.state.on_parked = lambda gate, model: None # told ("load" | "chat", model) when work waits on a gate
     app.state.log = lambda line: print(line, file=sys.stderr, flush=True)
 
     def status_row(mid: str) -> dict[str, Any]:
@@ -177,6 +179,7 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
         gate = app.state.load_gates.get(mid)
         if gate is not None and not gate.is_set():
             app.state.loading.add(mid)
+            app.state.on_parked("load", mid)
             asyncio.ensure_future(finish_load(mid, gate))
             return JSONResponse(status_code=200, content={"id": mid, "status": "loading"})
         app.state.loaded.add(mid)
@@ -200,6 +203,7 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
                                                    "type": "model_not_loaded"}})
         gate = app.state.chat_gates.get(model)
         if gate is not None:
+            app.state.on_parked("chat", model)
             await gate.wait()
         prompt_n = 11
         predicted_n = 5

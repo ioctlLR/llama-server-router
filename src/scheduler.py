@@ -87,6 +87,7 @@ class Pending:
     port: int | None = None
     gpus: tuple[int, ...] = ()
     replica: Replica | None = None # the replica the in-flight slot was taken on
+    dropped: bool = False # its client left while the scheduler loaded its model inline
 
     @property
     def model(self) -> str | None:
@@ -180,6 +181,7 @@ class Scheduler:
         self._idle_lock = asyncio.Lock()
         self._forwards: dict[asyncio.Future[ForwardResult], asyncio.Task[None]] = {}
         self._abandoned: set[asyncio.Future[ForwardResult]] = set() # futures whose client left (cancel_request)
+        self._loading_for: Pending | None = None # the request popped for the inline load in progress
         self._running = False
         self._run_task: asyncio.Task[None] | None = None
         self._tg: asyncio.TaskGroup | None = None
@@ -915,6 +917,12 @@ class Scheduler:
                 self._abandoned.add(future)
                 task.cancel()
             return
+        if self._loading_for is not None and self._loading_for.future is future:
+            # Popped for an inline load of its model: in neither the queue nor the forwards yet.
+            # The load still runs (it may serve others); the request is not forwarded after it.
+            print("[ROUTER] client gone while its model loads, dropping the request", flush=True)
+            self._loading_for.dropped = True
+            return
         if any(entry.future is future for entry in self._queue) and self._tg is not None:
             self._tg.create_task(self._drop_queued(future))
 
@@ -978,22 +986,27 @@ class Scheduler:
                         print(f"[ROUTER] head-of-queue request for {head_model} waited "
                               f">{settings.QUEUE_FORCE_LOAD_TIMEOUT}s, force-loading", flush=True)
                     entry = self._queue.pop(0)
+                    self._loading_for = entry
                     try:
                         await self._load(entry.model, "request") # type: ignore[arg-type]  (a None model is never blocked)
                     except asyncio.CancelledError:
                         # stop() cancelled the owner mid-load: this entry is in neither the queue nor the forwards.
-                        if not entry.future.done():
+                        if not entry.future.done() and not entry.dropped:
                             entry.future.set_exception(RuntimeError("Router is stopping"))
                         raise
                     except Exception as exc:
                         print(f"[ROUTER] failed to load {entry.model}: {exc}", flush=True)
-                        if not entry.future.done():
+                        if not entry.future.done() and not entry.dropped:
                             entry.future.set_exception(exc)
                         self._wake.set() # re-check the remaining queue
                         continue
+                    finally:
+                        self._loading_for = None
                 # Re-arm so the next iteration pipelines instead of blocking on the wake flag.
                 if self._queue:
                     self._wake.set()
+                if entry.dropped:
+                    continue # an abandoned future is left alone, like a cancelled forward's
                 if entry.model is not None:
                     # Only a loaded model gets a times entry: an inline load returns while its
                     # finally still runs, so a concurrent unload may forget the model in that
