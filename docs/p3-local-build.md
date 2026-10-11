@@ -124,7 +124,7 @@ Recorders first, so every later swap and load is data.
 | 9 | P3-6 `GET /router/footprint` | mid | fast-nothink | strong |
 | 10 | P3-7 fit-oracle diff script | fast | mid | strong |
 | 11 | P3-8 dashboard tile + docs | — | fast-nothink | strong |
-| — | **deploy** (install `gguf` into `/opt`'s venv); hardware exit checks; collection | | | |
+| — | **deploy** (no new runtime dependency: P3-3 parses GGUF itself); hardware exit checks; collection | | | |
 
 Card 3 is a gate: if fdinfo does not report a Vulkan `llama-server`'s VRAM,
 cards 4-5 change and the session stops and reports instead of building.
@@ -258,13 +258,57 @@ pid (counters reset) or gone must not produce a negative or spurious rate.
 
 ### P3-3 GGUF reader
 
-Add `gguf` (PyPI) to `docker/requirements.txt`. `src/footprint/gguf_meta.py`:
+`src/footprint/gguf_meta.py`:
 architecture, `n_layer`, per-layer `n_head_kv` (scalar or array), head dims,
 sliding window and its layer pattern, recurrent/linear layer pattern and state
 sizes, expert count, and **tensor bytes by category** (expert `*_exps`, MTP /
 nextn, everything else dense). Weights come from tensor sizes, not param ×
 quant arithmetic. Tests build tiny GGUFs with `gguf.GGUFWriter` in `tmp_path`;
 one optional test reads the real 27B header if the file exists.
+
+Facts from this box's model files (2026-10-10, Claude, read with
+`gguf.GGUFReader`; they shape the spec):
+- **The reader parses the GGUF header itself** (v3: magic, version, tensor
+  and KV counts, typed KV pairs, tensor infos), with no quant-type table:
+  a tensor's bytes are the gap from its data offset to the next one's (the
+  last: to the end of its file), alignment padding included. PyPI `gguf`
+  0.19.0's `GGUFReader` raises on Flash-Next (`ValueError: np.uint32(42) is
+  not a valid GGMLQuantizationType`; type 42 is `Q2_0`, known only to the
+  llama.cpp checkout's own gguf-py under the same version string), so a
+  runtime dependency on it would fail on the hybrid the exit check needs.
+  `gguf` is a **test** dependency (`tests/requirements.txt`, for
+  `GGUFWriter`); the tests size their tensors in multiples of the alignment
+  so the bytes come out exact.
+- **Split models** (`-00001-of-0000N`): the KV pairs are in the first shard
+  (`split.count`, `split.tensors.count`), the tensors spread over all of
+  them; tensor bytes sum over every shard (Flash-Next: 373 of 1224 tensors in
+  shard 1 of 2).
+- **Layer kinds**: the 27B (`qwen35`) and Flash-Next (`qwen4exp`) carry
+  `<arch>.attention.recurrent_layers` (bool per layer); the 35B-A3B
+  (`qwen35moe`) and Coder-Next (`qwen3next`) carry only
+  `<arch>.full_attention_interval` (4). The interval alone is wrong for the
+  trailing MTP block: the 27B's array is 65 long and ends `False` (block 64,
+  the nextn layer, is full attention, `blk.64.attn_q.weight` etc.), where the
+  interval rule `(i + 1) % 4 == 0` would call it recurrent; the 35B-A3B's
+  `blk.40` is the same case with no array. The tensors in a block are the
+  ground truth (`attn_q`/`attn_k` → attention, `ssm_*` → recurrent).
+- **MTP / nextn**: `<arch>.nextn_predict_layers` (1 on the 27B and 35B-A3B)
+  counts **whole trailing blocks** inside `block_count` (27B: 65 = 64 + 1);
+  every tensor of those blocks is MTP, not only the `blk.N.nextn.*` ones
+  (those are 0.04 GiB of the 27B's block 64). Flash-Next has no nextn in its
+  GGUF (Strata loads `--mtp` from a directory).
+- **Experts**: `*_exps` is the routed experts; `*_shexp` (shared expert) and
+  `ffn_gate_inp` are dense.
+- **Flash-Next keys the card does not name**, which P3-4 needs and P3-3
+  must not drop: `attention.compress_ratios` (4 on every full-attention
+  layer), `attention.indexer.{head_count,key_length,top_k}`,
+  `hyper_connection.*`, `ple.*` and `embedding_length_per_layer_input`; its
+  `per_layer_token_embd.weight` is the n-gram table (dense by name, mapped by
+  Strata). So besides the typed fields the result keeps every `<arch>.*` KV
+  pair raw and every tensor's bytes by name.
+- SSM keys on all four: `ssm.{conv_kernel,state_size,group_count,time_step_rank,inner_size}`.
+  No file here has a sliding window; the field still exists (scalar
+  `attention.sliding_window`, pattern from the arch's own key if present).
 
 ### P3-4 estimator
 
