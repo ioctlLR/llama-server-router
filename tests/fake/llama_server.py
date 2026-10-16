@@ -23,8 +23,8 @@ Failure and timing injection, for the router's load-failure and cancel paths:
 - a `fake-fail = <message>` key in a model's preset section makes /models/load
   report the worker failed ("failed": true, "exit_code": 1) and prints the
   worker's error line to stderr, the way a llama-server worker that dies
-  loading does (the router's INI loader ignores the key; llama.cpp never sees
-  this file in tests).
+  loading does (set in the model's [args], it reaches the replica's generated
+  preset untouched; llama.cpp never sees it in tests).
 - a `fake-stream-s = <seconds>` key spreads a streamed completion's chunks
   over that long, so a generation is still in flight when a test acts.
 - in-process users (tests/core/inproc.py) can hold a load or a generation open
@@ -216,7 +216,7 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
         ident = f"chatcmpl-{uuid.uuid4().hex[:12]}"
 
         if body.get("stream"):
-            # A model's fake-stream-s stretches the stream (absent for the in-process idle supervisor's presets).
+            # A model's fake-stream-s stretches the stream (absent from a preset that does not set it).
             pause = app.state.presets.get(model, {}).get("stream_s", 0.0) / 3
 
             async def events():

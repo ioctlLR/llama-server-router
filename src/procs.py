@@ -37,7 +37,7 @@ _ERROR_LINE = re.compile(r"(?i)\b(error|fatal|failed|invalid|abort(?:ed|ing)?|ou
 
 class SignalMode(Enum):
     """How a child is signalled, fixed at spawn."""
-    LEADER = "leader"                # signal the pid: llama-server, the idle supervisor
+    LEADER = "leader"                # signal the pid: llama-server
     SESSION_GROUP = "session-group"  # start_new_session, signal the group: Strata (server + engine)
 
 

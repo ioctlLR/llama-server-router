@@ -90,7 +90,7 @@ def test_chat_completion_streams_sse(fake_server: str) -> None:
 
 
 def test_props_and_metrics(fake_server: str) -> None:
-    """The idle supervisor's metadata sources answer with sane shapes"""
+    """/props and /metrics answer with llama.cpp's shapes"""
     props = httpx.get(f"{fake_server}/props").json()
     assert props["capabilities"]["model"] is True
     assert props["n_ctx"] in (1024, 2048)
