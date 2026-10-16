@@ -93,7 +93,7 @@ def write_config(tmp_path: Path, llm: dict, presets: str) -> "object":
         if entry.get("engine") == "strata":
             body = {"engine": "strata", "config": entry["config"]}
         else:
-            body = {"engine": "llama", "args": dict(parser[mid]) if parser.has_section(mid) else {}}
+            body = {"engine": "llama", "args": {"np": 1, **(dict(parser[mid]) if parser.has_section(mid) else {})}}
         tomlw.write(models_dir / f"{mid}.toml", body)
     tomlw.write(tmp_path / "router.toml", {
         "router": {"llm_base_port": 30000},

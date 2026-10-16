@@ -360,7 +360,7 @@ class SchedulerMachine(RuleBasedStateMachine):
         elif not path.exists():
             return
         elif kind == "openai":
-            ctx.edit_model(model, lambda d: d.setdefault("openai", {}).__setitem__("context_length", 1000 * value))
+            ctx.edit_model(model, lambda d: d.setdefault("openai", {}).__setitem__("max_output_tokens", 1000 * value))
         elif kind == "args" and not strata:
             ctx.edit_model(model, lambda d: d["args"].__setitem__("fake-note", value))
         elif kind in ("args", "strata_json") and strata:
@@ -593,7 +593,7 @@ def test_reload_openai_only_edit_loads_nothing(ctx: InprocRouter) -> None:
     _loaded(ctx, "A", "C")
     pids, spawned = {c.pid for c in ctx.world.alive()}, len(ctx.world.children)
     rows = len(ctx.run(ctx.router.get_loads()))
-    ctx.edit_model("A", lambda d: d.setdefault("openai", {}).__setitem__("context_length", 4242))
+    ctx.edit_model("A", lambda d: d.setdefault("openai", {}).__setitem__("max_output_tokens", 4242))
     op = ctx.reload()
     wait_quiet(ctx, [op], [])
     result = op.result()
@@ -603,7 +603,7 @@ def test_reload_openai_only_edit_loads_nothing(ctx: InprocRouter) -> None:
     assert not any(c.signals for c in ctx.world.children.values())
     assert len(ctx.run(ctx.router.get_loads())) == rows, "an [openai] edit recorded a load"
     report = {m["id"]: m for m in ctx.run(ctx.router.models_report())["data"]}
-    assert report["A"]["context_length"] == 4242
+    assert report["A"]["max_output_tokens"] == 4242
     check_invariants(ctx)
 
 
@@ -755,7 +755,7 @@ def test_reload_rolls_back_when_a_reloaded_model_fails(ctx: InprocRouter) -> Non
     _loaded(ctx, "A", "C")
     before, old_c = ctx.router.config, _live_pids(ctx, "C")
     ctx.edit_model("A", lambda d: d["args"].__setitem__("fake-fail", "invalid device: Vulkan7"))
-    ctx.edit_model("C", lambda d: d.setdefault("openai", {}).__setitem__("context_length", 4242))
+    ctx.edit_model("C", lambda d: d.setdefault("openai", {}).__setitem__("max_output_tokens", 4242))
     op = ctx.reload()
     wait_quiet(ctx, [op], [])
     result = op.result()
@@ -768,7 +768,7 @@ def test_reload_rolls_back_when_a_reloaded_model_fails(ctx: InprocRouter) -> Non
         assert "fake-fail" not in Path(child.cmd[child.cmd.index("--models-preset") + 1]).read_text()
     assert _live_pids(ctx, "C") == old_c, "an unaffected model was touched by the rollback"
     report = {m["id"]: m for m in ctx.run(ctx.router.models_report())["data"]}
-    assert report["C"]["context_length"] != 4242, "the rolled-back reload's [openai] edit stayed"
+    assert report["C"].get("max_output_tokens") != 4242, "the rolled-back reload's [openai] edit stayed"
     rows = [(r["model"], r["trigger"], r["outcome"]) for r in reversed(ctx.run(ctx.router.get_loads()))]
     assert rows[-2:] == [("A", "reload", "failed"), ("A", "reload", "ok")], rows
     check_invariants(ctx)

@@ -69,7 +69,7 @@ def test_strata_model_references_its_json_and_vulkan_map_moves_to_the_vulkan_eng
         "llama-server-executable": "/opt/llama/vulkan/bin/llama-server",
     }))
     (old / "presets.ini").write_text(
-        "[*]\njinja = true\n\n[Dense]\nmodel = /d.gguf\nfa = on\n# commented\n#c = 400000\nc = 8192\n\n"
+        "[*]\njinja = true\nnp = 1\n\n[Dense]\nmodel = /d.gguf\nfa = on\n# commented\n#c = 400000\nc = 8192\n\n"
         "[Moe]\n; semicolon note\nmodel = /m.gguf\nkv-unified = true\n\n[Flash]\n\n")
     out = tmp_path / "new"
     run = convert("--config", str(old / "config.json"), "--presets", str(old / "presets.ini"), "--out", str(out), "--check")
@@ -81,7 +81,7 @@ def test_strata_model_references_its_json_and_vulkan_map_moves_to_the_vulkan_eng
     assert loaded.engines["rocm"].vulkan_devices is None
     assert (loaded.models["Dense"].engine, loaded.models["Moe"].engine, loaded.models["Flash"].engine) == (
         "vulkan", "rocm", "strata")
-    assert loaded.models["Dense"].defaults() == {"jinja": True}
+    assert loaded.models["Dense"].defaults() == {"jinja": True, "np": 1}
     assert loaded.models["Dense"].args == {"model": "/d.gguf", "fa": "on", "c": 8192}
     assert loaded.models["Flash"].strata.config == str(strata_cfg)
     dense = (out / "models" / "Dense.toml").read_text()
@@ -122,7 +122,7 @@ def test_keys_before_any_section_are_warned_about_not_dropped_silently(tmp_path:
     old.mkdir()
     (old / "config.json").write_text(json.dumps({
         "LLM": {"M": {}}, "LLM-base-port": 30000, "llama-server-executable": "/bin/llama-server"}))
-    (old / "presets.ini").write_text("ngl = 99\n\n[*]\njinja = true\n\n[M]\nmodel = /m.gguf\n")
+    (old / "presets.ini").write_text("ngl = 99\n\n[*]\njinja = true\n\n[M]\nmodel = /m.gguf\nnp = 1\n")
     out = tmp_path / "new"
     run = convert("--config", str(old / "config.json"), "--presets", str(old / "presets.ini"), "--out", str(out), "--check")
     assert run.returncode == 0, run.stdout + run.stderr

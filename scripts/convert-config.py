@@ -224,8 +224,20 @@ def dedup_name(name: str, used: set[str]) -> str:
 # OpenAI table emission
 # ---------------------------------------------------------------------------
 
-def emit_openai(mlines: list[str], data: dict[str, Any]) -> None:
-    """Emit [openai] and its sub-tables, omitting null values."""
+# models.json keys the router now derives (the preset and the GGUF headers decide them): not carried
+DERIVED_KEYS = ("context_length", "parameters")
+DERIVED_ARCH_KEYS = ("modality", "input_modalities", "output_modalities")
+
+
+def emit_openai(mlines: list[str], data: dict[str, Any], mid: str = "") -> None:
+    """Emit [openai] and its sub-tables, omitting null values and the keys the router derives."""
+    data = dict(data)
+    dropped = [k for k in DERIVED_KEYS if data.pop(k, None) is not None]
+    if isinstance(data.get("architecture"), dict):
+        data["architecture"] = dict(data["architecture"])
+        dropped += [f"architecture.{k}" for k in DERIVED_ARCH_KEYS if data["architecture"].pop(k, None) is not None]
+    if dropped:
+        print(f"[convert] {mid}: not carried, the router derives them: {', '.join(dropped)}", flush=True)
     filtered = {k: v for k, v in data.items() if v is not None}
     if not filtered:
         return
@@ -530,7 +542,7 @@ def main() -> int:
             mlines.append("")
 
         if mid in models_data:
-            emit_openai(mlines, models_data[mid])
+            emit_openai(mlines, models_data[mid], mid)
 
         model_path = models_dir / f"{mid}.toml"
         model_path.write_text("\n".join(mlines) + "\n")

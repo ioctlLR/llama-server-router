@@ -217,10 +217,21 @@ PRESET_KEYS: dict[str, tuple[str, ...]] = {
     "ctk": ("ctk", "cache-type-k"),
     "ctv": ("ctv", "cache-type-v"),
     "mmproj": ("mm", "mmproj"),
+    "kv_unified": ("kvu", "kv-unified"),
+    "no_kv_unified": ("no-kvu", "no-kv-unified"),
     "kv_unified_per_slot": ("kv-unified-per-slot",),
     "n_predict": ("n", "predict", "n-predict"),
+    "rope_scaling": ("rope-scaling",),
+    "jinja": ("jinja",),
+    "no_jinja": ("no-jinja",),
+    "chat_template": ("chat-template",),
+    "chat_template_file": ("chat-template-file",),
 }
 _INT_KEYS = {"ctx_size", "parallel", "cram", "kv_unified_per_slot", "n_predict"}
+_BOOL_KEYS = {"kv_unified", "no_kv_unified", "jinja", "no_jinja"}
+_BOOLS = {"true": True, "false": False} # what ini_value writes for a TOML bool
+# Strata's own default when its JSON passes no --max-context (serve/server.py)
+STRATA_DEFAULT_MAX_CONTEXT = 4096
 _SPELLING = {spelling: name for name, spellings in PRESET_KEYS.items() for spelling in spellings}
 # llama.cpp's preset grammar (common/preset.cpp): ident ::= [a-zA-Z_] [a-zA-Z0-9_.-]*, and any
 # ';' or '#' in a value starts a comment, so neither can be written into the generated INI.
@@ -240,26 +251,60 @@ class PresetFacts:
     ctk: str | None = None # "ctk" / "cache-type-k"
     ctv: str | None = None # "ctv" / "cache-type-v"
     mmproj: str | None = None # multimodal projector file; blank is "not set"
+    kv_unified: bool | None = None # "kvu" / "kv-unified"
+    no_kv_unified: bool | None = None # "no-kvu" / "no-kv-unified"
     kv_unified_per_slot: int | None = None # the per-slot window under --kv-unified
     n_predict: int | None = None # "n" / "predict" / "n-predict": the generation cap
+    rope_scaling: str | None = None # "rope-scaling": yarn stretches the model past n_ctx_train
+    jinja: bool | None = None # llama-server's default is on; jinja = false or no-jinja turns it off
+    no_jinja: bool | None = None
+    chat_template: str | None = None # a builtin template's name: the router cannot render it
+    chat_template_file: str | None = None # replaces the GGUF's tokenizer.chat_template
 
     @property
-    def context_window(self) -> int | None:
+    def auto_slots(self) -> bool:
+        """np unset or -1: llama-server picks the slot count itself."""
+        return self.parallel is None or self.parallel < 0
+
+    @property
+    def unified(self) -> bool:
+        """Whether llama-server shares one KV pool across the slots (its default when the slot count is auto)."""
+        if self.no_kv_unified:
+            return False
+        if self.kv_unified is not None:
+            return self.kv_unified
+        return self.auto_slots
+
+    def context_window(self, n_ctx_train: int | None = None) -> int | None:
         """
-        The per-request context
+        The per-request context, capped at the model's training context
 
         kv-unified-per-slot when set: llama-server sizes the unified pool as
         parallel * per-slot and caps each slot at it. Otherwise llama.cpp splits
-        -c evenly across the --parallel slots.
+        -c evenly across the --parallel slots; a unified pool without a per-slot
+        cap is refused at load unless there is one slot. -c unset or 0 is the
+        training context (llama.cpp loads it from the model). The cap is skipped
+        under rope-scaling = yarn, which runs the model past it on purpose.
+
+        Args:
+            n_ctx_train (int | None): The weights' <arch>.context_length (None: unread)
 
         Returns:
-            The per-slot window, floor(ctx_size / parallel) without a per-slot key, or None
+            The per-slot window, or None when neither -c nor the training context is known
         """
+        ctx = self.ctx_size if self.ctx_size and self.ctx_size > 0 else n_ctx_train
+        slots = 1 if self.auto_slots else max(self.parallel or 1, 1)
         if self.kv_unified_per_slot:
-            return self.kv_unified_per_slot
-        if self.ctx_size is None:
+            window: int | None = self.kv_unified_per_slot
+            if self.ctx_size and self.ctx_size > 0:
+                window = min(window, self.ctx_size if self.unified else self.ctx_size // slots)
+        elif ctx is None:
             return None
-        return self.ctx_size // max(self.parallel or 1, 1)
+        else:
+            window = ctx if self.unified else ctx // slots
+        if n_ctx_train and (self.rope_scaling or "").lower() != "yarn":
+            window = min(window, n_ctx_train)
+        return window
 
 
 def ini_value(value: bool | int | float | str) -> str:
@@ -284,6 +329,8 @@ def _check_ini_table(path: str, where: str, table: dict[str, Scalar]) -> list[st
                 int(text)
             except ValueError:
                 errors.append(f"  {where}.{key}: {text!r} is not an integer")
+        if name in _BOOL_KEYS and text.strip().lower() not in _BOOLS:
+            errors.append(f"  {where}.{key}: {text!r} is not true or false")
         twins = [k for k in table if k != key and name is not None and _SPELLING.get(k) == name]
         if twins and key < twins[0]:
             errors.append(f"  {where}: {key} and {twins[0]} are the same llama.cpp option, set once")
@@ -318,6 +365,8 @@ def preset_facts(merged: dict[str, Scalar]) -> PresetFacts:
         text = ini_value(value).strip()
         if name in _INT_KEYS:
             found[name] = int(text)
+        elif name in _BOOL_KEYS:
+            found[name] = _BOOLS[text.lower()]
         elif text:
             found[name] = text
     return PresetFacts(**found)
@@ -341,6 +390,8 @@ class StrataRef:
     log: str | None = None
     native: str | None = None # the --native GGUF: the model's metadata source
     vision: bool = False
+    max_context: int = STRATA_DEFAULT_MAX_CONTEXT # --max-context: the per-request window
+    template: str | None = None # <tokenizer>/chat_template.jinja: the pack template Strata renders
     args: tuple[str, ...] = ()
     sha256: str = ""
 
@@ -366,8 +417,14 @@ def _strata_ref(model_id: str, model_path: str, config: str) -> StrataRef:
     args = data.get("args") if isinstance(data.get("args"), list) else []
     args = tuple(str(a) for a in args)
     native = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--native"), None)
+    max_context = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--max-context"), None)
+    if max_context is not None and not (max_context.isdigit() and int(max_context) > 0):
+        raise ConfigError(f"{model_path}: config {path!r} passes --max-context {max_context!r}, not a positive integer")
     log = data.get("log") if isinstance(data.get("log"), str) else None
+    tokenizer = data.get("tokenizer") if isinstance(data.get("tokenizer"), str) else None
     return StrataRef(config=path, log=log, native=native, vision=bool(data.get("vision")),
+                     template=os.path.join(tokenizer, "chat_template.jinja") if tokenizer else None,
+                     max_context=int(max_context) if max_context is not None else STRATA_DEFAULT_MAX_CONTEXT,
                      args=args, sha256=hashlib.sha256(raw).hexdigest())
 
 
@@ -411,6 +468,48 @@ class ModelCfg:
             return {}
         return merge_args(self.engine_cfg.defaults, self.args)
 
+    def context_window(self, n_ctx_train: int | None = None) -> int | None:
+        """
+        The per-request context the engine gives this model, capped at its training context
+
+        Args:
+            n_ctx_train (int | None): The weights' <arch>.context_length (None: unread)
+
+        Returns:
+            Strata's --max-context, or the preset's window (PresetFacts.context_window); None when unknown
+        """
+        if self.strata is not None:
+            return min(self.strata.max_context, n_ctx_train) if n_ctx_train else self.strata.max_context
+        return self.facts.context_window(n_ctx_train)
+
+    @property
+    def jinja(self) -> bool:
+        """Whether the engine renders the model's chat template (llama-server: on unless turned off; Strata: always)."""
+        if self.strata is not None:
+            return True
+        return not self.facts.no_jinja and self.facts.jinja is not False
+
+    def template_source(self) -> tuple[str, str | None] | None:
+        """
+        Where the chat template the engine renders comes from
+
+        Returns:
+            ("file", path) for a chat-template-file or a Strata pack template,
+            ("header", None) for the weights' tokenizer.chat_template, or None
+            when the router cannot render it (jinja off, a builtin chat-template)
+        """
+        if not self.jinja:
+            return None
+        if self.strata is not None:
+            if self.strata.template and os.path.isfile(self.strata.template):
+                return ("file", self.strata.template)
+            return ("header", None)
+        if self.facts.chat_template_file:
+            return ("file", self.facts.chat_template_file)
+        if self.facts.chat_template:
+            return None
+        return ("header", None)
+
 
 @dataclass(frozen=True)
 class LoadedConfig:
@@ -420,6 +519,11 @@ class LoadedConfig:
     models: dict[str, ModelCfg] # by id, in file-name order
     router_path: str = ""
     models_dir: str = ""
+
+    @property
+    def warnings(self) -> list[str]:
+        """The log lines for [openai] keys the report ignores (overlay_warnings), every model in order."""
+        return [line for m in self.models.values() for line in overlay_warnings(m)]
 
     def models_dict(self) -> dict[str, dict[str, Any]]:
         """
@@ -570,9 +674,50 @@ def _load_model(path: Path, engines: dict[str, LlamaCppEngine | StrataEngine]) -
     errors = _check_ini_table(where, "args", args)
     if errors:
         raise ConfigError("\n".join([f"{where}: invalid config", *errors]))
-    merged = merge_args(engine.defaults, args)
+    facts = preset_facts(merge_args(engine.defaults, args))
+    if facts.kv_unified_per_slot is None and (facts.auto_slots or (facts.unified and facts.parallel != 1)):
+        if facts.auto_slots:
+            why, fix = "np is unset, so llama-server picks the slot count and shares one KV pool across them", "np"
+        else:
+            why, fix = (f"kv-unified shares one KV pool across the {facts.parallel} slots",
+                        "np = 1, or no-kv-unified = true")
+        raise ConfigError(f"{where}: [args] {why}, which leaves no per-request window to report; "
+                          f"set kv-unified-per-slot, or {fix}")
     return ModelCfg(id=mid, path=where, engine=mf.engine, engine_cfg=engine, gpus=mf.gpus,
-                    instances=mf.instances, args=args, facts=preset_facts(merged), openai=mf.openai)
+                    instances=mf.instances, args=args, facts=facts, openai=mf.openai)
+
+
+def overlay_warnings(cfg: ModelCfg) -> list[str]:
+    """
+    The [openai] keys this model sets that /v1/models ignores, because the engine and files decide them
+
+    Context comes from the preset (or Strata's --max-context) capped at the
+    weights' training context, the modalities from the weights and mmproj
+    headers, max_output_tokens from n-predict when it is set, the supported
+    parameters from the engine and the chat template. The [openai]
+    value is only a fallback for when nothing can be derived (an unreadable
+    weights file, a chat template the router cannot render). tokenizer stays an
+    override and is not listed.
+
+    Returns:
+        One "[ROUTER] ..." line per ignored key
+    """
+    oa = cfg.openai
+    ignored: list[tuple[str, str]] = []
+    if oa.context_length is not None:
+        source = "Strata's --max-context" if cfg.strata is not None else "the preset's c, np, kv-unified-per-slot"
+        ignored.append((f"context_length = {oa.context_length}",
+                        f"the window comes from {source}, capped at the weights' n_ctx_train"))
+    if oa.max_output_tokens is not None and cfg.facts.n_predict is not None and cfg.facts.n_predict > 0:
+        ignored.append((f"max_output_tokens = {oa.max_output_tokens}", f"n-predict = {cfg.facts.n_predict} wins"))
+    # a template the router cannot render (a builtin chat-template) leaves [openai].parameters in use
+    if oa.parameters is not None and (not cfg.jinja or cfg.template_source() is not None):
+        ignored.append(("parameters", "derived from the engine and the chat template"))
+    if oa.architecture is not None:
+        for key in ("modality", "input_modalities", "output_modalities"):
+            if key in oa.architecture.model_fields_set:
+                ignored.append((f"architecture.{key}", "read from the weights' and mmproj headers"))
+    return [f"[ROUTER] {cfg.path}: [openai].{what} is ignored ({why}); remove it" for what, why in ignored]
 
 
 def load_config(router_path: str, models_dir: str | None = None) -> LoadedConfig:
