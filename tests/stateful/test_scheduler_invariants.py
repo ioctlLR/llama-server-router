@@ -371,7 +371,8 @@ class SchedulerMachine(RuleBasedStateMachine):
         elif kind == "instances":
             ctx.edit_model(model, lambda d: d.__setitem__("instances", value))
         elif kind == "engine_env":
-            ctx.edit_router(lambda d: d["engines"]["llama"].setdefault("env", {}).__setitem__(
+            engine = "strata" if strata else "llama" # the model picks which engine's env is edited
+            ctx.edit_router(lambda d: d["engines"][engine].setdefault("env", {}).__setitem__(
                 "ROUTER_TEST_ENGINE_ENV", str(value)))
         self.ops.append(ctx.reload())
         event(f"reload: {kind}")
@@ -696,4 +697,17 @@ def test_strata_json_edit_reloads_the_strata_model(ctx: InprocRouter) -> None:
     op = ctx.reload()
     wait_quiet(ctx, [op], [])
     assert op.result().reloaded == ("S",) and not _live_pids(ctx, "S") & old
+    check_invariants(ctx)
+
+
+def test_strata_engine_env_reaches_its_replica(ctx: InprocRouter) -> None:
+    """A Strata engine's env is on serve/server.py's environment, and editing it reloads only Strata models"""
+    _loaded(ctx, "A", "S")
+    llama = _live_pids(ctx, "A")
+    ctx.edit_router(lambda d: d["engines"]["strata"].__setitem__("env", {"ROUTER_TEST_ENGINE_ENV": "strata"}))
+    op = ctx.reload()
+    wait_quiet(ctx, [op], [])
+    assert op.result().diff.affected == {"S"} and op.result().reloaded == ("S",)
+    assert _live_pids(ctx, "A") == llama
+    assert all(ctx.world.children[p].env["ROUTER_TEST_ENGINE_ENV"] == "strata" for p in _live_pids(ctx, "S"))
     check_invariants(ctx)
