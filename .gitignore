@@ -1,16 +1,10 @@
-result
-result-*
 __pycache__/
 *.pyc
 
-# docker deployment dirs (created at deploy time; see README "Usage with Docker")
-/models/
+# deployment dirs (created at deploy time; run.sh reads configs/ and writes webui/)
 /configs/
 /webui/
-# local deploy override (host-specific mounts); ship the .example instead
-/docker-compose.override.yml
 .venv/
-.direnv/
 
 # benchmark outputs (instance-specific, regenerable via scripts/)
 /outputs/

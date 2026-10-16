@@ -13,15 +13,21 @@ The save files are deleted at the end unless --keep-files.
 """
 
 import os
+import sys
 import glob
 import json
 import time
 import shutil
 import signal
 import argparse
+import tempfile
 import subprocess
 
 import httpx
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+from config import load_config  # noqa: E402  (the router's own loader and preset writer)
+from replicas import preset_ini  # noqa: E402
 
 TIMEOUT = httpx.Timeout(3600.0)
 
@@ -107,10 +113,11 @@ def drop_page_cache(path):
 def main():
     llama_cpp = os.path.expanduser("~/src/vendor/llama.cpp")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", required=True, help="a section of the presets file")
+    ap.add_argument("--model", required=True, help="a model id under the router config's models/")
     ap.add_argument("--lengths", default="8192,32768,65536,131072", help="comma-separated prompt lengths in tokens")
     ap.add_argument("--exe", default=f"{llama_cpp}/build-vulkan/bin/llama-server")
-    ap.add_argument("--presets", default="/opt/llama-server-router/configs/presets.ini")
+    ap.add_argument("--router-config", default="/opt/llama-server-router/configs/router.toml",
+                    help="router.toml; the model's preset is generated from it as the router would")
     ap.add_argument("--port", type=int, default=31000)
     ap.add_argument("--save-dir", default=os.path.expanduser("~/.cache/llama-slot-spike/"),
                     help="on the disk the router would use (not tmpfs)")
@@ -124,6 +131,11 @@ def main():
     ap.add_argument("--out", default=None, help="JSON results (default: slot-spike-<model>.json)")
     ap.add_argument("--keep-files", action="store_true")
     args = ap.parse_args()
+    # The preset the router hands a replica of this model: engine defaults as [*], its [args] as its section.
+    preset = tempfile.NamedTemporaryFile("w", prefix="slot-spike-", suffix=".ini", delete=False)
+    preset.write(preset_ini(load_config(args.router_config).models[args.model]))
+    preset.close()
+    args.presets = preset.name
     args.save_dir = os.path.join(args.save_dir, "")
     lengths = [int(x) for x in args.lengths.split(",")]
     os.makedirs(args.save_dir, exist_ok=True)

@@ -1,15 +1,19 @@
 """
-API report middleware: turns an upstream shitty, undetailed /v1/models report into a proper one.
+The /v1/models report: one row per configured model, built from config and files
 
-Report conventions follow OpenRouter's /v1/models shape where the convention exists.
+No process is asked: the row's llama.cpp-shaped fields (meta, the input
+modalities) come from the weights' GGUF headers (model_meta), the context from
+the model file, and the rest from its [openai] table. Report conventions follow
+OpenRouter's /v1/models shape where the convention exists.
 """
 
 from __future__ import annotations
 
-import configparser
-import time
 from decimal import Decimal
 from typing import Any
+
+from config import ModelCfg
+from model_meta import FileMeta
 
 # Standard effort vocabulary, least to most intensive. `options` must be a subset of this list
 STANDARD_EFFORTS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "max")
@@ -26,66 +30,6 @@ def _warn(model: str, what: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Preset facts from the API-exposed preset INI
-# ---------------------------------------------------------------------------
-
-
-def _preset_value(parser: configparser.ConfigParser, keys: tuple[str, ...]) -> str | None:
-    """
-    Looks up a preset key across the parser's sections
-
-    Args:
-        parser: The loaded preset INI parser
-        keys: The key spellings to try, in priority order
-
-    Returns:
-        The value, or None when unset
-    """
-    for section in parser.sections():
-        for key in keys:
-            if parser.has_option(section, key):
-                return parser.get(section, key)
-    return None
-
-
-def _preset_facts(preset_ini: str | None) -> dict[str, int]:
-    """
-    Extracts the per-request facts the addon reports from a preset INI string
-
-    Args:
-        preset_ini: The preset INI string from the row's status.preset
-
-    Returns:
-        A dict with "context_window" and/or "max_output_tokens"
-    """
-    if not preset_ini:
-        return {}
-    parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"), strict=False)
-    try:
-        parser.read_string(preset_ini)
-    except configparser.Error:
-        return {}
-    facts: dict[str, int] = {}
-    raw_c = _preset_value(parser, ("c", "ctx-size"))
-    if raw_c is not None:
-        raw_parallel = _preset_value(parser, ("np", "parallel"))
-        try:
-            ctx = int(raw_c)
-            parallel = int(raw_parallel) if raw_parallel is not None else 1
-        except ValueError:
-            pass
-        else:
-            facts["context_window"] = ctx // max(parallel, 1)
-    raw_predict = _preset_value(parser, ("n-predict",))
-    if raw_predict is not None:
-        try:
-            facts["max_output_tokens"] = int(raw_predict)
-        except ValueError:
-            pass
-    return facts
-
-
-# ---------------------------------------------------------------------------
 # Config-owned report fields
 # ---------------------------------------------------------------------------
 
@@ -96,7 +40,7 @@ def reasoning_effort_report(model: str, cfg_entry: dict[str, Any]) -> dict[str, 
 
     Args:
         model (str): The model id, for warning messages
-        cfg_entry: The model's entry from the router config's LLM section
+        cfg_entry: The model's [openai] table
 
     Returns:
         The reasoning_effort dict, or None when the model has no reasoning surface
@@ -166,42 +110,24 @@ def pricing_report(cfg: Any) -> dict[str, Any] | None:
 
 def _augment_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     """
-    Overlays the addon fields onto one model row
+    Overlays a model's [openai] table onto its row
 
     Args:
-        row: The upstream (or synthesized) model row
-        cfg: The model's entry from the router config's LLM section
+        row: The row built from the model's files and preset
+        cfg: The model's [openai] table, as models_dict() hands it
 
     Returns:
         A new row with the addon fields applied
     """
     row = dict(row)
-    status = row.get("status")
-    preset_ini = status.get("preset") if isinstance(status, dict) else None
-    facts = _preset_facts(preset_ini if isinstance(preset_ini, str) else None)
-    row.pop("status", None)
-    row.pop("source", None)
-    row.pop("can_remove", None)
-    # context_length: models.json wins, then preset, then upstream.
-    # The preset figure is c / np, which undercounts under --kv-unified.
     cfg_ctx = cfg.get("context_length")
-    upstream_ctx = row.get("context_length")
     if isinstance(cfg_ctx, int) and cfg_ctx > 0:
         row["context_length"] = cfg_ctx
-    elif "context_window" in facts:
-        row["context_length"] = facts["context_window"]
-    elif isinstance(upstream_ctx, int) and upstream_ctx > 0:
-        row["context_length"] = upstream_ctx
-    # max_output_tokens: preset wins, then models.json, then upstream.
+    # max_output_tokens: the preset's n-predict wins, then [openai].
     cfg_out = cfg.get("max_output_tokens")
-    upstream_out = row.get("max_output_tokens")
-    if "max_output_tokens" in facts:
-        row["max_output_tokens"] = facts["max_output_tokens"]
-    elif isinstance(cfg_out, int) and cfg_out > 0:
+    if "max_output_tokens" not in row and isinstance(cfg_out, int) and cfg_out > 0:
         row["max_output_tokens"] = cfg_out
-    elif isinstance(upstream_out, int) and upstream_out > 0:
-        row["max_output_tokens"] = upstream_out
-    # Architecture from models.json (tokenizer, modalities, etc.)
+    # Architecture from [openai] (tokenizer, modalities, etc.), over what the files say
     arch_cfg = cfg.get("architecture")
     if isinstance(arch_cfg, dict) and arch_cfg:
         arch_row = dict(row.get("architecture") or {})
@@ -211,7 +137,7 @@ def _augment_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     effort = reasoning_effort_report(row.get("id", "?"), cfg)
     if effort is not None:
         row["reasoning_effort"] = effort
-    # Supported parameters: explicit list from models.json wins, else auto-derive.
+    # Supported parameters: explicit list from [openai] wins, else auto-derive.
     params_cfg = cfg.get("parameters")
     if isinstance(params_cfg, list) and params_cfg:
         row["supported_parameters"] = params_cfg
@@ -226,38 +152,35 @@ def _augment_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def build_report(
-    upstream: dict[str, Any] | None,
-    models_config: dict[str, Any],
-    created: int | None = None,
-) -> dict[str, Any]:
+def model_row(cfg: ModelCfg, files: FileMeta | None, created: int) -> dict[str, Any]:
     """
-    Builds the addon /v1/models report (the module's single entry point)
+    One model's row before the [openai] overlay: identity, file metadata, preset facts
 
     Args:
-        upstream: The upstream {"object": "list", "data": [...]} response, or None
-        models_config: The models.json content, mapping model id to its API addon entry
-        created: The "created" timestamp for synthesized rows (default: now)
+        cfg (ModelCfg)          : The configured model
+        files (FileMeta | None) : What its weights' headers say (None: not read)
+        created (int)           : The "created" stamp (the router's start)
 
     Returns:
-        An OpenAI-style {"object": "list", "data": [...]} dict
+        dict: The row; context_length is the preset's per-slot window when it has one
     """
-    upstream_rows: dict[str, dict[str, Any]] = {}
-    if isinstance(upstream, dict):
-        for row in upstream.get("data", []):
-            if isinstance(row, dict) and "id" in row:
-                upstream_rows[row["id"]] = row
-    if created is None:
-        created = int(time.time())
-    data = [
-        _augment_row(
-            upstream_rows.get(model_id)
-            or {"id": model_id, "object": "model", "created": created, "owned_by": "llama-router"},
-            cfg if isinstance(cfg, dict) else {},
-        )
-        for model_id, cfg in models_config.items()
-    ]
-    return {"object": "list", "data": data}
+    row: dict[str, Any] = {"id": cfg.id, "object": "model", "created": created,
+                           "owned_by": "strata" if cfg.is_strata else "llamacpp"}
+    if files is not None:
+        inputs = list(files.input_modalities)
+        row["architecture"] = {
+            "modality": "+".join(inputs) + "->text",
+            "input_modalities": inputs,
+            "output_modalities": ["text"],
+        }
+        if files.meta:
+            row["meta"] = dict(files.meta)
+    window = cfg.facts.context_window
+    if window is not None:
+        row["context_length"] = window
+    if cfg.facts.n_predict is not None and cfg.facts.n_predict > 0:
+        row["max_output_tokens"] = cfg.facts.n_predict
+    return row
 
 
 def ensure_openai_fields(row: dict[str, Any], created: int) -> dict[str, Any]:
@@ -265,15 +188,15 @@ def ensure_openai_fields(row: dict[str, Any], created: int) -> dict[str, Any]:
     Fills the four fields OpenAI's Model object requires, on a copy of a row
 
     Args:
-        row (dict)    : Any report row (upstream, filtered, synthesized)
-        created (int) : fallback "created" stamp for rows the upstream never stamped
+        row (dict)    : A report row
+        created (int) : fallback "created" stamp
 
     Returns:
         dict: The row with id/object/created/owned_by guaranteed
 
     Raises:
-        KeyError: The row has no id. Every report path keys rows by configured
-            model id, so this is a builder bug, never a blank row.
+        KeyError: The row has no id. The report keys rows by configured model
+            id, so this is a builder bug, never a blank row.
     """
     out = dict(row)
     if not out.get("id"):
@@ -285,53 +208,31 @@ def ensure_openai_fields(row: dict[str, Any], created: int) -> dict[str, Any]:
 
 
 def build_models_report(
-    upstream: dict[str, Any] | None,
-    models_config: dict[str, Any],
-    configured: list[str],
-    windows: dict[str, int],
+    models: dict[str, ModelCfg],
+    files: dict[str, FileMeta | None],
     created: int,
 ) -> dict[str, Any]:
     """
-    Builds the /v1/models report: the one builder behind all three source paths
+    Builds the /v1/models report: one row per configured model, one path
 
-    The addon layer (models.json) wins when present; else the upstream proxy rows
-    are filtered to the configured models and overlaid with context_length; with
-    no live supervisor at all, rows are synthesized from config + preset windows.
-    Every row leaves with the four fields OpenAI's Model object requires.
+    Context resolves [openai].context_length, else the preset's
+    kv-unified-per-slot, else c / np. Every row leaves with the four fields
+    OpenAI's Model object requires and the discovery mirrors of its context.
 
     Args:
-        upstream (dict | None)    : The upstream {"object": "list", "data": [...]} report, or None
-        models_config (dict)      : models.json content (addon layer), possibly empty
-        configured (list[str])    : model ids from the router config's LLM section
-        windows (dict[str, int])  : per-model effective context (c / parallel)
-        created (int)             : "created" stamp for rows this side synthesizes
+        models (dict[str, ModelCfg])        : The configured models, in report order
+        files (dict[str, FileMeta | None])  : Each model's file metadata (missing: not read)
+        created (int)                       : "created" stamp for every row
 
     Returns:
         An OpenAI-style {"object": "list", "data": [...]} dict
     """
-    if models_config:
-        data = build_report(upstream, models_config, created)["data"]
-    elif upstream is not None:
-        upstream_rows = {row["id"]: row for row in upstream.get("data", [])
-                         if isinstance(row, dict) and "id" in row}
-        data = []
-        for mid in configured:
-            row = dict(upstream_rows.get(mid, {"id": mid, "object": "model"}))
-            ctx = windows.get(mid)
-            if ctx is not None:
-                row["context_length"] = ctx
-            data.append(row)
-    else:
-        data = []
-        for mid in configured:
-            entry: dict[str, Any] = {"id": mid, "object": "model",
-                                     "created": created, "owned_by": "llama-router"}
-            ctx = windows.get(mid)
-            if ctx is not None:
-                entry["context_length"] = ctx
-                entry["meta"] = {"n_ctx_train": ctx, "n_ctx": ctx}
-            data.append(entry)
-    return {"object": "list", "data": [ensure_openai_fields(discovery_fields(row), created) for row in data]}
+    data = []
+    for mid, cfg in models.items():
+        row = _augment_row(model_row(cfg, files.get(mid), created),
+                           cfg.openai.model_dump(exclude_unset=True))
+        data.append(ensure_openai_fields(discovery_fields(row), created))
+    return {"object": "list", "data": data}
 
 
 def discovery_fields(row: dict[str, Any]) -> dict[str, Any]:
@@ -343,7 +244,7 @@ def discovery_fields(row: dict[str, Any]) -> dict[str, Any]:
     and vLLM-aware ones (Continue, LiteLLM, pi-local-models) read max_model_len;
     without them each falls back to its own default (128k, 1M, ...). meta.n_ctx is
     overwritten, not kept: llama.cpp's is the whole context across slots, which a
-    client would overrun, and it is absent while a model is unloaded.
+    client would overrun.
 
     Args:
         row (dict): A report row, after context_length is settled

@@ -1,5 +1,5 @@
-# Test-only deps, on top of docker/requirements.txt (the runtime set).
-# pip install -r docker/requirements.txt -r tests/requirements.txt
+# Test-only deps, on top of ../requirements.txt (the runtime set).
+# .venv/bin/pip install -r requirements.txt -r tests/requirements.txt
 pytest>=8
 pyyaml>=6  # tests/unit/test_openai_spec.py reads the vendored specs/*.yaml
 hypothesis>=6  # tests/stateful: state machines over the in-process scheduler

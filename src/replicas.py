@@ -14,13 +14,16 @@ at each call site, so they are two types:
   the GPU mask itself from --gpu, and spawns the engine as a child, so it runs
   in its own session and is signalled as a process group.
 
-Placement is the router's GPU accounting: the config's `gpus` is the single
+Placement is the router's GPU accounting: a model's `gpus` is the single
 source of truth for both the per-GPU residency count and the mask each process
 gets (CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES, and GGML_VK_VISIBLE_DEVICES
-through the ROUTER.VULKAN_DEVICES map, since Vulkan numbers devices its own
-way). The idle metadata supervisor gets every mask empty: a llama-server that
-sees no device loads no weights and holds no VRAM, but still serves /v1/models
-and /props for the whole preset.
+through its engine's vulkan_devices map, since Vulkan numbers devices its own
+way).
+
+A llama.cpp replica is handed a generated preset INI naming one model, its own:
+the engine defaults as [*] and the model's [args] as its section (preset_ini),
+so llama.cpp's own cascade merges them by option. A replica that knows only its
+own model cannot be made to load another.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ from typing import Any, ClassVar, Literal
 
 import httpx
 
-from config import ConfigError, ModelCfg, RouterConfig
+from config import ConfigError, LlamaCppEngine, LoadedConfig, ModelCfg, StrataEngine, ini_value
 from procs import Exited, Probed, ProcessGroup, SignalMode, TimedOut, await_probe
 
 ClientFactory = Callable[..., httpx.AsyncClient]
@@ -55,12 +58,12 @@ def worker_said(proc: ProcessGroup) -> str:
     return proc.last_error_line() or "no error line on its stderr (check the llama-server logs)"
 
 
-def detect_num_gpus(config: RouterConfig) -> int:
+def detect_num_gpus(config: LoadedConfig) -> int:
     """
-    The GPU count: ROUTER.NUM_GPUS, else NVML, else the highest explicit pin + 1, else 1
+    The GPU count: router.NUM_GPUS, else NVML, else the highest explicit pin + 1, else 1
 
     Args:
-        config (RouterConfig): the loaded config.json
+        config (LoadedConfig): the loaded config
 
     Returns:
         int: how many GPUs the router accounts for
@@ -77,7 +80,7 @@ def detect_num_gpus(config: RouterConfig) -> int:
     except Exception:
         pass
     max_pin = 0
-    for mcfg in config.LLM.values():
+    for mcfg in config.models.values():
         raw = mcfg.gpus
         for v in raw if isinstance(raw, list) else [raw]:
             if isinstance(v, int) and v > max_pin:
@@ -134,25 +137,26 @@ class Placement:
     """
     num_gpus: int
     model_gpus: dict[str, tuple[int, ...]]
-    vulkan_devices: tuple[int, ...] | None # router GPU i -> Vulkan index; None leaves GGML_VK_VISIBLE_DEVICES inherited
+    # the configured models; a model's Vulkan map is read through its engine_cfg, never copied
+    models: dict[str, ModelCfg] = field(default_factory=dict)
 
     @classmethod
-    def from_config(cls, config: RouterConfig, num_gpus: int) -> Placement:
+    def from_config(cls, config: LoadedConfig, num_gpus: int) -> Placement:
         """
-        Resolves every model's pins and checks the Vulkan map covers them
+        Resolves every model's pins and checks its engine's Vulkan map covers them
 
         Raises:
-            ConfigError: If ROUTER.VULKAN_DEVICES has no entry for a pinned GPU
+            ConfigError: If an engine's vulkan_devices has no entry for a GPU one of its models is pinned to
         """
-        model_gpus = {mid: resolve_gpus(mid, mcfg.gpus, num_gpus) for mid, mcfg in config.LLM.items()}
-        raw = config.router.VULKAN_DEVICES
-        if raw is not None:
-            for mid, gpus in model_gpus.items():
-                missing = [g for g in gpus if g >= len(raw)]
+        model_gpus = {mid: resolve_gpus(mid, mcfg.gpus, num_gpus) for mid, mcfg in config.models.items()}
+        for mid, mcfg in config.models.items():
+            raw = _vulkan_devices(mcfg)
+            if raw is not None:
+                missing = [g for g in model_gpus[mid] if g >= len(raw)]
                 if missing:
-                    raise ConfigError(f"ROUTER.VULKAN_DEVICES {raw!r} has no entry for GPU(s) {missing} pinned by {mid}")
-        return cls(num_gpus=num_gpus, model_gpus=model_gpus,
-                   vulkan_devices=tuple(raw) if raw is not None else None)
+                    raise ConfigError(f"{config.router_path}: engines.{mcfg.engine}.vulkan_devices {raw!r} "
+                                      f"has no entry for GPU(s) {missing} pinned by {mcfg.path}")
+        return cls(num_gpus=num_gpus, model_gpus=model_gpus, models=dict(config.models))
 
     def gpus_of(self, model_id: str | None) -> tuple[int, ...]:
         """A model's pins; an unknown or absent model touches GPU 0 only (as the old accounting did)."""
@@ -167,70 +171,87 @@ class Placement:
     def cuda_mask(gpus: Iterable[int]) -> str:
         return ",".join(str(g) for g in gpus)
 
-    def vulkan_mask(self, gpus: Iterable[int]) -> str | None:
-        """GGML_VK_VISIBLE_DEVICES for these GPUs, or None when no map is configured."""
-        if self.vulkan_devices is None:
+    def vulkan_mask(self, model_id: str) -> str | None:
+        """GGML_VK_VISIBLE_DEVICES for the model's GPUs, or None when its engine has no map."""
+        cfg = self.models.get(model_id)
+        vk = _vulkan_devices(cfg) if cfg is not None else None
+        if vk is None:
             return None
-        return ",".join(str(self.vulkan_devices[g]) for g in gpus)
+        return ",".join(str(vk[g]) for g in self.gpus_of(model_id))
 
-    def replica_env(self, gpus: Iterable[int]) -> dict[str, str]:
+    def replica_env(self, model_id: str) -> dict[str, str]:
         """
-        The environment for a replica pinned to gpus
+        The environment for one of model_id's replicas, masked to its GPUs
 
         Both CUDA and HIP masks are set so the mask is backend-agnostic; ggml
         reserves a context and buffers on every visible device, so masking
         keeps that overhead off co-resident models' GPUs and devices renumber
         from 0 inside the process (which is why presets carry no `device` key).
         """
-        gpus = tuple(gpus)
         env = dict(os.environ)
-        mask = self.cuda_mask(gpus)
+        mask = self.cuda_mask(self.gpus_of(model_id))
         env["CUDA_VISIBLE_DEVICES"] = mask
         env["HIP_VISIBLE_DEVICES"] = mask
-        vk = self.vulkan_mask(gpus)
+        vk = self.vulkan_mask(model_id)
         if vk is not None:
             env["GGML_VK_VISIBLE_DEVICES"] = vk
         return env
 
-    @staticmethod
-    def idle_env() -> dict[str, str]:
-        """No visible device on any backend: a pure metadata daemon."""
-        env = dict(os.environ)
-        env["CUDA_VISIBLE_DEVICES"] = ""
-        env["HIP_VISIBLE_DEVICES"] = ""
-        env["GGML_VK_VISIBLE_DEVICES"] = "" # Vulkan ignores the CUDA/HIP mask; empty hides every device, no map needed
-        return env
+
+def _vulkan_devices(cfg: ModelCfg) -> list[int] | None:
+    """A model's engine's router GPU i -> Vulkan index map; None leaves GGML_VK_VISIBLE_DEVICES inherited."""
+    engine = cfg.engine_cfg
+    return engine.vulkan_devices if isinstance(engine, LlamaCppEngine) else None
 
 
-def llama_command(exe: str, port: int, presets_path: str) -> list[str]:
+def preset_ini(cfg: ModelCfg) -> str:
     """
-    A bare llama-server multi-model supervisor on port, serving the whole preset
+    The preset INI a llama.cpp replica of cfg is handed: one model, its own
+
+    The engine's defaults as [*] and the model's [args] as its own section,
+    exactly the shape the old shared presets.ini had for this model. llama.cpp
+    applies a section's keys in key-name order (common/preset.cpp parses each
+    section into a std::map), so merging the two into one section would let
+    the alphabetically later spelling of an option win (defaults' ngl over the
+    model's n-gpu-layers); its [*] cascade merges by option instead. The loader
+    has already refused what the INI grammar cannot carry.
+    """
+    lines = [f"# generated by llama-server-router from {cfg.path} and engine {cfg.engine!r}; not read back"]
+    defaults = cfg.defaults()
+    if defaults:
+        lines.append("[*]")
+        lines += [f"{key} = {ini_value(value)}" for key, value in defaults.items()]
+    lines.append(f"[{cfg.id}]")
+    lines += [f"{key} = {ini_value(value)}" for key, value in cfg.args.items()]
+    return "\n".join(lines) + "\n"
+
+
+def llama_command(exe: str, port: int, preset_path: str) -> list[str]:
+    """
+    A bare llama-server supervisor on port, given a preset that names only its model
 
     It autoloads nothing: the router loads the one model through POST /models/load.
-    With autoload on, any request naming another preset model (a client's
-    `GET /props?model=X` probe) made the supervisor load X itself, on this
-    replica's GPUs and outside the router's accounting.
+    The preset holds that model alone, so a request naming another (a client's
+    `GET /props?model=X` probe) cannot make it load X on this replica's GPUs.
     """
-    return [exe, "--host", "0.0.0.0", "--port", str(port), "--models-preset", presets_path,
+    return [exe, "--host", "0.0.0.0", "--port", str(port), "--models-preset", preset_path,
             "--no-models-autoload", "--metrics"]
-
-
-def idle_command(exe: str, port: int, presets_path: str) -> list[str]:
-    """The idle metadata supervisor: a replica's argv; its empty device env is what makes it idle."""
-    return llama_command(exe, port, presets_path)
 
 
 def strata_command(cfg: ModelCfg, port: int, mask: str) -> list[str]:
     """
-    Strata's serve/server.py under the venv's python, told its port and GPUs
+    Strata's serve/server.py under the engine venv's python, told its port and GPUs
 
     Strata re-sets the device mask itself from --gpu, so it is handed the same
-    GPUs the environment masks.
+    GPUs the environment masks. The engine JSON is passed as it is: --host,
+    --port and --gpu here override its own port and gpu keys.
     """
-    venv = cfg.venv
-    python = os.path.join(venv, "bin", "python") if venv else "python3"
-    server = cfg.strata_server or os.path.join(os.path.dirname(os.path.normpath(venv or ".")), "serve", "server.py")
-    return [python, server, "--engine", "strata", "--config", str(cfg.strata_config),
+    engine = cfg.engine_cfg
+    assert isinstance(engine, StrataEngine) and cfg.strata is not None, f"{cfg.id} is not a Strata model"
+    venv = engine.venv
+    python = os.path.join(venv, "bin", "python")
+    server = engine.server or os.path.join(os.path.dirname(os.path.normpath(venv)), "serve", "server.py")
+    return [python, server, "--engine", "strata", "--config", cfg.strata.config,
             "--host", "127.0.0.1", "--port", str(port), "--gpu", mask]
 
 
@@ -350,24 +371,6 @@ class StrataReplica:
 Replica = LlamaCppReplica | StrataReplica
 
 
-@dataclass(eq=False)
-class IdleSupervisor:
-    """
-    The bare metadata supervisor, alive only while zero replicas are loaded
-
-    Tracked apart from the replicas on purpose: it hosts no model and holds no
-    GPU, so it must never count as a loaded replica, never be picked to serve,
-    and never be evicted as one. It exists so /v1/models can proxy a real
-    llama.cpp process for the whole preset when nothing else is up.
-    """
-    port: int
-    proc: ProcessGroup
-
-    @property
-    def alive(self) -> bool:
-        return self.proc.alive
-
-
 @dataclass
 class ModelTimes:
     """When a model last loaded and was last asked for; the eviction policies' inputs."""
@@ -383,14 +386,14 @@ class SchedulerState:
     Replaces the eight structures that had to agree by hand (processes,
     _group_pids, _idle_proc, port_model, inflight, model_gpus, model_loaded_at,
     model_last_used): a replica carries its own model, GPUs, in-flight count,
-    readiness and process (with its signalling mode); the idle supervisor is
-    its own field; placement is read-only topology; times are per resident model
-    (a crash of a model's last replica drops its entry).
+    readiness and process (with its signalling mode); placement is read-only
+    topology; times are per resident model (a crash of a model's last replica
+    drops its entry). Nothing runs that is not a replica: with no model loaded,
+    no engine process is alive.
     """
     placement: Placement
     replicas: dict[int, Replica] = field(default_factory=dict) # port -> replica, from spawn until kill or reap
     reserved: set[int] = field(default_factory=set) # ports handed to a load whose spawn has not registered yet
-    idle: IdleSupervisor | None = None
     times: dict[str, ModelTimes] = field(default_factory=dict)
     # Models whose last departure was a crash, marked by reap where the crash is observed and
     # dropped by a settled reload, an eviction or an unload: the recorded trigger reads this
@@ -449,21 +452,6 @@ class SchedulerState:
         """Requests in flight on ready, live replicas pinned to gpu."""
         return sum(r.inflight for r in self.serving_replicas() if gpu in r.gpus)
 
-    def proxy_port(self) -> int | None:
-        """
-        A live llama.cpp supervisor to proxy metadata from
-
-        A real replica first (it also carries rich per-model meta; a Strata
-        replica only knows its own model under its own name), else the idle
-        supervisor, else None.
-        """
-        for port, r in sorted(self.replicas.items()):
-            if r.alive and isinstance(r, LlamaCppReplica):
-                return port
-        if self.idle is not None and self.idle.alive:
-            return self.idle.port
-        return None
-
     # model times
 
     def touch(self, model_id: str, now: float) -> None:
@@ -489,9 +477,8 @@ class SchedulerState:
         return out
 
     def clear(self) -> None:
-        """Forgets every replica, the idle supervisor and all times (after they were killed)."""
+        """Forgets every replica and all times (after they were killed)."""
         self.replicas.clear()
         self.reserved.clear()
-        self.idle = None
         self.times.clear()
         self.crashed.clear()

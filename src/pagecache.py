@@ -11,12 +11,11 @@ model's files to make a reload cold).
 from __future__ import annotations
 
 import ctypes
-import json
 import os
 import re
 from pathlib import Path
 
-from config import LoadedConfig, PresetFacts
+from config import LoadedConfig, ModelCfg
 
 # Page size for mincore calculations
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
@@ -245,7 +244,7 @@ def model_files(model_id: str, config: LoadedConfig) -> list[Path]:
     For llama.cpp: the preset's `model` plus its split shards (`-00001-of-0000N`
     siblings) and `mmproj` if set.
 
-    For Strata: every path-valued arg in the `strata-config` JSON that exists
+    For Strata: every path-valued arg in the model's engine JSON that exists
     (`--pack`, `--native`, `--ple-gguf`, `--mtp`, `--expert-profile`).
 
     Args:
@@ -257,19 +256,20 @@ def model_files(model_id: str, config: LoadedConfig) -> list[Path]:
         preset's model path is always included regardless of existence; only
         shards and mmproj are existence-filtered).
     """
-    model_cfg = config.router.LLM.get(model_id)
+    model_cfg = config.models.get(model_id)
     if model_cfg is None:
         return []
 
-    if model_cfg.is_strata:
-        return _strata_model_files(model_cfg.strata_config)
+    if model_cfg.strata is not None:
+        return _strata_model_files(list(model_cfg.strata.args))
 
-    return _llama_cpp_model_files(config.presets.get(model_id))
+    return _llama_cpp_model_files(model_cfg)
 
 
-def _llama_cpp_model_files(preset: PresetFacts | None) -> list[Path]:
+def _llama_cpp_model_files(cfg: ModelCfg) -> list[Path]:
     """Resolve llama.cpp model files: main model, shards, mmproj."""
-    if preset is None or not preset.model:
+    preset = cfg.facts
+    if not preset.model:
         return []
 
     model_path = Path(preset.model)
@@ -294,21 +294,11 @@ def _llama_cpp_model_files(preset: PresetFacts | None) -> list[Path]:
     return sorted(dict.fromkeys(files))
 
 
-def _strata_model_files(strata_config_path: str | None) -> list[Path]:
-    """Resolve Strata model files from strata-config JSON."""
-    if not strata_config_path:
-        return []
-
-    try:
-        with open(strata_config_path, "r") as f:
-            strata_cfg = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return []
-
+def _strata_model_files(args: list[str]) -> list[Path]:
+    """Resolve Strata model files from its engine JSON's args."""
     path_args = {"--pack", "--native", "--ple-gguf", "--mtp", "--expert-profile"}
 
     files: list[Path] = []
-    args = strata_cfg.get("args", [])
 
     i = 0
     while i < len(args):

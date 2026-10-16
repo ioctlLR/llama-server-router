@@ -37,9 +37,9 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 
 # A and B share GPU 0 (MAX_MODELS_PER_GPU 1), so loading one evicts the other; C has GPU 1.
 MODELS: dict[str, dict[str, Any]] = {
-    "A": {"num_instance": 1, "gpus": [0]},
-    "B": {"num_instance": 1, "gpus": [0]},
-    "C": {"num_instance": 1, "gpus": [1]},
+    "A": {"instances": 1, "gpus": [0]},
+    "B": {"instances": 1, "gpus": [0]},
+    "C": {"instances": 1, "gpus": [1]},
 }
 COLUMNS = {
     "ts", "model", "engine", "gpus", "trigger", "outcome",
@@ -59,13 +59,12 @@ class InprocRouter:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.world = FakeWorld()
-        config_path, presets_path = write_inproc_configs(self.work_dir, models, settings)
         # Point a model's preset at a real file, so its page-cache numbers are not 0/0.
-        text = presets_path.read_text()
-        for mid, path in (model_paths or {}).items():
-            text = text.replace(f"model = /models/{mid}.gguf", f"model = {path}")
-        presets_path.write_text(text)
-        self.router = LLMRouter(str(config_path), str(presets_path),
+        models = {mid: ({**entry, "args": {**entry.get("args", {}), "model": str(model_paths[mid])}}
+                        if mid in (model_paths or {}) else entry)
+                  for mid, entry in models.items()}
+        router_path, models_dir = write_inproc_configs(self.work_dir, models, settings)
+        self.router = LLMRouter(str(router_path), str(models_dir),
                                 spawner=self.world.spawn, transport=self.world.transport)
         self.router._history_db_path = str(self.work_dir / "history.db")
         self.run(self.router.start())
@@ -285,7 +284,7 @@ def test_cache_bytes_come_from_the_model_files(tmp_path: Path) -> None:
 
 def test_strata_row_has_null_load_s() -> None:
     """Strata loads before it listens: spawn_s is measured, load_s is null"""
-    ctx = InprocRouter(models={**MODELS, "S": {"num_instance": 1, "gpus": [1], "engine": "strata"}})
+    ctx = InprocRouter(models={**MODELS, "S": {"instances": 1, "gpus": [1], "engine": "strata"}})
     try:
         ctx.load("S")
         row, = ctx.loads(model="S")
@@ -401,8 +400,8 @@ def _sick_health_app(app: Any) -> Any:
 
 
 def test_two_replica_row_timings_are_one_replicas() -> None:
-    """num_instance=2: spawn_s and load_s are the settling replica's pair, not two replicas' maxima"""
-    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    """instances=2: spawn_s and load_s are the settling replica's pair, not two replicas' maxima"""
+    ctx = InprocRouter(models={"A": {"instances": 2, "gpus": [0]}})
     try:
         delay = 0.25
         base_spawn = ctx.world.spawn
@@ -427,9 +426,9 @@ def test_two_replica_row_timings_are_one_replicas() -> None:
 
 
 def test_a_partial_load_records_the_settled_replicas_pair() -> None:
-    """num_instance=2 with one replica that never settles: the ok row's pair is the
+    """instances=2 with one replica that never settles: the ok row's pair is the
     settled replica's (a real load), not the staller's wider window with load_s null"""
-    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    ctx = InprocRouter(models={"A": {"instances": 2, "gpus": [0]}})
     try:
         base_spawn = ctx.world.spawn
 
@@ -454,7 +453,7 @@ def test_a_partial_load_records_the_settled_replicas_pair() -> None:
 def test_a_failed_health_stall_records_the_spawn_windows_it_measured() -> None:
     """A replica that never becomes healthy: the failed row carries the measured
     spawn window (two health-timeout attempts), not null"""
-    ctx = InprocRouter(models={"A": {"num_instance": 1, "gpus": [0]}},
+    ctx = InprocRouter(models={"A": {"instances": 1, "gpus": [0]}},
                        settings={"HEALTH_CHECK_TIMEOUT": 1.0, "START_RETRIES": 2})
     try:
         base_spawn = ctx.world.spawn
@@ -479,9 +478,9 @@ def test_a_failed_health_stall_records_the_spawn_windows_it_measured() -> None:
 
 
 def test_a_cancel_mid_spawn_records_the_settled_replicas_pair() -> None:
-    """num_instance=2: a stop() that lands while the second replica is still probing
+    """instances=2: a stop() that lands while the second replica is still probing
     health keeps the settled replica's measured pair in the cancelled row"""
-    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    ctx = InprocRouter(models={"A": {"instances": 2, "gpus": [0]}})
     try:
         base_spawn = ctx.world.spawn
 
@@ -572,9 +571,9 @@ def test_a_load_cancelled_during_the_residency_read_records_no_evictions(ctx: In
 def test_a_load_cancelled_mid_kill_records_only_the_killed_models() -> None:
     """C on [0, 1] evicts A (GPU 0) and B (GPU 1): a cancel mid-kill of B records only A"""
     ctx = InprocRouter(models={
-        "A": {"num_instance": 1, "gpus": [0]},
-        "B": {"num_instance": 1, "gpus": [1]},
-        "C": {"num_instance": 1, "gpus": [0, 1]},
+        "A": {"instances": 1, "gpus": [0]},
+        "B": {"instances": 1, "gpus": [1]},
+        "C": {"instances": 1, "gpus": [0, 1]},
     })
     try:
         ctx.load("A")
@@ -618,10 +617,11 @@ def test_a_load_after_a_racing_unload_is_not_a_crash_reload() -> None:
     """A touch that lands in a load's finally must not mark a plain load a crash reload
 
     A request-load of A held on its load POST, a concurrent unload of A queued behind the
-    load's lease, then the release: the load's finally spends the kill grace on the idle
-    supervisor while the unload kills A's replica and forgets the model. The loop's touch of
-    A lands in that window; on the old code it resurrects times[A] and the next load of A
-    records reload_after_crash for a model that never crashed.
+    load's lease, then the release: the unload kills A's replica (slow to die) and forgets
+    the model while the inline load is still returning. The loop's touch of A can land in
+    that window; on the old code it resurrected times[A] and the next load of A recorded
+    reload_after_crash for a model that never crashed. (Before P2.5 the load's finally also
+    spent the kill grace on the idle supervisor, which widened the window.)
     """
     ctx = InprocRouter(settings={"GRACEFUL_KILL_TIMEOUT": 0.5})
     try:
@@ -629,19 +629,12 @@ def test_a_load_after_a_racing_unload_is_not_a_crash_reload() -> None:
 
         async def slow_spawn(cmd: list[str], env: dict[str, str], mode: Any) -> Any:
             child = await base_spawn(cmd, env, mode)
-            # Realistic deaths: a replica needs 0.2 s to tear down after SIGTERM, and the idle
-            # supervisor ignores SIGTERM, dying only on the grace-expiry SIGKILL.
+            # Realistic deaths: a replica needs 0.2 s to tear down after SIGTERM.
             if child.kind == "llama":
                 child.slow_term = 0.2
-            elif child.kind == "idle":
-                child.slow_term = 10.0
             return child
 
         ctx.router.scheduler._spawner = slow_spawn
-        # The idle supervisor was spawned at start(), before the patch; load and unload C so
-        # the next reconcile spawns a slow one through slow_spawn.
-        ctx.load("C")
-        ctx.run(ctx.router.unload_model("C"))
 
         ctx.world.hold_load("A")
         fut = ctx.send("A")
@@ -722,7 +715,7 @@ def test_a_crash_mid_top_up_keeps_times_for_the_loading_sibling() -> None:
     the surviving ready replica crashes. The not-yet-ready sibling keeps the model's times
     entry, and the crash mark survives for the reload trigger.
     """
-    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    ctx = InprocRouter(models={"A": {"instances": 2, "gpus": [0]}})
     try:
         base_spawn = ctx.world.spawn
 
@@ -805,7 +798,7 @@ def test_a_load_that_ends_with_nothing_resident_keeps_the_crash_mark() -> None:
     and it records ok — but the model holds no replica: no times entry, the crash
     mark kept, and the next load a crash reload.
     """
-    ctx = InprocRouter(models={"A": {"num_instance": 2, "gpus": [0]}})
+    ctx = InprocRouter(models={"A": {"instances": 2, "gpus": [0]}})
     try:
         base_spawn = ctx.world.spawn
 

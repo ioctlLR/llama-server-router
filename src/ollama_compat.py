@@ -34,10 +34,10 @@ def parameter_size(model_id: str, cfg: dict[str, Any]) -> str:
 
     Args:
         model_id: The model id
-        cfg: The model's models.json entry
+        cfg: The model's [openai] table
 
     Returns:
-        The first models.json param_tags entry, else the first size segment of the id, else ""
+        The first [openai] param_tags entry, else the first size segment of the id, else ""
     """
     tags = cfg.get("param_tags")
     if isinstance(tags, list) and tags:
@@ -64,8 +64,8 @@ def tags_report(model_ids: list[str], models_config: dict[str, Any], started_at:
     Builds the /api/tags reply
 
     Args:
-        model_ids: The configured model ids (router config's LLM section)
-        models_config: The models.json content
+        model_ids: The configured model ids
+        models_config: Every model's [openai] table
         started_at: Router start time, reported as modified_at
 
     Returns:
@@ -127,7 +127,7 @@ def show_report(
 
     Args:
         model_id: The model id (must be configured)
-        models_config: The models.json content
+        models_config: Every model's [openai] table
         row: The model's /v1/models row from models_report(), or None
         context_window: The preset's per-request context (c / np), or None
 
@@ -136,7 +136,7 @@ def show_report(
     """
     cfg = _cfg(models_config, model_id)
     row = row or {}
-    # Same resolution as /v1/models: its row already applied models.json > preset > upstream.
+    # Same resolution as /v1/models: its row already applied [openai] > preset.
     ctx = row.get("context_length")
     if not (isinstance(ctx, int) and ctx > 0):
         cfg_ctx = cfg.get("context_length")

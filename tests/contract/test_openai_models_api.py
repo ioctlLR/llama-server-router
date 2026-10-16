@@ -6,12 +6,11 @@ GET /v1/models/{model} (the row, field-for-field with the listing; OpenAI-style
 down to OpenAI's declared fields while /api/show keeps the full internal row.
 """
 
-import json
-
 import httpx
 import pytest
 from pydantic import ConfigDict
 
+from core import tomlw
 from core.fake_boot import RouterProcess, boot_router, fake_cfg
 from openai_spec import OpenAIModel
 
@@ -27,7 +26,7 @@ class StrictModel(OpenAIModel):
 @pytest.fixture(scope="module")
 def strict_router(tmp_path_factory: pytest.TempPathFactory):
     """
-    A router with STRICT_OPENAI_MODELS on and a priced models.json
+    A router with STRICT_OPENAI_MODELS on and a priced [openai] table
 
     The pricing overlay guarantees the rows would carry non-OpenAI fields if
     the projection were not applied.
@@ -35,12 +34,9 @@ def strict_router(tmp_path_factory: pytest.TempPathFactory):
     Yields:
         The running RouterProcess; stopped at module teardown
     """
-    def patch(config_path, presets_path) -> None:
-        (config_path.parent / "models.json").write_text(json.dumps({
-            "FakeModel0-p2": {"pricing": {"input": 0.4, "output": 0.8},
-                              "context_length": 2048, "param_tags": ["7B"]},
-            "FakeModel1-p2": {},
-        }))
+    def patch(_router_path, models_dir) -> None:
+        tomlw.edit(models_dir / "FakeModel0-p2.toml", lambda d: d.__setitem__("openai", {
+            "pricing": {"input": 0.4, "output": 0.8}, "context_length": 2048, "param_tags": ["7B"]}))
 
     work_dir = tmp_path_factory.mktemp("strict-router")
     proc = boot_router(work_dir, fake_cfg(settings={"STRICT_OPENAI_MODELS": True}), patch)
@@ -99,7 +95,7 @@ def test_strict_leaves_internal_consumers_intact(strict_router: RouterProcess) -
         show = client.post("/api/show", json={"model": "FakeModel0-p2"})
         dashboard = client.get("/router/models")
     assert show.status_code == 200
-    assert show.json()["model_info"]["llama.context_length"] == 2048  # models.json wins
+    assert show.json()["model_info"]["llama.context_length"] == 2048  # [openai] wins
     assert dashboard.status_code == 200
     rows = {d["id"]: d for d in dashboard.json()["data"]}
     assert rows["FakeModel0-p2"]["status"]["value"] == "unloaded"

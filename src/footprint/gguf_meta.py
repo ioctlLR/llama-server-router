@@ -40,6 +40,11 @@ What the result carries (the budget terms P3-4 sums):
   fields, and ``arch_kv`` keeps the pairs of every declared namespace;
   a file whose array names architectures but carries no keys under any of
   them raises ``ValueError`` rather than reading as an architecture-less one;
+- the model-level facts ``/v1/models`` reports for every model, loaded or
+  not (P2.5): ``file_type`` (``general.file_type``, llama.cpp's ftype enum),
+  ``tokenizer_model`` (``tokenizer.ggml.model``), ``n_tokens`` (the length of
+  ``tokenizer.ggml.tokens``), ``context_length`` (``<arch>.context_length``)
+  and ``n_params`` (every tensor's element count, summed over every shard);
 - ``split_count`` and ``files``: a split model (``-NNNNN-of-MMMMM.gguf``) is
   read from its first shard; the split count comes from ``split.count``,
   falling back to the ``-NNNNN-of-MMMMM.gguf`` name when the key is absent
@@ -110,10 +115,11 @@ class _Header:
     offsets and the file size."""
 
     def __init__(self, kv: dict[str, Any], tensors: list[tuple[str, int]],
-                 data_start: int):
+                 data_start: int, n_elements: int = 0):
         self.kv = kv
         self.tensors = tensors  # (name, offset relative to data_start), in file order
         self.data_start = data_start
+        self.n_elements = n_elements  # every tensor's element count, summed
 
 
 class _Cutter:
@@ -174,11 +180,14 @@ def _read_header(f, name: str, size: int) -> _Header:
         key = c.string()
         kv[key] = c.value()
     tensors: list[tuple[str, int]] = []
+    n_elements = 0
     for _ in range(n_tensors):
         name_ = c.string()
         n_dims = c.u32()
+        count = 1
         for _ in range(n_dims):
-            c.u64()
+            count *= c.u64()
+        n_elements += count
         c.u32()  # the ggml type: the gap rule needs no type table
         tensors.append((name_, c.u64()))
     # the data section starts at the first aligned offset past the header;
@@ -196,7 +205,7 @@ def _read_header(f, name: str, size: int) -> _Header:
             raise ValueError(
                 f"{name}: truncated GGUF: tensor {name_!r}'s data at offset "
                 f"{data_start + off}, past the end of the file ({size} bytes)")
-    return _Header(kv, tensors, data_start)
+    return _Header(kv, tensors, data_start, n_elements)
 
 
 def _gap_bytes(tensors: list[tuple[str, int]], data_start: int,
@@ -244,6 +253,11 @@ class GGUFMeta:
     arch_kv: dict[str, Any]
     split_count: int
     files: list[Path] = field(default_factory=list)
+    file_type: int | None = None
+    tokenizer_model: str | None = None
+    n_tokens: int | None = None
+    context_length: int | None = None
+    n_params: int = 0
 
 
 def _block_and_component(name: str) -> tuple[int | None, str | None]:
@@ -288,6 +302,7 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
 
     tensor_bytes: dict[str, int] = _gap_bytes(first.tensors, first.data_start,
                                              st.st_size)
+    n_params = first.n_elements
     for shard in files[1:]:
         shard_st = shard.stat()  # FileNotFoundError if a shard is absent
         if not stat.S_ISREG(shard_st.st_mode):
@@ -297,6 +312,7 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
             head = _read_header(f, str(shard), shard_size)
             tensor_bytes.update(_gap_bytes(head.tensors, head.data_start,
                                            shard_size))
+            n_params += head.n_elements
 
     # split.tensors.count is the whole model's tensor count, written by
     # gguf-split into every shard (tools/gguf-split/gguf-split.cpp:245). A
@@ -440,4 +456,13 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
                  if any(k.startswith(a + ".") for a in arch_names)},
         split_count=split_count,
         files=files,
+        file_type=_int_or_none(kv.get("general.file_type")),
+        tokenizer_model=kv.get("tokenizer.ggml.model") if isinstance(kv.get("tokenizer.ggml.model"), str) else None,
+        n_tokens=len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else None,
+        context_length=arch_int("context_length"),
+        n_params=n_params,
     )
+
+
+def _int_or_none(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None

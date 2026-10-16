@@ -28,12 +28,12 @@ from typing import Any
 import httpx
 from fastapi import FastAPI
 
+from core import tomlw
 from llama_server import create_app
 from procs import SignalMode
 
 FAKE_LLAMA_SERVER = "/fake/bin/llama-server"
 FAKE_VENV = "/fake/venv"
-STRATA_CONFIG_DIR = "/fake/strata"
 
 # Everything polls at 1 ms, kills are instant and nothing waits a wall-clock minute.
 FAST_SETTINGS: dict[str, Any] = {
@@ -55,51 +55,51 @@ FAST_SETTINGS: dict[str, Any] = {
 }
 
 
-def strata_config_path(model_id: str) -> str:
-    """The fake strata-config path a model's config names; the fake reads the model id back off it"""
-    return f"{STRATA_CONFIG_DIR}/{model_id}.json"
-
-
 def write_inproc_configs(work_dir: Path, models: dict[str, dict[str, Any]],
                          settings: dict[str, Any] | None = None, base_port: int = 30000) -> tuple[Path, Path]:
     """
-    Writes a config.json and presets.ini for an in-process router
+    Writes a router.toml and models/<id>.toml for an in-process router
+
+    Two engines: "llama" (the fake llama-server) and "strata". A llama.cpp
+    model gets `model = /models/<id>.gguf`, `c = 1024`, `np = 2` in [args]
+    (an entry's own "args" are merged over them); a Strata model gets an
+    engine JSON in work_dir/strata/<id>.json whose model_name is its id.
 
     Args:
         work_dir (Path)                 : directory to write into
-        models (dict)                   : model id -> its LLM entry (num_instance, gpus, engine, ...)
-        settings (dict | None)          : ROUTER overrides on top of FAST_SETTINGS
-        base_port (int)                 : LLM-base-port (fake ports, nothing binds them)
+        models (dict)                   : model id -> {"instances", "gpus", "engine": "strata" (optional), "args"}
+        settings (dict | None)          : [router] overrides on top of FAST_SETTINGS
+        base_port (int)                 : llm_base_port (fake ports, nothing binds them)
 
     Returns:
-        tuple[Path, Path]: (config.json, presets.ini)
+        tuple[Path, Path]: (router.toml, models directory)
     """
     merged = dict(FAST_SETTINGS)
     merged.update(settings or {})
-    llm: dict[str, Any] = {}
+    models_dir = work_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
     for mid, entry in models.items():
-        entry = dict(entry)
+        body: dict[str, Any] = {"instances": int(entry.get("instances", 1))}
+        if "gpus" in entry:
+            body["gpus"] = entry["gpus"]
         if entry.get("engine") == "strata":
-            entry.setdefault("venv", FAKE_VENV)
-            entry.setdefault("strata-config", strata_config_path(mid))
-        llm[mid] = entry
-    config = {
-        "LLM": llm,
-        "ROUTER": merged,
-        "API-port": 0,
-        "LLM-base-port": base_port,
-        "llama-server-executable": FAKE_LLAMA_SERVER,
-    }
-    config_path = work_dir / "config.json"
-    config_path.write_text(json.dumps(config, indent=2) + "\n")
-    lines = ["[*]", "jinja = true"]
-    for mid, entry in models.items():
-        if entry.get("engine") == "strata":
-            continue
-        lines += ["", f"[{mid}]", f"model = /models/{mid}.gguf", "c = 1024", "np = 2"]
-    presets_path = work_dir / "presets.ini"
-    presets_path.write_text("\n".join(lines) + "\n")
-    return config_path, presets_path
+            strata_dir = work_dir / "strata"
+            strata_dir.mkdir(exist_ok=True)
+            json_path = strata_dir / f"{mid}.json"
+            json_path.write_text(json.dumps({"model_name": mid, "args": ["--native", f"/models/{mid}.gguf"]}))
+            body = {"engine": "strata", **body, "config": str(json_path)}
+        else:
+            args = {"model": f"/models/{mid}.gguf", "c": 1024, "np": 2, **entry.get("args", {})}
+            body = {"engine": "llama", **body, "args": args}
+        tomlw.write(models_dir / f"{mid}.toml", body)
+    router_path = tomlw.write(work_dir / "router.toml", {
+        "router": {"api_port": 0, "llm_base_port": base_port, **merged},
+        "engines": {
+            "llama": {"type": "llama.cpp", "binary": FAKE_LLAMA_SERVER, "defaults": {"jinja": True}},
+            "strata": {"type": "strata", "venv": FAKE_VENV},
+        },
+    })
+    return router_path, models_dir
 
 
 def _flag(cmd: list[str], name: str) -> str | None:
@@ -115,9 +115,8 @@ class FakeChild:
     """
     One spawned child, as procs.Child: its app, how it was spawned, whether it still runs
 
-    kind is "llama" (a replica supervisor), "idle" (the metadata supervisor) or
-    "strata". model is known at spawn for strata, and from the first
-    /models/load for llama; None until then.
+    kind is "llama" (a replica supervisor) or "strata". model is known at spawn
+    for strata, and from the first /models/load for llama; None until then.
     """
     pid: int
     port: int
@@ -132,8 +131,8 @@ class FakeChild:
     stderr: list[str] = field(default_factory=list)
     exited: asyncio.Event = field(default_factory=asyncio.Event)
     # Seconds a SIGTERM is ignored before the child exits; None (the default) dies at once.
-    # A llama-server with a context to tear down does not exit on the spot, and the idle
-    # supervisor can sit out the whole kill grace and die only on the SIGKILL.
+    # A llama-server with a context to tear down does not exit on the spot, and one can sit
+    # out the whole kill grace and die only on the SIGKILL.
     slow_term: float | None = None
 
     @property
@@ -235,8 +234,7 @@ class FakeWorld:
             app.state.presets = {model: {"c": 1024, "model": f"/models/{model}.gguf", "fail": None}}
             app.state.loaded.add(model)
         else:
-            # Replicas and the idle supervisor share an argv; only the idle one sees no device.
-            kind = "idle" if env.get("CUDA_VISIBLE_DEVICES") == "" else "llama"
+            kind = "llama"
             app = create_app(_flag(cmd, "--models-preset"), autoload="--no-models-autoload" not in cmd)
         app.state.load_gates = self.load_gates
         app.state.chat_gates = self.chat_gates
@@ -369,9 +367,6 @@ class ReplicaView:
 class Snapshot:
     gpus: dict[int, GpuView]
     replicas: dict[int, ReplicaView]
-    idle_port: int
-    idle_pid: int | None
-    idle_alive: bool
     queued: int
     forwarding: int
     status: str
@@ -386,7 +381,7 @@ def snapshot(router: Any) -> Snapshot:
         router (LLMRouter): the in-process router
 
     Returns:
-        Snapshot: per-GPU lock and swap state, per-port replica state, the idle supervisor, the queue
+        Snapshot: per-GPU lock and swap state, per-port replica state, the queue
     """
     view = router.inspect()
     statuses = router.gpu_statuses()
@@ -402,9 +397,6 @@ def snapshot(router: Any) -> Snapshot:
     return Snapshot(
         gpus=gpus,
         replicas=replicas,
-        idle_port=view["idle"]["port"],
-        idle_pid=view["idle"]["pid"],
-        idle_alive=view["idle"]["alive"],
         queued=view["queued"],
         forwarding=view["forwarding"],
         status=view["status"],
@@ -578,7 +570,7 @@ class LoadEventChecks:
         async def stop() -> bool:
             result = await orig_stop()
             now = self.loop.time()
-            for mid in self.router.config.LLM:
+            for mid in self.router.config.models:
                 self.consumed[mid] = now  # stop() clears the state, marks included
             return result
 
@@ -597,7 +589,7 @@ class LoadEventChecks:
         if facts.rows > 1:
             self.bad(f"{model}: load recorded {facts.rows} rows (one load, one row)")
         plan = facts.plan
-        cfg = self.router.config.LLM.get(model)
+        cfg = self.router.config.models.get(model)
         if cfg is None:
             self.bad(f"{model}: a row was recorded for a model that is not configured")
             return

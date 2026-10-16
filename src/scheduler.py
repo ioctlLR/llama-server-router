@@ -21,8 +21,9 @@ The decisions are the ones the README describes, unchanged by this module:
 - A GPU is "swapping" exactly while a load or unload holds its exclusive
   lease, "serving" while a ready replica pinned to it has a request in flight,
   else "idle". Readers starve writers per GPU.
-- The idle metadata supervisor runs iff zero replicas are loaded, and is never
-  a replica.
+- Nothing runs but replicas: with no model loaded, no engine process is alive.
+  Each llama.cpp replica is handed a preset INI naming its model alone ([*] + its section),
+  generated into a temp directory the scheduler removes on stop().
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from dataclasses import dataclass, field
@@ -38,10 +40,12 @@ from typing import Any, NotRequired, TypedDict
 
 import httpx
 
-from config import ModelCfg, RouterConfig
-from procs import Exited, Probed, ProcessGroup, SignalMode, Spawner, await_probe, asyncio_spawner
-from replicas import (IdleSupervisor, LlamaCppReplica, LoadFailure, Placement, Replica, SchedulerState, StrataReplica,
-                      idle_command, llama_command, strata_command, worker_said)
+from config import LlamaCppEngine, LoadedConfig, ModelCfg
+from pathlib import Path
+
+from procs import Exited, Probed, ProcessGroup, Spawner, await_probe, asyncio_spawner
+from replicas import (LlamaCppReplica, LoadFailure, Placement, Replica, SchedulerState, StrataReplica, llama_command,
+                      preset_ini, strata_command, worker_said)
 from rwlock import GpuLease, GpuLocks
 
 PLAN_RETRIES = 8 # times a load re-plans when the residents it must lock changed while it waited for the lock
@@ -108,7 +112,7 @@ class LoadPlan:
     loaded: frozenset[str]
     evict: frozenset[str]
     have: tuple[int, ...] # ports already serving the model
-    target: int # num_instance
+    target: int # instances
 
     @property
     def already_resident(self) -> bool:
@@ -147,8 +151,7 @@ class Scheduler:
     Process supervisor and request scheduler over one SchedulerState
 
     Args:
-        config (RouterConfig)       : config.json, validated
-        presets_path (str)          : the presets INI handed to llama-server
+        config (LoadedConfig)       : router.toml and the model files, validated
         placement (Placement)       : every model's GPUs and the masks
         spawner (Spawner)           : the process factory (asyncio_spawner in production)
         transport (AsyncBaseTransport | None): the httpx transport to reach children (None = network)
@@ -157,19 +160,18 @@ class Scheduler:
         model_cache_bytes (CacheBytesProvider | None) : model -> (resident, total) page-cache bytes of its files
     """
 
-    def __init__(self, config: RouterConfig, presets_path: str, placement: Placement, *,
+    def __init__(self, config: LoadedConfig, placement: Placement, *,
                  spawner: Spawner = asyncio_spawner, transport: httpx.AsyncBaseTransport | None = None,
                  record_history: HistorySink | None = None,
                  record_load: RecordLoadSink | None = None,
                  model_cache_bytes: CacheBytesProvider | None = None) -> None:
         self.config = config
         self.settings = config.router
-        self.presets_path = presets_path
         self.placement = placement
         self.state = SchedulerState(placement)
         self.locks = GpuLocks(placement.num_gpus)
         self.status: Status = Status.INACTIVE
-        self.idle_port: int = config.llm_base_port - 1
+        self._preset_dir: tempfile.TemporaryDirectory[str] | None = None # the replicas' generated presets
         self._spawner = spawner
         self._transport = transport
         self._record_history = record_history
@@ -178,7 +180,6 @@ class Scheduler:
         self._queue: list[Pending] = []
         self._wake = asyncio.Event()
         self._request_lock = asyncio.Lock()
-        self._idle_lock = asyncio.Lock()
         self._forwards: dict[asyncio.Future[ForwardResult], asyncio.Task[None]] = {}
         self._abandoned: set[asyncio.Future[ForwardResult]] = set() # futures whose client left (cancel_request)
         self._loading_for: Pending | None = None # the request popped for the inline load in progress
@@ -190,13 +191,27 @@ class Scheduler:
     # Plumbing
 
     def client(self, **kwargs: Any) -> httpx.AsyncClient:
-        """An httpx client over the configured transport (the test seam); the router's metadata proxy uses it too."""
+        """An httpx client over the configured transport (the test seam)."""
         if self._transport is not None:
             kwargs.setdefault("transport", self._transport)
         return httpx.AsyncClient(**kwargs)
 
     def _model_cfg(self, model_id: str) -> ModelCfg:
-        return self.config.LLM.get(model_id) or ModelCfg()
+        return self.config.models[model_id]
+
+    def _write_preset(self, cfg: ModelCfg, port: int) -> str:
+        """
+        Writes the preset INI (engine defaults as [*], the model's own section) a llama.cpp replica of cfg on port is started with
+
+        One temp directory per running router, created on first use and removed
+        by stop() (and at interpreter exit, should stop never run). A file per
+        port, so a rewrite never touches a preset a live process already read.
+        """
+        if self._preset_dir is None:
+            self._preset_dir = tempfile.TemporaryDirectory(prefix="llama-router-presets-")
+        path = Path(self._preset_dir.name) / f"{port}-{cfg.id}.ini"
+        path.write_text(preset_ini(cfg))
+        return str(path)
 
     async def _submit(self, coro: Coroutine[Any, Any, Any]) -> Any:
         """
@@ -275,12 +290,6 @@ class Scheduler:
         if not self._running or self._tg is None:
             return
         self.status = Status.IDLE
-        # Nothing is loaded yet, so bring up the idle metadata supervisor, as a task of the
-        # owner so a stop() racing this start cancels the spawn instead of missing it.
-        try:
-            await self._submit(self._reconcile_idle_supervisor())
-        except RuntimeError as exc:
-            print(f"[ROUTER] idle supervisor not started: {exc}", flush=True)
 
     async def run(self) -> None:
         """The owner task: every forward, load and unload runs in its group."""
@@ -297,7 +306,7 @@ class Scheduler:
         Kills every child and resets the state; True if every kill succeeded
 
         Cancels the owner (and with it every forward and submitted operation),
-        rejects queued futures, stops the idle supervisor and every replica.
+        rejects queued futures, stops every replica and removes the generated presets.
         """
         self.status = Status.STOPPING
         self._running = False
@@ -310,8 +319,6 @@ class Scheduler:
                 pass
         self._run_task = None
         self._forwards.clear()
-        async with self._idle_lock:
-            await self._kill_idle_supervisor()
         results = await asyncio.gather(*[self._kill_replica(port) for port in self.state.ports()],
                                        return_exceptions=True)
         # Nothing joins the queue while STOPPING, so this is every request that never dispatched.
@@ -320,6 +327,9 @@ class Scheduler:
                 entry.future.set_exception(RuntimeError("Router is stopping"))
         self.state.clear()
         self._queue.clear()
+        if self._preset_dir is not None:
+            self._preset_dir.cleanup()
+            self._preset_dir = None
         self.locks = GpuLocks(self.placement.num_gpus)
         self._request_lock = asyncio.Lock()
         self._wake = asyncio.Event()
@@ -387,13 +397,14 @@ class Scheduler:
         print(f"[ROUTER] starting instance for {model_id} at port {port}...", flush=True)
         cfg = self._model_cfg(model_id)
         gpus = self.placement.gpus_of(model_id)
-        env = self.placement.replica_env(gpus)
+        env = self.placement.replica_env(model_id)
         if cfg.is_strata:
             cmd = strata_command(cfg, port, Placement.cuda_mask(gpus))
             mode = StrataReplica.signal_mode
             timeout = self.settings.HEALTH_CHECK_TIMEOUT + self.settings.LOAD_POLL_TIMEOUT
         else:
-            cmd = llama_command(cfg.llama_server_executable or self.config.llama_server_executable, port, self.presets_path)
+            assert isinstance(cfg.engine_cfg, LlamaCppEngine)
+            cmd = llama_command(cfg.engine_cfg.binary, port, self._write_preset(cfg, port))
             mode = LlamaCppReplica.signal_mode
             timeout = self.settings.HEALTH_CHECK_TIMEOUT
         try:
@@ -539,7 +550,7 @@ class Scheduler:
         evict = self._plan_evictions(model_id, loaded) if model_id not in loaded else set()
         return LoadPlan(model=model_id, gpus=self.placement.gpus_of(model_id),
                         affected=self._load_affected_gpus(model_id, loaded), loaded=frozenset(loaded),
-                        evict=frozenset(evict), have=have, target=self._model_cfg(model_id).num_instance)
+                        evict=frozenset(evict), have=have, target=self._model_cfg(model_id).instances)
 
     async def _lock_for_load(self, model_id: str) -> tuple[LoadPlan, GpuLease]:
         """
@@ -564,7 +575,7 @@ class Scheduler:
 
     async def load_model(self, model_id: str) -> bool:
         """
-        Makes model_id resident: evicts per-GPU overflow, spawns num_instance replicas
+        Makes model_id resident: evicts per-GPU overflow, spawns its instances
 
         Raises:
             ValueError: If model_id is not configured
@@ -587,8 +598,8 @@ class Scheduler:
         """
         # Guarded here, not only in load_model: the loop's inline load must not plan (and
         # evict) for a model that is not configured, whatever handed add_request the request.
-        if model_id not in self.config.LLM:
-            raise ValueError(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.LLM)}")
+        if model_id not in self.config.models:
+            raise ValueError(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.models)}")
         started = time.time()
         plan: LoadPlan | None = None
         lease: GpuLease | None = None
@@ -641,7 +652,7 @@ class Scheduler:
             if plan.needed > 0:
                 # alloc_ports reserves the ports, so a concurrent load on other GPUs cannot be
                 # handed the same ones while these spawns are still in flight.
-                ports = self.state.alloc_ports(plan.needed, self.config.llm_base_port)
+                ports = self.state.alloc_ports(plan.needed, self.settings.llm_base_port)
 
                 async def spawn(port: int) -> None:
                     try:
@@ -691,8 +702,6 @@ class Scheduler:
             if lease is not None:
                 await asyncio.shield(lease.release())
             self._wake.set()
-            if plan is not None:
-                await self._reconcile_idle_supervisor()
 
     # Load-event recording (the loads table lives in the router's history DB)
 
@@ -800,85 +809,6 @@ class Scheduler:
         finally:
             await asyncio.shield(lease.release())
             self._wake.set()
-            await self._reconcile_idle_supervisor()
-
-    # Idle metadata supervisor
-
-    async def _start_idle_supervisor(self) -> bool:
-        """Spawns the bare metadata supervisor (no model, no GPU) unless one is already up."""
-        idle = self.state.idle
-        if idle is not None and idle.alive:
-            return True
-        port = self.idle_port
-        cmd = idle_command(self.config.llama_server_executable, port, self.presets_path)
-        print(f"[ROUTER] starting idle metadata supervisor at port {port} (no model, no gpu)...", flush=True)
-        proc = await ProcessGroup.spawn(cmd, Placement.idle_env(), SignalMode.LEADER, self._spawner)
-        idle = self.state.idle = IdleSupervisor(port, proc)
-
-        async def listing() -> bool | None:
-            # Served regardless of what is loaded, so it doubles as the readiness probe.
-            try:
-                async with self.client() as http:
-                    resp = await http.get(f"http://127.0.0.1:{port}/v1/models", timeout=2.0)
-                return True if resp.status_code == 200 else None
-            except httpx.HTTPError:
-                return None
-
-        try:
-            if not self._running:
-                raise asyncio.CancelledError() # the router began stopping while we spawned
-            match await await_probe(proc, listing, self.settings.HEALTH_CHECK_INTERVAL, self.settings.HEALTH_CHECK_TIMEOUT):
-                case Probed():
-                    print(f"[ROUTER] idle metadata supervisor ready at port {port}", flush=True)
-                    return True
-                case Exited(code=code):
-                    print(f"[ROUTER] idle supervisor exited (code {code}) before ready", flush=True)
-                case _:
-                    print(f"[ROUTER] idle supervisor never became ready within {self.settings.HEALTH_CHECK_TIMEOUT}s; killing", flush=True)
-        except BaseException:
-            proc.signal(signal.SIGKILL)
-            await asyncio.shield(proc.wait())
-            if self.state.idle is idle:
-                self.state.idle = None
-            raise
-        proc.signal(signal.SIGKILL)
-        await proc.wait()
-        if self.state.idle is idle:
-            self.state.idle = None
-        return False
-
-    async def _kill_idle_supervisor(self) -> None:
-        """Stops the idle metadata supervisor if running (SIGTERM, then SIGKILL)."""
-        idle = self.state.idle
-        if idle is None:
-            return
-        self.state.idle = None
-        try:
-            if idle.alive:
-                print(f"[ROUTER] stopping idle metadata supervisor at port {idle.port}...", flush=True)
-            await idle.proc.terminate(self.settings.GRACEFUL_KILL_TIMEOUT)
-        except Exception:
-            pass
-
-    async def _reconcile_idle_supervisor(self) -> None:
-        """
-        Keeps the idle supervisor alive iff no real replica is loaded
-
-        Serialized by _idle_lock so overlapping load/unload transitions cannot
-        race it; best effort, so it never breaks a load, unload or start. A
-        stopping router spawns nothing.
-        """
-        async with self._idle_lock:
-            if not self._running:
-                return
-            self.reap_dead()
-            try:
-                if self.state.loaded_models():
-                    await self._kill_idle_supervisor()
-                else:
-                    await self._start_idle_supervisor()
-            except Exception as exc:
-                print(f"[ROUTER] idle supervisor reconcile failed: {exc}", flush=True)
 
     # Requests
 
@@ -1153,17 +1083,14 @@ class Scheduler:
 
         Returns:
             gpus (readers / writer per GPU), replicas (port -> model, inflight, alive, pid, ready),
-            idle supervisor, queue depth, forwards in flight, status
+            queue depth, forwards in flight, status
         """
-        idle = self.state.idle
         return {
             "gpus": {g: {"readers": self.locks.readers(g), "writer": self.locks.writer_held(g)}
                      for g in range(self.placement.num_gpus)},
             "replicas": {port: {"model": r.model, "ready": r.ready, "inflight": r.inflight,
                                 "alive": r.alive, "pid": r.proc.pid, "engine": r.engine}
                          for port, r in sorted(self.state.replicas.items())},
-            "idle": {"port": self.idle_port, "pid": idle.proc.pid if idle is not None else None,
-                     "alive": idle is not None and idle.alive},
             "queued": len(self._queue),
             "forwarding": len(self._forwards),
             "status": self.status.value,

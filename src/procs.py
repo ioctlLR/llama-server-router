@@ -37,7 +37,7 @@ _ERROR_LINE = re.compile(r"(?i)\b(error|fatal|failed|invalid|abort(?:ed|ing)?|ou
 
 class SignalMode(Enum):
     """How a child is signalled, fixed at spawn."""
-    LEADER = "leader"                # signal the pid: llama-server, the idle supervisor
+    LEADER = "leader"                # signal the pid: llama-server
     SESSION_GROUP = "session-group"  # start_new_session, signal the group: Strata (server + engine)
 
 
@@ -325,7 +325,7 @@ async def asyncio_spawner(cmd: Sequence[str], env: Mapping[str, str], mode: Sign
         lambda: _ExitAwareProtocol(limit=1 << 20, loop=loop),
         *cmd,
         stdin=None,
-        stdout=None,                     # inherit the router's stdout -> journald / docker logs
+        stdout=None,                     # inherit the router's stdout -> journald / the router log
         stderr=asyncio.subprocess.PIPE,  # tailed for the error line, echoed to the router's stderr
         env=dict(env),
         start_new_session=mode is SignalMode.SESSION_GROUP,

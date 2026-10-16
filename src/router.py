@@ -4,10 +4,10 @@ the scheduler behind them
 
 The scheduling and process supervision live in scheduler.Scheduler (one owner
 task over one SchedulerState, see that module); this class owns everything
-around it: loading config.json / models.json / the presets INI once at
-startup, the SQLite request history, the Vulkan device log, and the
-/v1/models report builder. api.py and main.py talk to the router only through
-the methods here.
+around it: loading router.toml and the model files once at startup, the
+SQLite request history, the Vulkan device log, and the /v1/models report
+(built from config and the weights' headers, no process asked). api.py and
+main.py talk to the router only through the methods here.
 """
 
 from __future__ import annotations
@@ -23,7 +23,8 @@ import aiosqlite
 import httpx
 
 from api_addon import build_models_report
-from config import LoadedConfig, RouterConfig, load_config
+from config import LlamaCppEngine, LoadedConfig, load_config
+from model_meta import MetaCache
 from pagecache import model_files, resident_bytes
 from procs import Spawner, asyncio_spawner
 from replicas import Placement, detect_num_gpus
@@ -49,39 +50,37 @@ class LLMRouter:
     """
     One llama-server process per loaded model replica
 
-    Loading a model spawns num_instance processes and loads the model into each;
+    Loading a model spawns its instances and loads the model into each;
     evicting SIGTERMs those processes, which frees VRAM unconditionally.
     Residency is tracked per GPU: a model pinned to gpus [0, 1] counts against
     GPU 0 and GPU 1, and at most MAX_MODELS_PER_GPU models stay resident per GPU.
     Crashed replicas are reaped and the model reloads on its next request.
 
     Args:
-        router_config_path (str)    : config.json
-        llama_presets_path (str)    : the presets INI handed to llama-server
+        router_config_path (str)    : router.toml
+        models_dir (str | None)     : the model files' directory (default: MODELS_DIR, else models/ beside router.toml)
         spawner (Spawner)           : the process factory (tests inject a fake one)
         transport                   : the httpx transport to reach children (tests inject one)
     """
 
-    def __init__(self, router_config_path: str, llama_presets_path: str, *,
+    def __init__(self, router_config_path: str, models_dir: str | None = None, *,
                  spawner: Spawner = asyncio_spawner, transport: httpx.AsyncBaseTransport | None = None):
-        self.llama_presets_path = llama_presets_path
-        # One validated, frozen view of config.json + models.json + the presets
-        # INI; a bad or unknown key raises config.ConfigError here, at startup.
-        self.loaded: LoadedConfig = load_config(router_config_path, llama_presets_path)
-        self.config: RouterConfig = self.loaded.router
+        # One validated, frozen view of router.toml + models/*.toml; a bad or
+        # unknown key raises config.ConfigError here, at startup.
+        self.config: LoadedConfig = load_config(router_config_path, models_dir)
         settings = self.config.router
         self.MAX_MODELS_PER_GPU = settings.MAX_MODELS_PER_GPU
         self.EVICTION_POLICY = settings.EVICTION_POLICY
         self.STRICT_OPENAI_MODELS = settings.STRICT_OPENAI_MODELS
-        # models.json (reasoning_effort, pricing, ...) as the dicts the report builders take.
-        self.models_config: dict[str, Any] = self.loaded.models_dict()
-        if self.loaded.models_path:
-            print(f"[ROUTER] loaded {self.loaded.models_path} ({len(self.models_config)} models)", flush=True)
+        # Each model's [openai] table (reasoning_effort, pricing, ...) as the dicts the report builders take.
+        self.models_config: dict[str, Any] = self.config.models_dict()
+        print(f"[ROUTER] loaded {router_config_path} and {len(self.config.models)} model(s) from "
+              f"{self.config.models_dir}: {list(self.config.models)}", flush=True)
 
         # Each model is pinned to a set of GPU ids, so residency and eviction are per GPU;
-        # the Vulkan map is validated here, at startup.
+        # each engine's Vulkan map is validated here, at startup.
         self.placement = Placement.from_config(self.config, detect_num_gpus(self.config))
-        self.scheduler = Scheduler(self.config, llama_presets_path, self.placement,
+        self.scheduler = Scheduler(self.config, self.placement,
                                    spawner=spawner, transport=transport,
                                    record_history=self.record_history,
                                    record_load=self.record_load,
@@ -89,6 +88,7 @@ class LLMRouter:
         self.started_at: float = time.time() # one timestamp behind /v1/models "created" and /api/tags "modified_at"
         self._history_db_path = HISTORY_DB_PATH
         self._history_db_ready = False
+        self._meta = MetaCache()
 
     # Views the API reads
 
@@ -115,9 +115,8 @@ class LLMRouter:
         return self.scheduler.state.instances()
 
     def has_children(self) -> bool:
-        """True while any replica or the idle supervisor is tracked (whatever the lifecycle status)."""
-        state = self.scheduler.state
-        return bool(state.replicas) or state.idle is not None
+        """True while any replica is tracked (whatever the lifecycle status)."""
+        return bool(self.scheduler.state.replicas)
 
     def model_ports(self, model_id: str) -> list[int]:
         """The sorted live ports currently serving model_id."""
@@ -135,7 +134,7 @@ class LLMRouter:
         return self.scheduler.overall_status()
 
     def inspect(self) -> dict[str, Any]:
-        """The scheduler's state as plain data (locks, replicas, idle supervisor, queue)."""
+        """The scheduler's state as plain data (locks, replicas, queue)."""
         return self.scheduler.inspect()
 
     # Lifecycle
@@ -165,7 +164,7 @@ class LLMRouter:
         Makes model_id resident, evicting per-GPU overflow and spawning replicas
 
         Raises:
-            ValueError: If model_id is not in the configured LLM list
+            ValueError: If model_id is not a configured model
             RuntimeError: If no replica could be started for the model
         """
         return await self.scheduler.load_model(model_id)
@@ -293,7 +292,7 @@ class LLMRouter:
             tuple[int, int]: (resident_bytes, total_bytes)
         """
         try:
-            resident, total, _missing = resident_bytes(model_files(model_id, self.loaded))
+            resident, total, _missing = resident_bytes(model_files(model_id, self.config))
             return int(resident), int(total)
         except Exception as exc:
             print(f"[ROUTER] could not read page-cache residency for {model_id}: {exc}", flush=True)
@@ -422,75 +421,63 @@ class LLMRouter:
 
     async def _log_vulkan_devices(self):
         """
-        Logs the Vulkan devices llama-server sees and where the map sends each GPU
+        Logs the Vulkan devices each mapped engine sees and where its map sends each GPU
 
         Best effort: a binary without --list-devices, or one that hangs, only
-        costs the log line. Runs only when VULKAN_DEVICES is set, since that is
-        when a wrong index silently moves a model onto another device.
+        costs the log line. Runs only for an engine with vulkan_devices, since
+        that is when a wrong index silently moves a model onto another device.
         """
-        vk_map = self.placement.vulkan_devices
-        if vk_map is None:
-            return
-        exe = self.config.llama_server_executable
-        names: dict[int, str] = {}
-        try:
-            env = dict(os.environ)
-            env.pop("GGML_VK_VISIBLE_DEVICES", None) # list every device, not a masked view
-            proc = await asyncio.create_subprocess_exec(
-                exe, "--list-devices",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env,
-            )
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
-            for line in out.decode(errors="replace").splitlines():
-                m = re.match(r"\s*Vulkan(\d+):\s*(.*)", line)
-                if m:
-                    names[int(m.group(1))] = m.group(2).strip()
-        except (OSError, asyncio.TimeoutError) as exc:
-            print(f"[ROUTER] could not list Vulkan devices with {exe!r}: {exc}", flush=True)
-        for vk, name in sorted(names.items()):
-            print(f"[ROUTER] Vulkan{vk}: {name}", flush=True)
-        for gpu, vk in enumerate(vk_map):
-            print(f"[ROUTER] GPU {gpu} -> Vulkan{vk} ({names.get(vk, 'not listed')})", flush=True)
+        for name, engine in self.config.engines.items():
+            if not isinstance(engine, LlamaCppEngine) or engine.vulkan_devices is None:
+                continue
+            exe = engine.binary
+            names: dict[int, str] = {}
+            try:
+                env = dict(os.environ)
+                env.pop("GGML_VK_VISIBLE_DEVICES", None) # list every device, not a masked view
+                proc = await asyncio.create_subprocess_exec(
+                    exe, "--list-devices",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env,
+                )
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+                for line in out.decode(errors="replace").splitlines():
+                    m = re.match(r"\s*Vulkan(\d+):\s*(.*)", line)
+                    if m:
+                        names[int(m.group(1))] = m.group(2).strip()
+            except (OSError, asyncio.TimeoutError) as exc:
+                print(f"[ROUTER] could not list Vulkan devices with {exe!r}: {exc}", flush=True)
+            for vk, label in sorted(names.items()):
+                print(f"[ROUTER] engine {name}: Vulkan{vk}: {label}", flush=True)
+            for gpu, vk in enumerate(engine.vulkan_devices):
+                print(f"[ROUTER] engine {name}: GPU {gpu} -> Vulkan{vk} ({names.get(vk, 'not listed')})", flush=True)
 
     def model_context_windows(self) -> dict[str, int]:
         """
         Returns the effective per-request context window for each configured model
 
-        llama.cpp splits the total KV context "-c" evenly across the "--parallel"
-        slots, so a single request sees floor(ctx / parallel) tokens. The presets
-        INI is read once by config.load_presets (per-model section over "[*]",
-        either key spelling); models with no ctx-size are omitted.
+        The preset's kv-unified-per-slot when set, else llama.cpp's even split
+        of the total KV context "-c" across the "--parallel" slots, read from
+        the engine defaults merged under the model's [args]; models with neither
+        are omitted. The [openai] context_length is the report's, not this.
 
         Returns:
             A dict mapping model id to its effective per-slot context in tokens
         """
         return {
-            mid: facts.context_window
-            for mid, facts in self.loaded.presets.items()
-            if facts.context_window is not None
+            mid: m.facts.context_window
+            for mid, m in self.config.models.items()
+            if m.facts.context_window is not None
         }
 
     async def models_report(self) -> dict[str, Any]:
         """
-        Builds the /v1/models listing, proxying a live llama.cpp server when possible
+        Builds the /v1/models listing from config and the weights' GGUF headers
 
-        A real replica is preferred (it also carries rich per-model meta), else
-        the idle metadata supervisor; the three report paths (addon, filter,
-        synthesize) are one builder in api_addon.build_models_report.
+        One path for every model, loaded or not: no process is proxied. The
+        headers are read once per file version, off the event loop.
 
         Returns:
             An OpenAI-style {"object": "list", "data": [...]} dict
         """
-        port = self.scheduler.state.proxy_port()
-        upstream: dict[str, Any] | None = None
-        if port is not None:
-            try:
-                async with self.scheduler.client() as client:
-                    resp = await client.get(f"http://127.0.0.1:{port}/v1/models", timeout=5.0)
-                if resp.status_code == 200:
-                    upstream = resp.json()
-            except (httpx.HTTPError, ValueError) as exc:
-                print(f"[ROUTER] models_report proxy from port {port} failed: {exc}; synthesizing", flush=True)
-        return build_models_report(upstream, self.models_config,
-                                   list(self.config.LLM),
-                                   self.model_context_windows(), int(self.started_at))
+        files = await asyncio.to_thread(lambda: {mid: self._meta.read(m) for mid, m in self.config.models.items()})
+        return build_models_report(self.config.models, files, int(self.started_at))
