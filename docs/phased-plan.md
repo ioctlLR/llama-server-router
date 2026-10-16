@@ -5,8 +5,9 @@ Status: P0, P1 and P2 done and merged into `amd-monitoring-param-tags`
 P3 + P3.5 next (`p3-local-build.md`); P3-0 to P3-3 done, on what is now the
 integration branch (see Sequencing, Branching). Decided 2026-10-16: P2.5 (one model,
 one file) and P2.6 (config hot reload) come before P3-4. P2.5 merged 2026-10-16
-(`40325e7`), not deployed: `/opt` needs its configs converted first. P2.7
-(model leases, external-subagents' contract) follows P2.6. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+(`40325e7`), not deployed: `/opt` needs its configs converted first. P2.6
+merged 2026-10-16 (`55828f2`), not deployed. P2.7 (model leases,
+external-subagents' contract) is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
@@ -546,7 +547,17 @@ next tier up.
   so the signal reaches the router. uvicorn captures only SIGINT/SIGTERM
   (`HANDLED_SIGNALS`), so SIGHUP is free for `loop.add_signal_handler` in
   `main.py`; a reload failure from the signal is logged, since there is no
-  caller to answer.
+  caller to answer. **Built (merged `55828f2`):** SIGHUP reloads only when
+  stdin is not a terminal. A router started from a terminal tab (as `/opt`'s is)
+  treats SIGHUP as the tab's hangup and shuts down like SIGTERM, with stdout and
+  stderr pointed at `/dev/null` first so the kills complete after `tee` is gone.
+- **A failed reload rolls back** (decided 2026-10-16, after review): if an
+  affected model that was loaded fails to come back, its new config is the
+  likeliest cause, so the previous config and placement are swapped back and
+  those models reloaded on them. The answer is 422 `reload_failed`, carrying the
+  worker's error line. A reload therefore applies fully or leaves the running
+  config, as every other refusal does. Only affected models that were loaded
+  are tested this way.
 - **Affected models are unloaded, the rest stay loaded.** A model is affected
   when anything that shapes its spawn changed: its own file outside `[openai]`,
   its engine's entry (`binary`, `defaults`, `vulkan_devices`, `env`: one engine
