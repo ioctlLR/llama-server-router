@@ -5,7 +5,8 @@ Status: P0, P1 and P2 done and merged into `amd-monitoring-param-tags`
 P3 + P3.5 next (`p3-local-build.md`); P3-0 to P3-3 done, on what is now the
 integration branch (see Sequencing, Branching). Decided 2026-10-16: P2.5 (one model,
 one file) and P2.6 (config hot reload) come before P3-4. P2.5 merged 2026-10-16
-(`40325e7`), not deployed: `/opt` needs its configs converted first. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+(`40325e7`), not deployed: `/opt` needs its configs converted first. P2.7
+(model leases, external-subagents' contract) follows P2.6. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
@@ -584,6 +585,77 @@ next tier up.
 - A contract test shows an engine `env` key reaching the replica's environment,
   the router's mask winning, and a mask key in `env` refused at load.
 
+## P2.7 — Model leases (placed 2026-10-16)
+
+The contract is external-subagents' `docs/router-lease-api.md`
+(`~/src/external-subagents`); its v0.1 is built and waits on this. A lease on M
+keeps M resident (no eviction, no load that would evict it) for a renewable
+TTL; leases on one model are shared; two leases conflict when loading one
+would evict the other. Endpoints `POST/GET/DELETE /router/leases[/{id}]`,
+`POST …/renew` (returns `wanted_by`), a long-poll `GET …/{id}?wait=`, implicit
+renewal by an `X-Router-Lease` header, and per-model `inflight` / `slots` /
+`queued` / `idle_s` / `leases` plus a top-level `lease_queue` on `/router`.
+
+**Why here.** It is a scheduling-semantics change on top of P2's scheduler and
+P2.5's typed config. It must interlock with P2.6's reload (below), and P4's
+byte planner must take leases as an input rather than have them retrofitted.
+P3-4 onward is advisory and does not touch it. If external-subagents is more
+pressing than reload, P2.7 can go before P2.6; then P2.6 writes the revoke rule
+from the start.
+
+**The router's decisions** (the contract leaves them open):
+
+- **Pinned set.** Live granted leases are a pinned set passed into
+  `_plan_evictions`. A conflict means the plan would evict a pinned model, so
+  there is one conflict rule, and P4's planner inherits it as an input.
+- **Non-holder requests.** A request whose model's load would evict a leased
+  model fails with 409 `model_leased` (OpenAI-shaped body, the contract's
+  `conflicts` list) when the scheduler would plan that load. That is not at
+  admission, since residency can change while the request queues. Failing it
+  means it never becomes the queue head that holds everything else under
+  `QUEUE_HEAD_GRACE = 0`. No `X-Router-On-Lease: wait` in v1; added if a
+  client asks.
+- **Force-load.** `QUEUE_FORCE_LOAD_TIMEOUT` never evicts a pinned model; the
+  starving request gets the 409 instead.
+- **Explicit operations.** `/models/load` of a conflicting model and
+  `/models/unload` of a leased one answer 409. With `force: true` they revoke
+  the conflicting leases (state `revoked`, seen by the holder's long-poll or
+  renew).
+- **P2.6 reload** of an affected leased model revokes its leases, like
+  `force`: a config change is the operator's. Waiting instead could block a
+  reload forever, since leases renew.
+- **Grant with `load`** is `_submit(_load(m, "lease"))`, recorded in
+  `/router/loads` with trigger `lease`.
+- **Lease queue.** FIFO. A queued lease is granted once nothing granted
+  conflicts with it. One that is neither polled nor renewed within its TTL is
+  dropped. Expiry is a task of the owner group, so `stop()` ends it.
+- **Clock seam.** The scheduler reads `time.time()` directly (about 12 call
+  sites). Leases need an injectable clock, used by `tests/core/inproc.py`,
+  before TTLs can be tested without sleeping.
+- **`/router` additions** come from one per-model snapshot (`slots` from
+  `facts.parallel`, or the Strata JSON's `parallel`). That snapshot also serves
+  the open `GET /status` question below, so the two are built once. Leases are
+  in memory only: after a restart, renew answers 404.
+- **This box.** With one card and `MAX_MODELS_PER_GPU = 1`, a granted lease on
+  any model makes every other model a 409 for every client, interactive ones
+  included, until it is released or expires. That is the contract's intent;
+  `wanted_by` and the TTL are what bound it.
+
+**Decided (2026-10-16): the router stays TCP only.** The contract mentions a
+Unix socket listener because fleetd's sandbox design assumed one. The
+external-subagents MCP already proxies sandboxed agents through its own socket,
+so fleetd is not expected to need one.
+
+**Exit criteria**
+
+- The Hypothesis machine gains acquire / renew / release / expire / queue
+  rules, and checks after every step: no leased model is evicted; no two
+  granted leases conflict; an expired lease is not honored; a queued lease is
+  granted once nothing conflicts with it.
+- Contract tests: 200 / 202 / 409 grant shapes; the long-poll returns on a
+  state change; header renewal; a non-holder's 409 with `conflicts`;
+  `force` revokes; ids redacted in the listing.
+
 ## P3 — Footprint, advisory only
 
 Nothing in this phase changes a decision. Its whole job is to be wrong
@@ -737,7 +809,9 @@ recorded.
 
 **Scope**
 
-- `_plan_evictions()` (`src/router.py:533`) takes bytes, not counts.
+- `_plan_evictions()` (`src/router.py:533`) takes bytes, not counts, and keeps
+  P2.7's pinned set (leased models) as a hard input: a plan that needs to evict
+  one is a lease conflict, not a choice.
 - Reuse value (recency-decayed frequency) ranks victims; reload cost breaks ties
   and sets escalation order; escalation into hot models is an explicit tier with
   a stated reason.
@@ -883,6 +957,7 @@ being empty.
 | P2 state collapse | high (rewrites the scheduler core) | makes P4 safe to write | P4, P5 |
 | P2.5 one model, one file | mid (config format, idle supervisor removed) | one place per model; metadata for every model | P2.6, P3-4 |
 | P2.6 config hot reload | mid (an owner op over live replicas) | config edits without a restart | — |
+| P2.7 model leases | mid (new scheduling constraint, clock seam) | external-subagents and fleetd can hold a model | P4 (planner input) |
 | P3 footprint, advisory | low | earns the confidence P4 needs | P4 |
 | P3.5 reload cost | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | high | the actual feature | P5 |
@@ -1002,6 +1077,8 @@ Still open:
   or takes `?model=`. Register it before the catch-all, off the RWLock (it is
   a read of scheduler state, like `/instance`, and must not become a reader).
   Strata's alias now matches the router id by config; no runtime translation.
+  P2.7's per-model snapshot (`inflight`, `queued`, `idle_s`) is the scheduler
+  half of this; build `/status` on it.
 
 Deferred by decision:
 
