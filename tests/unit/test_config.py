@@ -243,3 +243,12 @@ def test_strata_json_must_serve_the_model_id(tmp_path: Path) -> None:
         load_config(write(tmp_path, models={"Flash": {"engine": "strata", "config": str(cfg)}}))
     with pytest.raises(ConfigError, match="cannot be read as JSON"):
         load_config(write(tmp_path, models={"Flash": {"engine": "strata", "config": str(tmp_path / "absent.json")}}))
+
+
+@pytest.mark.parametrize("stem", ["Qwen:Q4_K_M", "a]b", "a#b", "a b"])
+def test_model_id_outside_the_safe_pattern_is_refused(tmp_path: Path, stem: str) -> None:
+    """The id becomes a preset section name: ':' gets canonicalised by llama.cpp, ']' and '#' break the line"""
+    write(tmp_path, models={stem: MODEL})
+    with pytest.raises(ConfigError, match="may hold only letters, digits") as err:
+        load_config(str(tmp_path / "router.toml"))
+    assert stem in str(err.value)

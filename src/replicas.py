@@ -137,8 +137,8 @@ class Placement:
     """
     num_gpus: int
     model_gpus: dict[str, tuple[int, ...]]
-    # model -> its engine's router GPU i -> Vulkan index map; None leaves GGML_VK_VISIBLE_DEVICES inherited
-    model_vulkan: dict[str, tuple[int, ...] | None] = field(default_factory=dict)
+    # the configured models; a model's Vulkan map is read through its engine_cfg, never copied
+    models: dict[str, ModelCfg] = field(default_factory=dict)
 
     @classmethod
     def from_config(cls, config: LoadedConfig, num_gpus: int) -> Placement:
@@ -149,17 +149,14 @@ class Placement:
             ConfigError: If an engine's vulkan_devices has no entry for a GPU one of its models is pinned to
         """
         model_gpus = {mid: resolve_gpus(mid, mcfg.gpus, num_gpus) for mid, mcfg in config.models.items()}
-        model_vulkan: dict[str, tuple[int, ...] | None] = {}
         for mid, mcfg in config.models.items():
-            engine = mcfg.engine_cfg
-            raw = engine.vulkan_devices if isinstance(engine, LlamaCppEngine) else None
+            raw = _vulkan_devices(mcfg)
             if raw is not None:
                 missing = [g for g in model_gpus[mid] if g >= len(raw)]
                 if missing:
                     raise ConfigError(f"{config.router_path}: engines.{mcfg.engine}.vulkan_devices {raw!r} "
                                       f"has no entry for GPU(s) {missing} pinned by {mcfg.path}")
-            model_vulkan[mid] = tuple(raw) if raw is not None else None
-        return cls(num_gpus=num_gpus, model_gpus=model_gpus, model_vulkan=model_vulkan)
+        return cls(num_gpus=num_gpus, model_gpus=model_gpus, models=dict(config.models))
 
     def gpus_of(self, model_id: str | None) -> tuple[int, ...]:
         """A model's pins; an unknown or absent model touches GPU 0 only (as the old accounting did)."""
@@ -176,7 +173,8 @@ class Placement:
 
     def vulkan_mask(self, model_id: str) -> str | None:
         """GGML_VK_VISIBLE_DEVICES for the model's GPUs, or None when its engine has no map."""
-        vk = self.model_vulkan.get(model_id)
+        cfg = self.models.get(model_id)
+        vk = _vulkan_devices(cfg) if cfg is not None else None
         if vk is None:
             return None
         return ",".join(str(vk[g]) for g in self.gpus_of(model_id))
@@ -198,6 +196,12 @@ class Placement:
         if vk is not None:
             env["GGML_VK_VISIBLE_DEVICES"] = vk
         return env
+
+
+def _vulkan_devices(cfg: ModelCfg) -> list[int] | None:
+    """A model's engine's router GPU i -> Vulkan index map; None leaves GGML_VK_VISIBLE_DEVICES inherited."""
+    engine = cfg.engine_cfg
+    return engine.vulkan_devices if isinstance(engine, LlamaCppEngine) else None
 
 
 def preset_ini(cfg: ModelCfg) -> str:

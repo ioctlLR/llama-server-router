@@ -200,6 +200,9 @@ _SPELLING = {spelling: name for name, spellings in PRESET_KEYS.items() for spell
 # llama.cpp's preset grammar (common/preset.cpp): ident ::= [a-zA-Z_] [a-zA-Z0-9_.-]*, and any
 # ';' or '#' in a value starts a comment, so neither can be written into the generated INI.
 _INI_KEY = re.compile(r"[a-zA-Z_][a-zA-Z0-9_.-]*")
+# A model id (the file stem) is the preset's section name and the name POSTed to /models/load:
+# llama.cpp canonicalises a ':tag' in a section name, and ']' or '#' break the section line.
+_MODEL_ID = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 @dataclass(frozen=True)
@@ -471,6 +474,8 @@ def _load_model(path: Path, engines: dict[str, LlamaCppEngine | StrataEngine]) -
         ConfigError: If the file is malformed, names an unknown engine, or mixes the engines' keys
     """
     mid, where = path.stem, str(path)
+    if not _MODEL_ID.fullmatch(mid):
+        raise ConfigError(f"{where}: model id {mid!r} (the file name) may hold only letters, digits, '_', '.' and '-'")
     try:
         mf = ModelFile.model_validate(_read_toml(where))
     except ValidationError as exc:
