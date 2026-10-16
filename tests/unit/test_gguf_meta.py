@@ -1452,13 +1452,14 @@ def test_a_directory_is_not_a_gguf_file(gm, tmp_path: Path):
 # ---------------------------------------------------------------------------
 # the real files on this box (skipped where absent; header reads only, no GPU)
 # ---------------------------------------------------------------------------
-# Expected values: llama.cpp's own gguf-py (which knows type 42) over the same
-# files, 2026-10-10. Its per-tensor n_bytes excludes padding, so the gap rule's
-# totals may exceed them by < 32 bytes per tensor.
+# Expected values: llama.cpp's own gguf-py (../llama.cpp/gguf-py at 2f729cfa4, which
+# knows type 42; header reads only) over the same files, 2026-10-16: the quants the
+# deployed router serves. Its per-tensor n_bytes excludes padding, so the gap rule's
+# totals may exceed them by < 32 bytes per tensor; n_params is its n_elements summed.
 
 MODELS = Path("/srv/ai/models")
-DENSE_27B = MODELS / "ukisai/Swift-1.5-Qwen3.8-27B-GSQ-RCO-GGUF/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"
-MOE_35B = MODELS / "peculiar-ragdoll/Nail-Qwen3.6-35B-A3B-GGUF-MTP/Nail-Qwen3.6-35B-A3B-MTP-UD-Q4_K_S.gguf"
+DENSE_27B = MODELS / "ukisai/Swift-1.5-Qwen3.8-27B-GGUF/Swift-1.5-Qwen3.8-27B-Q5_K_M.gguf"
+MOE_35B = MODELS / "unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf"
 FLASH = MODELS / ("ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF/"
                   "Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf")
 
@@ -1480,7 +1481,10 @@ def test_real_27b(gm):
     assert len(meta.tensor_bytes) == 866
     cat = meta.tensor_bytes_by_category
     assert cat["expert"] == 0
-    assert close(cat["nextn"], 348469248, 866) and close(cat["dense"], 11760551936, 866)
+    assert close(cat["nextn"], 238983168, 866) and close(cat["dense"], 20673898496, 866)
+    # the model-level facts /v1/models reports (P2.5)
+    assert (meta.file_type, meta.tokenizer_model, meta.n_tokens) == (17, "gpt2", 248320)
+    assert (meta.context_length, meta.embedding_length, meta.n_params) == (262144, 5120, 27320697856)
 
 
 @pytest.mark.skipif(not DENSE_27B.exists(), reason="27B GGUF not on this box")
@@ -1516,6 +1520,7 @@ def test_real_27b_keeps_every_arch_key_the_published_reader_has(gm):
 def test_real_35b_a3b(gm):
     meta = gm.read_gguf_meta(MOE_35B)
     assert meta.architecture == "qwen35moe" and meta.n_layer == 41
+    assert meta.n_head_kv == 2 and meta.key_length == 256 and meta.nextn_predict_layers == 1
     assert meta.recurrent_layers is None and meta.full_attention_interval == 4
     assert meta.layer_kinds[40] == "attention"   # the MTP block the interval would call recurrent
     assert meta.layer_kinds.count("attention") == 11
@@ -1523,6 +1528,9 @@ def test_real_35b_a3b(gm):
     cat = meta.tensor_bytes_by_category
     assert close(cat["expert"], 18327011328, 753) and close(cat["nextn"], 495302656, 753)
     assert close(cat["dense"], 2555013632, 753)
+    assert len(meta.tensor_bytes) == 753 and meta.layer_kinds.count("recurrent") == 30
+    assert (meta.file_type, meta.tokenizer_model, meta.n_tokens) == (14, "gpt2", 248320)
+    assert (meta.context_length, meta.embedding_length, meta.n_params) == (262144, 2048, 35505251456)
 
 
 @pytest.mark.skipif(not FLASH.exists(), reason="Flash-Next GGUF not on this box")
@@ -1537,6 +1545,10 @@ def test_real_flash_next_split_with_an_unknown_quant_type(gm):
     cat = meta.tensor_bytes_by_category
     assert cat["nextn"] == 0
     assert close(cat["expert"], 50292326400, 1224) and close(cat["dense"], 33440386560, 1224)
+    assert meta.expert_count == 512 and meta.expert_used_count == 10
+    # the model-level facts, over both shards (n_params sums every tensor of every shard)
+    assert (meta.file_type, meta.tokenizer_model, meta.n_tokens) == (26, "gpt2", 248320)
+    assert (meta.context_length, meta.embedding_length, meta.n_params) == (262144, 2560, 176943899520)
 
 
 @pytest.mark.skipif(not FLASH.exists(), reason="Flash-Next split GGUF not on this box")
