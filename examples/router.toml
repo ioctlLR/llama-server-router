@@ -1,7 +1,9 @@
 # The router's settings and its engines. Each model lives in its own file,
 # models/<id>.toml (the id is the file stem), beside this one unless MODELS_DIR
 # says otherwise. An unknown key here or in a model file stops startup, naming
-# the key and the file.
+# the key and the file. POST /router/reload or SIGHUP re-reads both and unloads
+# only the models whose spawn changed; api_port, llm_base_port and NUM_GPUS need
+# a restart.
 
 [router]
 api_port = 11434
@@ -71,16 +73,29 @@ ctv = "q4_0"
 # (Advanced: you may still add tensor-split style keys that refer to the
 # process-local 0-based device ids.)
 
+# env: set on every process spawned for this engine, over the router's own
+# environment, for settings with no command-line flag. The router's per-replica
+# masks win: CUDA_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES (and
+# GGML_VK_VISIBLE_DEVICES when vulkan_devices is set) here are a config error.
+# [engines.vulkan.env]
+# GGML_VK_DISABLE_INTEGER_DOT_PRODUCT = "1"
+
 # A second build for models that run better on it, e.g. ROCm for a MoE:
 # [engines.rocm]
 # type = "llama.cpp"
 # binary = "/opt/llama/rocm/bin/llama-server"
 # [engines.rocm.defaults]
 # jinja = true
+# [engines.rocm.env]
+# ROCR_VISIBLE_DEVICES = "0"   # instead of requiring it in /etc/environment
 
 # Strata runs serve/server.py under the venv's python (server defaults to
 # <venv>/../serve/server.py). Its models name their engine JSON with config.
 # [engines.strata]
 # type = "strata"
 # venv = "/opt/strata/.venv"
+# Its env reaches serve/server.py and through it the engine child (the JSON's
+# own env stays the engine's).
+# [engines.strata.env]
+# EXAMPLE_VAR = "1"
 
