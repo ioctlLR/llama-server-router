@@ -1126,10 +1126,61 @@ Still open:
   Strata's alias now matches the router id by config; no runtime translation.
   P2.7's per-model snapshot (`inflight`, `queued`, `idle_s`) is the scheduler
   half of this; build `/status` on it.
+- **The 27B advertises twice the context a request can use** (found
+  2026-10-16, not acted on; a config question for Andrew).
+  `/opt/.../configs/models/Qwen3.8-27B.toml` has `[args] c = 100000`,
+  `np = 2` and no `kv-unified`. llama.cpp enables a unified KV only when the
+  slot count is auto (`common/arg.cpp`, `--kv-unified`), so each slot gets
+  50000. But `[openai].context_length = 100000`, which `/v1/models` reports
+  (and mirrors into `max_model_len` and `meta.n_ctx`), so a client that fills
+  to the advertised window overruns its slot. Fix it one of two ways:
+  `context_length = 50000`, or `kv-unified = true` with
+  `kv-unified-per-slot = 100000` and a `c` that holds two of them (Coder-Next
+  is set up that way). Either way it is a file edit and a `POST
+  /router/reload`.
+- **Swap time is partly poll quantization** (measured 2026-10-16 from 100
+  rows of `/router/loads`, not acted on). Every llama.cpp load's `spawn_s` is
+  1.01 s, which is `HEALTH_CHECK_INTERVAL` (1.0): the first `/health` probe
+  misses and the second hits, so the supervisor's real start is well under a
+  second. `load_s` lands at whole seconds plus ~0.05, which is
+  `LOAD_POLL_INTERVAL` (1.0). Lowering both (e.g. 0.1-0.25 s) should take up
+  to ~1.5 s off each 5-19 s swap at the cost of more polling; worth a
+  measured try on the box.
+- **A newer llama.cpp may already work under the router** (2026-10-16). `/opt`
+  stayed on build 11399 because a newer Vulkan build needs
+  `GGML_VK_VISIBLE_DEVICES` to hide the iGPU. The router already sets that
+  variable on every replica of an engine with `vulkan_devices`. Andrew's tests
+  of the newer build ran without the router, so the regression may never show
+  under it. To test: add the newer binary as a second engine (e.g.
+  `[engines.llama-vulkan-next]`, `vulkan_devices = [1]`) and point one model
+  file at it; rolling back is a one-line `engine =` edit and a reload. Its
+  `--list-devices` startup log is deliberately unmasked and will list the iGPU.
+- **Not yet seen on real engines** (2026-10-16 deploy):
+  - SIGHUP as reload under systemd: no unit exists yet, and `/opt` runs from a
+    terminal, where SIGHUP shuts down.
+  - An engine `env` on a real llama-server.
+  - A reload rolled back by a real load failure.
+  - Whether each model's chat template does something sensible with the
+    `reasoning_effort` P2.6a now fills in: `xhigh` on the 27B and
+    Flash-Next, `high` on the 35B. Requests without an effort used to get the
+    template's own default.
 
 Deferred by decision:
 
 - `--tensor-split` is out of scope for v1 — explicit config field, not solver
   output.
 - `mlock` / `vmtouch` protection for the n-gram table.
+- **Unload/load inside a running llama-server instead of a new process**
+  (dropped 2026-10-16, "not worth it"). A swap would keep the supervisor
+  process and call its `/models/unload` + `/models/load`. llama.cpp loads each
+  model in a worker subprocess anyway, so `load_s` would not change; the most
+  it could save is the supervisor start (well under a second; the 1.01 s
+  measured is poll quantization, above) and the 0.4-0.9 s kill. It would also
+  break the one-model-per-replica identity the P2 invariants rest on.
+- **Generating the engines' files from `config.json`** (dropped 2026-10-16),
+  superseded by P2.5's one file per model. Strata's JSON stays the engine's,
+  by reference, until P5 needs a derived copy for the reservation.
+- **A session-level reasoning effort** (e.g. carried by a P2.7 lease) (dropped
+  2026-10-16). The OpenAI shape is per request, so a client that wants an
+  effort sends it every time.
 
