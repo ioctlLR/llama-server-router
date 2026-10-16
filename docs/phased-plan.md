@@ -2,8 +2,9 @@
 
 Status: P0, P1 and P2 done and merged into `amd-monitoring-param-tags`
 (2026-10-08), deployed to `/opt` and soak-exercised (see "Rollout from P2").
-P3 + P3.5 next, built by the local models on `p3-footprint`
-(`p3-local-build.md`). Design rationale for the scheduling half is in `scheduler-budgets.md`;
+P3 + P3.5 next (`p3-local-build.md`); P3-0 to P3-3 done, on what is now the
+integration branch (see Sequencing, Branching). Decided 2026-10-16: P2.5 (one model,
+one file) and P2.6 (config hot reload) come before P3-4. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
@@ -426,6 +427,146 @@ Pure refactor. No scheduling decision changes.
 - The re-derive-and-retry loop in `load_model()` (`src/router.py:1091-1099`)
   becomes a plan precondition check, not a `while True`.
 
+## P2.5 — One model, one file (decided 2026-10-16)
+
+Comes before P3-4 (the estimator reads preset facts, so it is written once
+against the new loader instead of ported), then P2.6, then P3-4 onward.
+
+**Why.** A model's details live in up to four files: its `LLM` entry in
+`config.json`, its `models.json` row, its `presets.ini` section and, for
+Strata, the engine JSON. They drift: on 2026-10-16 the live router served the
+27B at `context_length` 200000 while `/opt`'s `models.json` said 100000 (the
+file was edited after startup, and nothing reloads it), and the 35B-A3B at
+200000 against the file's 50000.
+
+**Layout**
+
+- `router.toml`: the `[router]` settings and `[engines.<name>]`, an object keyed
+  by engine name. A `llama.cpp` engine has `binary`, `defaults` (what `[*]` was)
+  and, for a Vulkan build, `vulkan_devices` (moved off `ROUTER.VULKAN_DEVICES`:
+  the map belongs to the engine, and a ROCm engine on the same box has none). A
+  `strata` engine has `venv` (and optional `server`).
+- `models/<id>.toml`, the id being the file stem: `engine`, `gpus`, `instances`,
+  then `[args]` (llama.cpp preset keys, passed through as the INI passes them
+  today) and `[openai]` (today's `models.json` row, the same typed model). A
+  Strata model has `config = "<path to its engine JSON>"` in place of `[args]`.
+- TOML, not JSON: the presets carry tuning notes that must survive beside their
+  values, and `tomllib` is in the standard library (read-only is all the router
+  needs). `extra="forbid"` everywhere except `[args]`, which is typed only for
+  the keys the router reads (`model`, `c`/`ctx-size`, `np`/`parallel`,
+  `cram`/`cache-ram`, `ctk`/`ctv`, `mmproj`, and `kv-unified-per-slot`, which the
+  `c / np` context rule does not understand today).
+- Env: `ROUTER_CONFIG_PATH` names `router.toml`; `MODELS_DIR` defaults to
+  `models/` beside it. `LLAMA_PRESETS_PATH` and `MODELS_CONFIG_PATH` go.
+
+**Why the router's files and not the engines'.** Discovering models from each
+engine's own files would put `gpus`, `instances` and pricing into them, and
+llama-server rejects them: under `--models-preset` an unknown key is fatal
+(`common/preset.cpp:330`, "option '%s' not recognized in preset"; the
+ignore-unknown flag is set only for the user-level config file, `arg.cpp:755`).
+The INI is flat besides, and `pricing` / `reasoning_effort` are not.
+
+**What llama-server gets.** Each replica is spawned with a generated INI holding
+one section: the engine's `defaults` merged under the model's `[args]`. It is
+written to a temp directory per router process, removed at exit (no new knob).
+A replica that knows only its own model cannot be made to load another by a
+`?model=` probe, whatever the autoload flag says. The fake server reads
+`fake-fail` / `fake-stream-s` from the preset it is given, so passing `[args]`
+through unchanged is what keeps the contract tier working.
+
+**Strata: by reference, not generated.** `strata_command` already overrides
+`--host`, `--port` and `--gpu` on the command line, so the JSON's `port` and
+`gpu` are dead keys and the file works as it is. Strata has no flag for the
+model name, so the loader checks the JSON's `model_name` equals the model id
+(`ConfigError` otherwise), and reads `log` (for P3-5) and the `--native` GGUF
+path (for metadata, below) out of it. Generation starts in P5, where the
+router's reservation has to replace the `--vram-reserve-mib` hardcoded in the
+JSON's `args`: a derived copy, base file plus that one overlay.
+
+**The idle metadata supervisor goes.** `/v1/models` metadata comes from the
+files instead of a `llama-server` with nothing loaded. Today only the loaded
+model gets llama.cpp's rich `meta` (`vocab_type`, `n_vocab`, `n_ctx_train`,
+`n_embd`, `n_params`, `size`, `ftype`); every other row carries `n_ctx` alone.
+From the GGUF header (P3-3's reader) every model gets them all the time,
+Strata's included, via its `--native` file. The reader keeps `<arch>.*` raw
+today; it must also keep `general.file_type` and `tokenizer.ggml.model` and
+count `tokenizer.ggml.tokens`. Input modalities: an `mmproj` file's own header
+says vision or audio encoder (not hardcoded to image); Strata's `vision` key
+says image. Context: `[openai].context_length`, else `kv-unified-per-slot`, else
+`c / np`. The report stops proxying any process, live replicas included: one
+path. Removed with it: `IdleSupervisor`, `_reconcile_idle_supervisor`,
+`_idle_lock`, the reserved port `LLM-base-port - 1`, their stateful invariants,
+and the idle-env contract case. `test_models_report_paths.py`'s three paths
+collapse to one. Behavior change: a request naming no model while nothing is
+loaded answers "specify a model" instead of the supervisor's reply.
+
+**Old format dropped.** `scripts/convert-config.py` is a one-shot conversion of
+`config.json` + `models.json` + `presets.ini` into `router.toml` +
+`models/*.toml`, copying each INI section's comment lines across (best effort,
+checked by diff); Strata models reference their existing JSON. `run.sh`
+sets the new env vars. Merges of config changes from upstream `origin/main`
+get harder; accepted.
+
+**Docker and Nix packaging removed** (decided 2026-10-16): `docker/`,
+`docker-compose.yml`, `docker-compose.override.yml.example`, `flake.nix`,
+`flake.lock`, `module.nix`, `package.nix`, and their README / CLAUDE.md
+sections. Neither would match the new format, and neither is used: `/opt` runs
+from a git checkout with `run.sh`. `docker/requirements.txt` is the runtime
+dependency list, so it moves to a top-level `requirements.txt` (beside
+`tests/requirements.txt`) rather than going; `run_tests.sh` drops its
+`nix develop` re-exec and runs from the repo `.venv`. The "Nix is out of scope"
+decision and the Nix-only defect row become moot.
+
+**Who builds it** (2026-10-16): Qwen3.8-27B (Q5_K_M) is the workhorse
+implementer, tests and code. Qwen3.8-Flash-Next does scaffolding, research and
+extraction (good, but its quant is noisy, 6B active is light for real coding,
+and it has one KV slot). The rest is Haiku / Sonnet / Opus, each advised by the
+next tier up.
+
+**Exit criteria**
+
+- `/opt`'s configs convert, the converted set loads, each model's generated INI
+  gives llama-server the same effective options as its old section plus `[*]`,
+  and `/v1/models` matches today's apart from the listed changes (rich `meta`
+  for every row; the stale values above).
+- No model id appears in more than one file the router reads (a Strata JSON is
+  the engine's, named by reference).
+- With nothing loaded, no `llama-server` is running.
+
+## P2.6 — Config hot reload (decided 2026-10-16)
+
+**Scope**
+
+- `POST /router/reload` reads and validates every file first. A failure is a 4xx
+  carrying the `ConfigError` text, and the running config stays. **SIGHUP** runs
+  the same reload (decided 2026-10-16), so a systemd unit's
+  `ExecReload=/bin/kill -HUP $MAINPID` works; `run.sh` already `exec`s python,
+  so the signal reaches the router. uvicorn captures only SIGINT/SIGTERM
+  (`HANDLED_SIGNALS`), so SIGHUP is free for `loop.add_signal_handler` in
+  `main.py`; a reload failure from the signal is logged, since there is no
+  caller to answer.
+- **Affected models are unloaded, the rest stay loaded.** A model is affected
+  when anything that shapes its spawn changed: its own file outside `[openai]`,
+  its engine's entry (`binary`, `defaults`, `vulkan_devices`: one engine edit
+  affects every model on it), or, for Strata, the referenced JSON (hashed at
+  load, so an edit to that file counts). An `[openai]`-only change applies
+  without an unload.
+- `[router]` keys split into live tunables and restart-only ones (`api_port`,
+  the base port, `NUM_GPUS`); a reload that changes a restart-only key is refused,
+  naming it.
+- Order, as one owner operation through `_submit`: validate all, unload the
+  affected (the normal exclusive lease, waiting out in-flight work, not a kill),
+  swap the frozen config, reload the affected models still configured (trigger
+  `reload` in `/router/loads`). A removed model stays unloaded and its queued
+  requests fail as unknown; a new one loads on first request or `/models/load`.
+
+**Exit criteria**
+
+- Reload is a rule in the Hypothesis machine, with the invariant: every live
+  replica's command and mask match the current config.
+- An `[openai]`-only edit reloads with no load event; an edit to one model's
+  `[args]` unloads and reloads that model only; a bad file changes nothing.
+
 ## P3 — Footprint, advisory only
 
 Nothing in this phase changes a decision. Its whole job is to be wrong
@@ -672,6 +813,37 @@ everything downstream. This is the seam.
 - A replica reporting `vram.elastic: false` is never planned through `/v1/vram` —
   it is placed with a spawn-time reservation, or not at all.
 
+## Unplanned — Non-LLM engines as GPU tenants
+
+Added 2026-10-12 at the request of the fleet orchestrator
+(`~/src/cc-orchestrator-mod`, `TEMPLATES-2026-10-12.md` R21). Not scoped, not
+sequenced; this project decides both.
+
+**Need**
+
+- Image generation, text-to-speech and speech recognition served by the router,
+  so it stays the one owner of VRAM and swaps. The fleet's alternative (fleetd
+  unloading the router's model and running engines beside it) was rejected: a
+  request from outside the fleet could still trigger a load into the same VRAM.
+- Image generation loads in layers: a base checkpoint, stacked LoRAs with
+  strengths, VAE and sampler defaults (ComfyUI's model). The fleet will name an
+  image profile per request; changing the base checkpoint is a swap, changing
+  LoRAs should be cheap. Engine choice (ComfyUI, stable-diffusion.cpp, other) is
+  open.
+- The fleet's scheduler reads residency and swap state from the router, so the
+  new tenants should appear there (`/router`, and `/status` once it exists) like
+  llama.cpp models.
+
+**To settle when scoped**
+
+- This reverses the README's "only speaks `llama.cpp`, which is intentional";
+  whether that stance changes or the engines sit behind a separate supervisor
+  type with the router still owning placement.
+- Request shapes per engine (OpenAI-style `/v1/images`, `/v1/audio/speech`,
+  `/v1/audio/transcriptions`, or the engine's own API proxied).
+- Footprint and reload cost for each engine, the way P3 and P3.5 measure them
+  for llama.cpp and Strata, before P4's budget eviction can plan around them.
+
 ## Test strategy
 
 Three tiers, and the first two must run on a machine with no GPU and no weights.
@@ -692,6 +864,8 @@ being empty.
 | P0 specs + fake server | none | unblocks all testing | P1-P5 |
 | P1 config | low | kills the `cost`/`pricing` class | P4 |
 | P2 state collapse | high (rewrites the scheduler core) | makes P4 safe to write | P4, P5 |
+| P2.5 one model, one file | mid (config format, idle supervisor removed) | one place per model; metadata for every model | P2.6, P3-4 |
+| P2.6 config hot reload | mid (an owner op over live replicas) | config edits without a restart | — |
 | P3 footprint, advisory | low | earns the confidence P4 needs | P4 |
 | P3.5 reload cost | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | high | the actual feature | P5 |
@@ -708,9 +882,14 @@ acceptance test (the thrash case) and P5's measured reservations need the box an
 real weights. A session that reaches a hardware-only exit criterion stops there
 and reports what to run.
 
-**Branching.** One branch per phase, stacked: `p0-contract-tests` →
-`p1-typed-config` → `p2-state-collapse` → `p3-footprint` → … Each is reviewable
-on its own and carries its own exit criteria.
+**Branching.** P0 to P3-3 were one branch per phase, stacked:
+`p0-contract-tests` → `p1-typed-config` → `p2-state-collapse` →
+`p3-footprint`. From 2026-10-16 there is one integration branch,
+`amd-monitoring-param-tags` (what `/opt` tracks), fast-forwarded to
+`p3-footprint`'s tip (`81ad92b`); `p3-footprint` is retired. Each phase (P2.5,
+P2.6, then P3-4 onward) is a short branch cut from the integration branch and
+merged back with `--no-ff`, the way `claude/deflake-inflight-stop` was. Each is
+still reviewable on its own and carries its own exit criteria.
 
 ## Open questions
 
