@@ -77,21 +77,8 @@ def write_inproc_configs(work_dir: Path, models: dict[str, dict[str, Any]],
     merged = dict(FAST_SETTINGS)
     merged.update(settings or {})
     models_dir = work_dir / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
     for mid, entry in models.items():
-        body: dict[str, Any] = {"instances": int(entry.get("instances", 1))}
-        if "gpus" in entry:
-            body["gpus"] = entry["gpus"]
-        if entry.get("engine") == "strata":
-            strata_dir = work_dir / "strata"
-            strata_dir.mkdir(exist_ok=True)
-            json_path = strata_dir / f"{mid}.json"
-            json_path.write_text(json.dumps({"model_name": mid, "args": ["--native", f"/models/{mid}.gguf"]}))
-            body = {"engine": "strata", **body, "config": str(json_path)}
-        else:
-            args = {"model": f"/models/{mid}.gguf", "c": 1024, "np": 2, **entry.get("args", {})}
-            body = {"engine": "llama", **body, "args": args}
-        tomlw.write(models_dir / f"{mid}.toml", body)
+        write_inproc_model(work_dir, mid, entry)
     router_path = tomlw.write(work_dir / "router.toml", {
         "router": {"api_port": 0, "llm_base_port": base_port, **merged},
         "engines": {
@@ -100,6 +87,35 @@ def write_inproc_configs(work_dir: Path, models: dict[str, dict[str, Any]],
         },
     })
     return router_path, models_dir
+
+
+def write_inproc_model(work_dir: Path, mid: str, entry: dict[str, Any]) -> Path:
+    """
+    Writes one models/<id>.toml (and a Strata model's engine JSON) the way write_inproc_configs does
+
+    Args:
+        work_dir (Path)     : the directory write_inproc_configs wrote into
+        mid (str)           : the model id
+        entry (dict)        : {"instances", "gpus", "engine": "strata" (optional), "args"}
+
+    Returns:
+        Path: the model file
+    """
+    models_dir = work_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    body: dict[str, Any] = {"instances": int(entry.get("instances", 1))}
+    if "gpus" in entry:
+        body["gpus"] = entry["gpus"]
+    if entry.get("engine") == "strata":
+        strata_dir = work_dir / "strata"
+        strata_dir.mkdir(exist_ok=True)
+        json_path = strata_dir / f"{mid}.json"
+        json_path.write_text(json.dumps({"model_name": mid, "args": ["--native", f"/models/{mid}.gguf"]}))
+        body = {"engine": "strata", **body, "config": str(json_path)}
+    else:
+        args = {"model": f"/models/{mid}.gguf", "c": 1024, "np": 2, **entry.get("args", {})}
+        body = {"engine": "llama", **body, "args": args}
+    return tomlw.write(models_dir / f"{mid}.toml", body)
 
 
 def _flag(cmd: list[str], name: str) -> str | None:
