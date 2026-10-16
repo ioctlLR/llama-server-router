@@ -1126,8 +1126,12 @@ Still open:
   Strata's alias now matches the router id by config; no runtime translation.
   P2.7's per-model snapshot (`inflight`, `queued`, `idle_s`) is the scheduler
   half of this; build `/status` on it.
+- **Fixed 2026-10-16:** `/opt`'s 27B model file now says
+  `context_length = 50000`, with a comment giving the reason; it takes effect
+  at the next router start. Still open: its `max_output_tokens = 65536` is
+  above that window. The original finding:
 - **The 27B advertises twice the context a request can use** (found
-  2026-10-16, not acted on; a config question for Andrew).
+  2026-10-16).
   `/opt/.../configs/models/Qwen3.8-27B.toml` has `[args] c = 100000`,
   `np = 2` and no `kv-unified`. llama.cpp enables a unified KV only when the
   slot count is auto (`common/arg.cpp`, `--kv-unified`), so each slot gets
