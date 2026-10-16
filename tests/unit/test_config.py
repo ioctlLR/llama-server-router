@@ -196,12 +196,13 @@ def test_args_merge_over_engine_defaults_and_pass_through(tmp_path: Path) -> Non
         "C": {"engine": "llama"},
     }))
     a, b, c = (loaded.models[m] for m in "ABC")
-    # parallel replaces the defaults' np (one option, two spellings); temp is the model's
-    assert a.preset_items() == {"jinja": "true", "ctx-size": "8192", "temp": "1.0", "some-future-flag": "on",
-                                "m": "/a.gguf", "parallel": "4", "cram": "2048"}
+    # the router's merged view: parallel replaces the defaults' np (one option, two spellings)
+    assert a.merged_args() == {"jinja": True, "ctx-size": 8192, "temp": 1.0, "some-future-flag": "on",
+                               "m": "/a.gguf", "parallel": 4, "cram": 2048}
+    assert a.args == {"m": "/a.gguf", "parallel": 4, "cram": 2048, "temp": 1.0}, "[args] kept as written"
     assert (a.facts.model, a.facts.ctx_size, a.facts.parallel, a.facts.cram) == ("/a.gguf", 8192, 4, 2048)
     assert a.facts.context_window == 2048
-    assert b.facts.context_window == 500 and "ctx-size" not in b.preset_items()
+    assert b.facts.context_window == 500 and "ctx-size" not in b.merged_args()
     assert c.facts.context_window == 4096 and c.args == {}
 
 
@@ -229,7 +230,7 @@ def test_strata_model_reads_its_engine_json(tmp_path: Path) -> None:
     cfg = strata_json(tmp_path, "Flash")
     loaded = load_config(write(tmp_path, models={"Flash": {"engine": "strata", "gpus": [0], "config": str(cfg)}}))
     m = loaded.models["Flash"]
-    assert m.is_strata and m.strata is not None and m.preset_items() == {}
+    assert m.is_strata and m.strata is not None and m.merged_args() == {} and m.defaults() == {}
     assert (m.strata.config, m.strata.log, m.strata.native, m.strata.vision) == (
         str(cfg), "/var/log/strata.log", "/n-00001-of-00002.gguf", True)
     assert len(m.strata.sha256) == 64

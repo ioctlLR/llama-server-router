@@ -22,7 +22,7 @@ The decisions are the ones the README describes, unchanged by this module:
   lease, "serving" while a ready replica pinned to it has a request in flight,
   else "idle". Readers starve writers per GPU.
 - Nothing runs but replicas: with no model loaded, no engine process is alive.
-  Each llama.cpp replica is handed a preset INI naming its model alone,
+  Each llama.cpp replica is handed a preset INI naming its model alone ([*] + its section),
   generated into a temp directory the scheduler removes on stop().
 """
 
@@ -201,7 +201,7 @@ class Scheduler:
 
     def _write_preset(self, cfg: ModelCfg, port: int) -> str:
         """
-        Writes the one-section preset INI a llama.cpp replica of cfg on port is started with
+        Writes the preset INI (engine defaults as [*], the model's own section) a llama.cpp replica of cfg on port is started with
 
         One temp directory per running router, created on first use and removed
         by stop() (and at interpreter exit, should stop never run). A file per

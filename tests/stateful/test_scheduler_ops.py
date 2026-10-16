@@ -106,12 +106,12 @@ def test_load_unload_and_nothing_runs_unloaded(h: Harness) -> None:
 
 
 def test_replica_preset_names_only_its_model(h: Harness) -> None:
-    """A replica is handed a one-section preset: the engine defaults merged under its [args]"""
+    """A replica is handed a preset naming only its model: engine defaults as [*], its [args] as its section"""
     assert h.run(h.sched.load_model("A")) is True
     child = next(c for c in h.world.alive() if c.kind == "llama")
     preset = Path(child.cmd[child.cmd.index("--models-preset") + 1])
     assert preset.read_text().splitlines()[1:] == [
-        "[A]", "jinja = true", "model = /models/A.gguf", "c = 1024", "np = 2"]
+        "[*]", "jinja = true", "[A]", "model = /models/A.gguf", "c = 1024", "np = 2"]
     assert "--no-models-autoload" in child.cmd
     assert set(child.app.state.presets) == {"A"}
     h.run(h.sched.stop())

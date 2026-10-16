@@ -131,7 +131,7 @@ def main():
     ap.add_argument("--out", default=None, help="JSON results (default: slot-spike-<model>.json)")
     ap.add_argument("--keep-files", action="store_true")
     args = ap.parse_args()
-    # The preset the router hands a replica of this model: one section, engine defaults under [args].
+    # The preset the router hands a replica of this model: engine defaults as [*], its [args] as its section.
     preset = tempfile.NamedTemporaryFile("w", prefix="slot-spike-", suffix=".ini", delete=False)
     preset.write(preset_ini(load_config(args.router_config).models[args.model]))
     preset.close()

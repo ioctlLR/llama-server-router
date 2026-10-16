@@ -12,8 +12,9 @@ and GGUF.
 Everything the router owns is a frozen Pydantic model with extra="forbid", so a
 misspelled key is a startup error that names the key and the file. [args] is
 llama.cpp's passthrough: the loader types only the keys the router reads (see
-PRESET_KEYS) and hands every key to llama-server as the INI it generates per
-replica (ModelCfg.preset_items). TOML is read with the standard library's
+PRESET_KEYS) and hands every key to llama-server in the preset INI it
+generates per replica: the engine defaults as [*], the model's [args] as its
+own section (replicas.preset_ini), so llama.cpp merges them by option itself. TOML is read with the standard library's
 tomllib.
 """
 
@@ -263,13 +264,15 @@ def _check_ini_table(path: str, where: str, table: dict[str, Scalar]) -> list[st
 
 def merge_args(defaults: dict[str, Scalar], args: dict[str, Scalar]) -> dict[str, Scalar]:
     """
-    The engine's defaults merged under the model's [args], as one preset section
+    The router's view of the engine's defaults merged under the model's [args]
 
-    The model wins on any key it sets. For the options the router knows by
-    every spelling (PRESET_KEYS), a model's spelling also drops the defaults'
-    other spellings, as llama.cpp's own [*] cascade would (it merges by option,
-    not by key name). Defaults come first, so the section reads like the old
-    [*] then the model's own section.
+    llama-server is never handed this merge: it gets the defaults as [*] and
+    [args] as the model's section and cascades them by option itself. This is
+    what the router reads its own keys from (preset_facts), merged the same
+    way for the options it knows by every spelling (PRESET_KEYS): a model's
+    spelling drops the defaults' other spellings. An alias pair it does not
+    know (ngl / n-gpu-layers) both survive here, which is harmless because the
+    router reads neither.
     """
     overridden = {_SPELLING[k] for k in args if k in _SPELLING}
     merged = {k: v for k, v in defaults.items() if k not in args and _SPELLING.get(k) not in overridden}
@@ -350,9 +353,10 @@ class ModelCfg:
     """
     One configured model, resolved against its engine
 
-    args is the model's own [args] exactly as written; preset_items() is what
-    llama-server is handed (the engine defaults merged under it), and facts the
-    typed keys read from that merge.
+    args is the model's own [args] exactly as written, handed to llama-server
+    as the model's preset section under the engine defaults' [*]
+    (replicas.preset_ini); facts are the typed keys read from the router's
+    merged view of the two (merge_args).
     """
     id: str
     path: str # the models/<id>.toml it came from
@@ -369,15 +373,15 @@ class ModelCfg:
     def is_strata(self) -> bool:
         return isinstance(self.engine_cfg, StrataEngine)
 
+    def defaults(self) -> dict[str, Scalar]:
+        """The engine's defaults, the preset's [*] (empty for Strata)."""
+        return dict(self.engine_cfg.defaults) if isinstance(self.engine_cfg, LlamaCppEngine) else {}
+
     def merged_args(self) -> dict[str, Scalar]:
-        """The preset section as typed values: engine defaults under [args] (empty for Strata)."""
+        """The router's merged view: engine defaults under [args] (empty for Strata; see merge_args)."""
         if not isinstance(self.engine_cfg, LlamaCppEngine):
             return {}
         return merge_args(self.engine_cfg.defaults, self.args)
-
-    def preset_items(self) -> dict[str, str]:
-        """The one preset section llama-server gets, as INI text values."""
-        return {k: ini_value(v) for k, v in self.merged_args().items()}
 
 
 @dataclass(frozen=True)

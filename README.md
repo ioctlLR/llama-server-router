@@ -97,7 +97,7 @@ Per request, the reuse is visible as `timings.cache_n` in the reply; per process
 
 ## Scheduling model
 
-**One llama-server process per loaded model replica.** Loading a model spawns its `instances` llama-server processes, each pinned to its GPUs and handed a generated preset that names that model and no other (the engine's `defaults` merged under the model's `[args]`); evicting kills them, which frees VRAM unconditionally. With nothing loaded, nothing runs. The router owns all placement decisions — llama-server's own `models-max` is irrelevant in this design and can be omitted.
+**One llama-server process per loaded model replica.** Loading a model spawns its `instances` llama-server processes, each pinned to its GPUs and handed a generated preset that names that model and no other (the engine's `defaults` as `[*]`, the model's `[args]` as its section); evicting kills them, which frees VRAM unconditionally. With nothing loaded, nothing runs. The router owns all placement decisions — llama-server's own `models-max` is irrelevant in this design and can be omitted.
 
 Each model is pinned to a set of GPU ids. The router keeps at most `MAX_MODELS_PER_GPU` models resident **per GPU** (not globally): models pinned to disjoint GPUs stay in memory together, and loading a model only evicts residents on the GPUs it actually needs.
 
@@ -172,7 +172,7 @@ pricing = { input = 0.038, cached_input = 0.004, output = 0.68 }   # $/1M tokens
 
 A Strata model names its engine's own JSON instead of carrying `[args]`: `engine = "strata"` and `config = "/opt/strata/strata-swift-iq3_s.json"`. The router passes the file as it is (its `--host`, `--port` and `--gpu` override the JSON's `port` and `gpu`), and since Strata has no flag for the model name, the JSON's `model_name` must equal the model id.
 
-`[args]` is llama.cpp's passthrough: any key llama-server accepts in a preset, as a string, number or bool. The router reads only `model`, `c`/`ctx-size`, `np`/`parallel`, `cram`/`cache-ram`, `ctk`/`ctv`, `mmproj`, `kv-unified-per-slot` and `n-predict`, after the engine's `defaults` merge under the model's keys. Each replica gets a generated preset INI with one section, its model's, in a temp directory removed when the router stops.
+`[args]` is llama.cpp's passthrough: any key llama-server accepts in a preset, as a string, number or bool. The router reads only `model`, `c`/`ctx-size`, `np`/`parallel`, `cram`/`cache-ram`, `ctk`/`ctv`, `mmproj`, `kv-unified-per-slot` and `n-predict`, after the engine's `defaults` merge under the model's keys. Each replica gets a generated preset INI that names its model and no other: the engine's `defaults` as `[*]` and the model's `[args]` as its section, the shape the old shared `presets.ini` had, so llama.cpp merges them by option itself (a model's `n-gpu-layers` beats the defaults' `ngl`). It lives in a temp directory removed when the router stops.
 
 **Config is validated at startup (breaking change).** An unknown or misspelled key anywhere but `[args]`, a value of the wrong type, an unknown `EVICTION_POLICY`, a model naming an engine that does not exist, a Strata JSON serving another `model_name`, or an `[args]` value llama.cpp's INI cannot carry (a `#`, `;` or newline) stops the router with a message naming the file and every bad key, and exit code 2.
 
@@ -182,7 +182,7 @@ A Strata model names its engine's own JSON instead of carrying `[args]`: `engine
 scripts/convert-config.py --config configs/config.json --presets configs/presets.ini --out configs-new --check
 ```
 
-It writes `router.toml` and `models/*.toml` (one engine per llama-server binary, `[*]` copied into each one's `defaults`, `VULKAN_DEVICES` onto the engine whose path says Vulkan, Strata models by reference), carries the INI's comments across, and with `--check` reloads the result and diffs every model's generated preset against its old section over `[*]`.
+It writes `router.toml` and `models/*.toml` (one engine per llama-server binary, `[*]` copied into each one's `defaults`, `VULKAN_DEVICES` onto the engine whose path says Vulkan, Strata models by reference), carries the INI's comments across, and with `--check` reloads the result and diffs, per model, the engine's `defaults` against the old `[*]` and the model's `[args]` against its old section. A relative `strata-config` is written as an absolute path, resolved against `--old-cwd` (the directory the old router ran from; default: where you run the converter).
 
 ## Running
 

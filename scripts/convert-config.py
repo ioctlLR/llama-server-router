@@ -7,20 +7,20 @@ This writes NEWDIR/router.toml ([router] + one engine per llama-server binary,
 each carrying [*] as its defaults, and one per Strata venv) and one
 NEWDIR/models/<id>.toml per model. The INI's comment lines are carried across
 in place (best effort; --check counts them). Strata models reference their
-existing engine JSON.
+existing engine JSON, by absolute path: a relative strata-config is resolved
+against --old-cwd, the directory the old router ran from (run.sh cd's into its
+checkout; the default is the converter's own cwd).
 
 Usage:
     scripts/convert-config.py --config OLD/config.json --presets OLD/presets.ini \
         [--models-json OLD/models.json] --out NEWDIR [--force] [--check]
 
 --check reloads the written set with the router's own loader and compares,
-per model, the preset the router will hand llama-server against the old
-section over [*], plus instances, gpus and binary. It compares by key name: an
-alias pair the loader does not know (`ngl` in [*], `n-gpu-layers` in the
-section) lands as two keys in the one generated section, where llama.cpp picks
-by key order, not by layer. The definitive check is llama-server's own: start
-the binary bare on the old presets.ini and on each generated preset (all device
-masks empty, --no-models-autoload) and compare /models status.args.
+per model, the two sections the router will hand llama-server against the old
+file's: the engine's defaults against [*], the model's [args] against its own
+section, key for key, plus instances, gpus, binary and the Strata JSON path.
+The generated preset has the old file's shape for that model ([*] + [<id>]),
+so llama.cpp's own cascade merges it by option exactly as it did.
 """
 
 from __future__ import annotations
@@ -47,7 +47,9 @@ def parse_ini(text: str) -> dict[str, list[tuple[str, ...]]]:
     Returns:
         Dict mapping section name to a list of items. Each item is
         ("comment", text), ("blank",) or ("keyval", key, value). Lines before
-        the first section are kept under the "" key.
+        the first section are kept under the "" key, a key=value line there as
+        ("stray", key, value): llama.cpp read those as a preset named
+        "default", not as globals, so they are not carried as keys.
     """
     sections: dict[str, list[tuple[str, ...]]] = {"": []}
     current: str = ""
@@ -68,6 +70,10 @@ def parse_ini(text: str) -> dict[str, list[tuple[str, ...]]]:
             sections[current] = []
             if m.group(2):
                 sections[current].append(("comment", m.group(2)))
+            continue
+        if not current and "=" in stripped:
+            key, _, value = stripped.partition("=")
+            sections[""].append(("stray", key.strip(), value.strip()))
             continue
         if current and "=" in stripped:
             key, _, value = stripped.partition("=")
@@ -94,6 +100,8 @@ def emit_items(lines: list[str], items: list[tuple[str, ...]]) -> None:
             emit_comment(lines, item[1])
         elif item[0] == "blank":
             lines.append("")
+        elif item[0] == "stray":
+            lines.append(f"# not carried (a key before any section): {item[1]} = {item[2]}")
         else:
             lines.append(f"{toml_key(item[1])} = {toml_value(ini_value_to_toml(item[2]))}")
 
@@ -244,12 +252,21 @@ def emit_openai(mlines: list[str], data: dict[str, Any]) -> None:
 # Check mode
 # ---------------------------------------------------------------------------
 
+def resolve_strata_config(path: str, old_cwd: Path) -> str:
+    """A strata-config as the old router opened it: relative paths against its working directory."""
+    if not path:
+        return path
+    p = Path(path)
+    return str(p if p.is_absolute() else (old_cwd / p).resolve())
+
+
 def do_check(
     out_dir: Path,
     presets_path: Path,
     llm: dict[str, Any],
     config: dict[str, Any],
     presets: dict[str, list[tuple[str, ...]]],
+    old_cwd: Path,
 ) -> int:
     """Verify the converted config preserves effective options and carried the comments. Returns exit code."""
     import configparser
@@ -258,7 +275,8 @@ def do_check(
         interpolation=None, inline_comment_prefixes=("#", ";"), strict=False
     )
     cp.optionxform = str  # type: ignore[assignment]
-    cp.read_string(presets_path.read_text())
+    # Keys before the first section (warned about, not carried) would stop configparser.
+    cp.read_string("[__before_any_section__]\n" + presets_path.read_text())
 
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -274,17 +292,10 @@ def do_check(
 
     for mid, mcfg in llm.items():
         engine_type = mcfg.get("engine", "llama.cpp")
-        # Old effective map
-        old_map: dict[str, str] = {}
-        if cp.has_section("*"):
-            old_map.update({k: v.strip() for k, v in cp.items("*")})
-        if cp.has_section(mid):
-            old_map.update({k: v.strip() for k, v in cp.items(mid)})
-
         if engine_type == "strata":
             # Check strata config path
             new_cfg = loaded.models[mid].strata.config
-            old_cfg = mcfg.get("strata-config", "")
+            old_cfg = resolve_strata_config(mcfg.get("strata-config", ""), old_cwd)
             if new_cfg != old_cfg:
                 print(f"[convert] CHECK FAIL {mid}: strata.config {new_cfg!r} != {old_cfg!r}", flush=True)
                 ok = False
@@ -292,18 +303,21 @@ def do_check(
                 print(f"[convert] OK {mid}", flush=True)
             continue
 
-        # New effective map
-        new_map: dict[str, str] = loaded.models[mid].preset_items()
+        # Section for section: old [*] vs the engine's defaults, old [<id>] vs the model's [args]
+        from config import ini_value
 
-        # Compare maps
+        model = loaded.models[mid]
         diffs: list[str] = []
-        for k in sorted(set(old_map) | set(new_map)):
-            if k not in new_map:
-                diffs.append(f"  only in old: {k} = {old_map[k]!r}")
-            elif k not in old_map:
-                diffs.append(f"  only in new: {k} = {new_map[k]!r}")
-            elif old_map[k] != new_map[k]:
-                diffs.append(f"  {k}: old={old_map[k]!r} new={new_map[k]!r}")
+        for label, old_sec, new in (("[*]", "*", model.defaults()), (f"[{mid}]", mid, model.args)):
+            old_map = {k: v.strip() for k, v in cp.items(old_sec)} if cp.has_section(old_sec) else {}
+            new_map = {k: ini_value(v) for k, v in new.items()}
+            for k in sorted(set(old_map) | set(new_map)):
+                if k not in new_map:
+                    diffs.append(f"  {label} only in old: {k} = {old_map[k]!r}")
+                elif k not in old_map:
+                    diffs.append(f"  {label} only in new: {k} = {new_map[k]!r}")
+                elif old_map[k] != new_map[k]:
+                    diffs.append(f"  {label} {k}: old={old_map[k]!r} new={new_map[k]!r}")
 
         # Check instances, gpus, engine binary
         expected_instances = mcfg.get("num_instance", 1)
@@ -355,6 +369,8 @@ def main() -> int:
     parser.add_argument("--out", required=True, type=Path, help="Output directory")
     parser.add_argument("--force", action="store_true", help="Overwrite existing output")
     parser.add_argument("--check", action="store_true", help="Verify after writing")
+    parser.add_argument("--old-cwd", type=Path, default=Path.cwd(),
+                        help="the directory the old router ran from, for a relative strata-config (default: here)")
     args = parser.parse_args()
 
     config_path: Path = args.config
@@ -479,12 +495,15 @@ def main() -> int:
                 mlines.append(f"gpus = {toml_value(gpus)}")
             mlines.append(f"instances = {num_instance}")
             mlines.append("")
-            mlines.append(f"config = {toml_string(mcfg.get('strata-config', ''))}")
+            scfg_path = resolve_strata_config(mcfg.get("strata-config", ""), args.old_cwd)
+            if scfg_path != mcfg.get("strata-config", ""):
+                print(f"[convert] model '{mid}': relative strata-config {mcfg.get('strata-config')!r} written as "
+                      f"{scfg_path!r} (resolved against --old-cwd {str(args.old_cwd)!r})", flush=True)
+            mlines.append(f"config = {toml_string(scfg_path)}")
             mlines.append("")
             ini_items = presets.get(mid, [])
             if any(it[0] == "keyval" for it in ini_items):
                 print(f"[convert] WARNING: model '{mid}' is strata but has INI keys; dropped", flush=True)
-            scfg_path = mcfg.get("strata-config", "")
             if scfg_path:
                 sp = Path(scfg_path)
                 if sp.exists():
@@ -518,6 +537,11 @@ def main() -> int:
         print(f"[convert] wrote {model_path}", flush=True)
 
     # Warnings for unused sections/entries
+    for item in presets.get("", []):
+        if item[0] == "stray":
+            print(f"[convert] WARNING: '{item[1]} = {item[2]}' comes before any section in presets.ini; llama.cpp "
+                  f"read it as a preset named 'default', not a global, so it is not carried (left as a comment in "
+                  f"router.toml)", flush=True)
     for sec in presets:
         if sec not in ("", "*") and sec not in llm:
             print(f"[convert] WARNING: INI section '[{sec}]' not in config.json LLM; skipped", flush=True)
@@ -526,7 +550,7 @@ def main() -> int:
             print(f"[convert] WARNING: models.json entry '{mid}' not in config.json LLM; skipped", flush=True)
 
     if args.check:
-        return do_check(out_dir, presets_path, llm, config, presets)
+        return do_check(out_dir, presets_path, llm, config, presets, args.old_cwd)
     return 0
 
 

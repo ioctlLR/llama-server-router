@@ -15,7 +15,8 @@ invariants the scheduler's prose promises:
 - every child the router spawned is one it still tracks (no orphans), masked to
   its model's GPUs, and signalled the way it was spawned (session group for
   Strata, leader only for llama.cpp); a llama.cpp child was handed a preset
-  naming its own model and no other;
+  naming its own model and no other (engine defaults as [*], its [args] as its
+  section);
 - once everything is released and drained, no lock, lease, swap or request is
   left behind, nothing at all runs while no model is loaded, and router.stop()
   leaves no child alive.
@@ -194,10 +195,14 @@ def check_invariants(ctx: InprocRouter) -> None:
         assert child.pid in tracked, f"live {child.kind} pid {child.pid} on port {child.port} is untracked"
 
     # Each child carries the mask of the model it hosts and the signalling mode it was spawned with,
-    # and a llama.cpp child knows one model only: the preset it was handed names nothing else.
+    # and a llama.cpp child knows one model only: the preset it was handed holds the engine
+    # defaults as [*] and one model section, never a second model or one merged section.
     for child in ctx.world.children.values():
         assert child.session == (child.kind == "strata")
         if child.kind == "llama":
+            preset = child.cmd[child.cmd.index("--models-preset") + 1]
+            headers = [line for line in Path(preset).read_text().splitlines() if line.startswith("[")]
+            assert headers[:-1] in ([], ["[*]"]) and headers[-1] != "[*]", f"pid {child.pid} preset sections {headers}"
             named = set(child.app.state.presets)
             assert len(named) == 1, f"pid {child.pid} was handed a preset naming {sorted(named)}"
             if child.model is not None:

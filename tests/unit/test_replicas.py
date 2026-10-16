@@ -117,14 +117,32 @@ def test_commands(tmp_path: Path) -> None:
     assert cmd[cmd.index("--gpu") + 1] == "0,1" and cmd[cmd.index("--port") + 1] == "30001"
 
 
-def test_preset_ini_is_one_section_for_the_model(tmp_path: Path) -> None:
-    """The engine defaults merged under [args], under one [id] header, nothing else"""
+def test_preset_ini_names_one_model_under_the_engine_defaults(tmp_path: Path) -> None:
+    """The engine defaults as [*], the model's [args] as its own section, nothing else"""
     cfg = config(tmp_path, **{"Qwen3.8-27B": {"args": {"model": "/m.gguf", "fa": "on", "kv-unified": True,
                                                        "temp": 1.0, "mmproj": ""}}})
     text = preset_ini(cfg.models["Qwen3.8-27B"])
     assert text.splitlines()[0].startswith("#")
-    assert text.splitlines()[1:] == ["[Qwen3.8-27B]", "jinja = true", "model = /m.gguf", "fa = on",
+    assert text.splitlines()[1:] == ["[*]", "jinja = true", "[Qwen3.8-27B]", "model = /m.gguf", "fa = on",
                                      "kv-unified = true", "temp = 1.0", "mmproj = "]
+
+
+def test_preset_ini_lets_llama_cpp_merge_aliases_by_option(tmp_path: Path) -> None:
+    """
+    An option spelled one way in the defaults and another in [args] stays in two sections
+
+    llama.cpp applies one section's keys in key-name order, so in a single merged
+    section the defaults' ngl (sorting after n-gpu-layers) would beat the model's
+    n-gpu-layers; across [*] and the model's section its cascade merges by option
+    and the model's value wins, as it did with the shared presets.ini.
+    """
+    (tmp_path / "models").mkdir()
+    tomlw.write(tmp_path / "models" / "M.toml", {"engine": "vk", "args": {"n-gpu-layers": 40, "flash-attn": "off"}})
+    tomlw.write(tmp_path / "router.toml", {"router": {"llm_base_port": 30000},
+                                           "engines": {"vk": {"type": "llama.cpp", "binary": "/b",
+                                                              "defaults": {"ngl": 99, "fa": "on"}}}})
+    text = preset_ini(load_config(str(tmp_path / "router.toml")).models["M"])
+    assert text.splitlines()[1:] == ["[*]", "ngl = 99", "fa = on", "[M]", "n-gpu-layers = 40", "flash-attn = off"]
 
 
 def test_the_strata_arm_has_no_incremental_load() -> None:
