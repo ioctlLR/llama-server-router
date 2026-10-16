@@ -25,7 +25,7 @@ import json
 import os
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -42,6 +42,10 @@ Scalar = StrictBool | StrictInt | StrictFloat | StrictStr
 
 class ConfigError(Exception):
     """A config file failed to load; the message names the file and every bad key."""
+
+
+class RestartRequired(ConfigError):
+    """A reload changed a [router] key that only a restart applies (RESTART_ONLY_KEYS)."""
 
 
 class _Strict(BaseModel):
@@ -87,18 +91,39 @@ class LlamaCppEngine(_Strict):
     vulkan_devices maps router GPU i to the Vulkan device index, which Vulkan
     numbers its own way (on the dev box Vulkan0 is the iGPU); absent, the
     replicas inherit GGML_VK_VISIBLE_DEVICES. A ROCm or CUDA build has none.
+    env is set on every process spawned for the engine, over the router's own
+    environment; the per-replica masks are applied after it (mask_keys).
     """
     type: Literal["llama.cpp"]
     binary: str
     defaults: dict[str, Scalar] = Field(default_factory=dict) # what the presets INI's [*] was
     vulkan_devices: list[NonNegativeInt] | None = None
+    env: dict[str, StrictStr] = Field(default_factory=dict)
+
+    def mask_keys(self) -> tuple[str, ...]:
+        """The variables the router sets per replica, which env may not carry."""
+        return (*MASK_KEYS, "GGML_VK_VISIBLE_DEVICES") if self.vulkan_devices is not None else MASK_KEYS
 
 
 class StrataEngine(_Strict):
-    """Strata's serve/server.py under a venv's python; server defaults to <venv>/../serve/server.py."""
+    """
+    Strata's serve/server.py under a venv's python; server defaults to <venv>/../serve/server.py
+
+    env reaches serve/server.py and through it the engine child; the Strata
+    JSON's own env stays the engine's.
+    """
     type: Literal["strata"]
     venv: str
     server: str | None = None
+    env: dict[str, StrictStr] = Field(default_factory=dict)
+
+    def mask_keys(self) -> tuple[str, ...]:
+        return MASK_KEYS
+
+
+# Set on every replica from its model's gpus (replicas.Placement.replica_env), so an engine's env
+# may not carry them: the router's mask always wins, and a silent override would hide the conflict.
+MASK_KEYS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
 
 
 Engine = Annotated[LlamaCppEngine | StrataEngine, Field(discriminator="type")]
@@ -409,6 +434,55 @@ class LoadedConfig:
         return {mid: m.openai.model_dump(exclude_unset=True) for mid, m in self.models.items()}
 
 
+# [router] keys a reload refuses to change: the listener's port, the replicas' port range and the GPU
+# count every lock and placement is sized by. Every other [router] key is a live tunable.
+RESTART_ONLY_KEYS = ("api_port", "llm_base_port", "NUM_GPUS")
+
+
+@dataclass(frozen=True)
+class ConfigDiff:
+    """
+    What a reload changes, model by model (diff_configs)
+
+    affected are the configured models whose spawn changed (their own file
+    outside [openai], their engine's entry, a Strata JSON's bytes), removed
+    included: their replicas must go before the new config applies.
+    openai_only changed [openai] alone and apply with no unload.
+    """
+    affected: frozenset[str]
+    removed: frozenset[str]
+    added: frozenset[str]
+    openai_only: frozenset[str]
+    engines_changed: frozenset[str]
+
+
+def _spawn_shape(cfg: ModelCfg) -> ModelCfg:
+    """Everything of cfg that shapes its replicas' spawn: all but the [openai] overlay."""
+    return replace(cfg, openai=ModelAddon())
+
+
+def diff_configs(old: LoadedConfig, new: LoadedConfig) -> ConfigDiff:
+    """
+    Compares two loaded configs for a reload
+
+    Raises:
+        RestartRequired: If a restart-only [router] key changed, naming it
+    """
+    changed = [k for k in RESTART_ONLY_KEYS if getattr(old.router, k) != getattr(new.router, k)]
+    if changed:
+        raise RestartRequired(f"{new.router_path}: [router] " + ", ".join(
+            f"{k} {getattr(old.router, k)!r} -> {getattr(new.router, k)!r}" for k in changed)
+            + " only applies at a restart; the running config stays")
+    removed = frozenset(old.models) - frozenset(new.models)
+    added = frozenset(new.models) - frozenset(old.models)
+    kept = [m for m in old.models if m in new.models]
+    affected = removed | {m for m in kept if _spawn_shape(old.models[m]) != _spawn_shape(new.models[m])}
+    openai_only = frozenset(m for m in kept if m not in affected and old.models[m].openai != new.models[m].openai)
+    engines = frozenset(old.engines) | frozenset(new.engines)
+    return ConfigDiff(affected=frozenset(affected), removed=removed, added=added, openai_only=openai_only,
+                      engines_changed=frozenset(e for e in engines if old.engines.get(e) != new.engines.get(e)))
+
+
 def _format_errors(path: str, exc: ValidationError) -> str:
     """
     Renders a ValidationError as one line per bad key, prefixed by the file
@@ -523,6 +597,10 @@ def load_config(router_path: str, models_dir: str | None = None) -> LoadedConfig
     for name, engine in rf.engines.items():
         if isinstance(engine, LlamaCppEngine):
             errors += _check_ini_table(router_path, f"engines.{name}.defaults", engine.defaults)
+        for key in engine.env:
+            if key in engine.mask_keys():
+                errors.append(f"  engines.{name}.env.{key}: the router sets this per replica from the model's gpus"
+                              f"{' and the engine vulkan_devices' if key.startswith('GGML_VK') else ''}; remove it")
     if errors:
         raise ConfigError("\n".join([f"{router_path}: invalid config", *errors]))
 

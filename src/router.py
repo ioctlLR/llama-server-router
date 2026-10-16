@@ -4,8 +4,8 @@ the scheduler behind them
 
 The scheduling and process supervision live in scheduler.Scheduler (one owner
 task over one SchedulerState, see that module); this class owns everything
-around it: loading router.toml and the model files once at startup, the
-SQLite request history, the Vulkan device log, and the /v1/models report
+around it: loading router.toml and the model files (at startup, and again on a
+reload: POST /router/reload or SIGHUP), the SQLite request history, the Vulkan device log, and the /v1/models report
 (built from config and the weights' headers, no process asked). api.py and
 main.py talk to the router only through the methods here.
 """
@@ -17,20 +17,21 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterable
 from typing import Any, TypedDict, cast
 
 import aiosqlite
 import httpx
 
 from api_addon import build_models_report
-from config import LlamaCppEngine, LoadedConfig, load_config
+from config import LlamaCppEngine, LoadedConfig, diff_configs, load_config
 from model_meta import MetaCache
 from pagecache import model_files, resident_bytes
 from procs import Spawner, asyncio_spawner
 from replicas import Placement, detect_num_gpus
-from scheduler import Envelope, ForwardResult, Scheduler, Status, StreamQueue
+from scheduler import Envelope, ForwardResult, ReloadResult, RouterStopping, Scheduler, Status, StreamQueue
 
-__all__ = ["LLMRouter", "Status", "Envelope", "HistoryRow", "ForwardResult", "StreamQueue"]
+__all__ = ["LLMRouter", "Status", "Envelope", "HistoryRow", "ForwardResult", "StreamQueue", "ReloadResult"]
 
 HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/webui/monitor/history.db")
 
@@ -66,21 +67,18 @@ class LLMRouter:
     def __init__(self, router_config_path: str, models_dir: str | None = None, *,
                  spawner: Spawner = asyncio_spawner, transport: httpx.AsyncBaseTransport | None = None):
         # One validated, frozen view of router.toml + models/*.toml; a bad or
-        # unknown key raises config.ConfigError here, at startup.
-        self.config: LoadedConfig = load_config(router_config_path, models_dir)
-        settings = self.config.router
-        self.MAX_MODELS_PER_GPU = settings.MAX_MODELS_PER_GPU
-        self.EVICTION_POLICY = settings.EVICTION_POLICY
-        self.STRICT_OPENAI_MODELS = settings.STRICT_OPENAI_MODELS
-        # Each model's [openai] table (reasoning_effort, pricing, ...) as the dicts the report builders take.
-        self.models_config: dict[str, Any] = self.config.models_dict()
-        print(f"[ROUTER] loaded {router_config_path} and {len(self.config.models)} model(s) from "
-              f"{self.config.models_dir}: {list(self.config.models)}", flush=True)
+        # unknown key raises config.ConfigError here, at startup. The scheduler
+        # holds the one copy (config, placement), which a reload swaps.
+        self._router_config_path = router_config_path
+        self._models_dir = models_dir
+        config = load_config(router_config_path, models_dir)
+        print(f"[ROUTER] loaded {router_config_path} and {len(config.models)} model(s) from "
+              f"{config.models_dir}: {list(config.models)}", flush=True)
 
         # Each model is pinned to a set of GPU ids, so residency and eviction are per GPU;
         # each engine's Vulkan map is validated here, at startup.
-        self.placement = Placement.from_config(self.config, detect_num_gpus(self.config))
-        self.scheduler = Scheduler(self.config, self.placement,
+        placement = Placement.from_config(config, detect_num_gpus(config))
+        self.scheduler = Scheduler(config, placement,
                                    spawner=spawner, transport=transport,
                                    record_history=self.record_history,
                                    record_load=self.record_load,
@@ -90,7 +88,32 @@ class LLMRouter:
         self._history_db_ready = False
         self._meta = MetaCache()
 
-    # Views the API reads
+    # Views the API reads (all from the scheduler's one copy, so a reload leaves nothing stale)
+
+    @property
+    def config(self) -> LoadedConfig:
+        return self.scheduler.config
+
+    @property
+    def placement(self) -> Placement:
+        return self.scheduler.placement
+
+    @property
+    def MAX_MODELS_PER_GPU(self) -> int:
+        return self.config.router.MAX_MODELS_PER_GPU
+
+    @property
+    def EVICTION_POLICY(self) -> str:
+        return self.config.router.EVICTION_POLICY
+
+    @property
+    def STRICT_OPENAI_MODELS(self) -> bool:
+        return self.config.router.STRICT_OPENAI_MODELS
+
+    @property
+    def models_config(self) -> dict[str, Any]:
+        """Each model's [openai] table (reasoning_effort, pricing, ...) as the dicts the report builders take."""
+        return self.config.models_dict()
 
     @property
     def status(self) -> Status:
@@ -156,6 +179,36 @@ class LLMRouter:
         """Restarts the router by stopping and starting again."""
         await self.stop()
         await self.start()
+
+    async def reload(self) -> ReloadResult:
+        """
+        Re-reads router.toml and every model file and applies them (POST /router/reload, SIGHUP)
+
+        Everything is read and validated first, here, before any await: the
+        files, each engine's Vulkan map against the models' pins (the GPU count
+        stays the one detected at startup), and the restart-only [router] keys.
+        A failure raises and the running config stays. Then the scheduler
+        unloads the models whose spawn changed, swaps the config and reloads
+        them (Scheduler._reload); an [openai]-only change unloads nothing. If a
+        reloaded model fails to come back, the previous config is swapped back
+        (result.rolled_back).
+
+        Raises:
+            ConfigError: If a file is invalid (nothing changed)
+            RestartRequired: If a restart-only [router] key changed (nothing changed)
+            RouterStopping: If the router is stopping
+        """
+        if self.status is Status.STOPPING:
+            raise RouterStopping("Router is stopping")
+        config = load_config(self._router_config_path, self._models_dir)
+        placement = Placement.from_config(config, self.placement.num_gpus)
+        diff = diff_configs(self.config, config) # RestartRequired before anything waits
+        print(f"[ROUTER] reload: {self._router_config_path} and {len(config.models)} model(s) validated; "
+              f"affected {sorted(diff.affected)}", flush=True)
+        result = await self.scheduler.reload(config, placement)
+        if result.diff.engines_changed and not result.rolled_back:
+            await self._log_vulkan_devices(result.diff.engines_changed)
+        return result
 
     # Load / unload / requests (delegated)
 
@@ -419,21 +472,25 @@ class LLMRouter:
 
     # Metadata
 
-    async def _log_vulkan_devices(self):
+    async def _log_vulkan_devices(self, only: Iterable[str] | None = None):
         """
         Logs the Vulkan devices each mapped engine sees and where its map sends each GPU
 
         Best effort: a binary without --list-devices, or one that hangs, only
         costs the log line. Runs only for an engine with vulkan_devices, since
         that is when a wrong index silently moves a model onto another device.
+        It runs with the engine's env, so it shows what the replicas see; a
+        reload passes only the engines it changed.
         """
         for name, engine in self.config.engines.items():
+            if only is not None and name not in only:
+                continue
             if not isinstance(engine, LlamaCppEngine) or engine.vulkan_devices is None:
                 continue
             exe = engine.binary
             names: dict[int, str] = {}
             try:
-                env = dict(os.environ)
+                env = {**os.environ, **engine.env} # what the replicas see (env cannot carry the Vulkan mask here)
                 env.pop("GGML_VK_VISIBLE_DEVICES", None) # list every device, not a masked view
                 proc = await asyncio.create_subprocess_exec(
                     exe, "--list-devices",

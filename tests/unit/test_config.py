@@ -4,7 +4,9 @@ The typed config loader: router.toml and one models/<id>.toml per model
 An unknown key in a router-owned table is a startup error naming the key and
 the file; examples/ loads; a model's [args] pass through to llama.cpp except
 for the keys the router reads, which are typed after the engine defaults merge
-under them; a Strata model's engine JSON must serve the model's own id.
+under them; a Strata model's engine JSON must serve the model's own id. An
+engine's env may not carry the masks the router sets per replica, and a
+reload's diff (diff_configs) names the models whose spawn changed.
 """
 
 import json
@@ -14,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from config import ConfigError, load_config, merge_args
+from config import ConfigError, RestartRequired, diff_configs, load_config, merge_args
 from core import tomlw
 
 pytestmark = pytest.mark.unit
@@ -252,3 +254,80 @@ def test_model_id_outside_the_safe_pattern_is_refused(tmp_path: Path, stem: str)
     with pytest.raises(ConfigError, match="may hold only letters, digits") as err:
         load_config(str(tmp_path / "router.toml"))
     assert stem in str(err.value)
+
+
+@pytest.mark.parametrize("engine, key, vulkan", [
+    ("llama", "CUDA_VISIBLE_DEVICES", None),
+    ("llama", "HIP_VISIBLE_DEVICES", None),
+    ("llama", "GGML_VK_VISIBLE_DEVICES", [0]),
+    ("strata", "CUDA_VISIBLE_DEVICES", None),
+])
+def test_a_mask_key_in_engine_env_is_refused(tmp_path: Path, engine: str, key: str, vulkan: list | None) -> None:
+    """The router sets these per replica, so an engine's env may not; the error names the key"""
+    router = with_(ROUTER, f"engines.{engine}.env", {key: "1", "OTHER": "x"})
+    if vulkan is not None:
+        router = with_(router, f"engines.{engine}.vulkan_devices", vulkan)
+    with pytest.raises(ConfigError) as err:
+        load_config(write(tmp_path, router))
+    assert f"engines.{engine}.env.{key}:" in str(err.value) and "router.toml" in str(err.value)
+    assert "OTHER" not in str(err.value)
+
+
+def test_engine_env_is_strings_and_the_vulkan_key_is_free_without_a_map(tmp_path: Path) -> None:
+    """env values are strings; GGML_VK_VISIBLE_DEVICES is the engine's own when it has no vulkan_devices"""
+    loaded = load_config(write(tmp_path, with_(ROUTER, "engines.llama.env", {"GGML_VK_VISIBLE_DEVICES": "1"})))
+    assert loaded.engines["llama"].env == {"GGML_VK_VISIBLE_DEVICES": "1"}
+    with pytest.raises(ConfigError) as err:
+        load_config(write(tmp_path, with_(ROUTER, "engines.llama.env", {"N": 1})))
+    assert "engines.llama.env.N" in str(err.value)
+
+
+def _diff(tmp_path: Path, router: dict, models: dict, new_router: dict, new_models: dict):
+    """The diff of rewriting the files in place, as an operator's edit does"""
+    old = load_config(write(tmp_path, router, models))
+    for path in (tmp_path / "models").glob("*.toml"):
+        path.unlink()
+    return diff_configs(old, load_config(write(tmp_path, new_router, new_models)))
+
+
+def test_diff_names_the_models_whose_spawn_changed(tmp_path: Path) -> None:
+    """Own file outside [openai], the engine entry, removal: affected; [openai] alone is not"""
+    models = {"M": MODEL, "N": with_(MODEL, "gpus", [1]), "O": MODEL}
+    new = {"M": with_(MODEL, "openai.context_length", 999), "N": with_(MODEL, "gpus", [0]), "P": MODEL}
+    diff = _diff(tmp_path, ROUTER, models, ROUTER, new)
+    assert diff.openai_only == {"M"} and diff.affected == {"N", "O"}
+    assert diff.removed == {"O"} and diff.added == {"P"} and not diff.engines_changed
+
+
+@pytest.mark.parametrize("path, value", [
+    ("engines.llama.binary", "/bin/other"),
+    ("engines.llama.defaults", {"ngl": 99}),
+    ("engines.llama.vulkan_devices", [0]),
+    ("engines.llama.env", {"FOO": "1"}),
+])
+def test_an_engine_edit_affects_every_model_on_it(tmp_path: Path, path: str, value: Any) -> None:
+    """One engine edit affects every model on that engine and no other"""
+    sj = strata_json(tmp_path, "S")
+    models = {"M": MODEL, "N": MODEL, "S": {"engine": "strata", "config": str(sj)}}
+    diff = _diff(tmp_path, ROUTER, models, with_(ROUTER, path, value), models)
+    assert diff.affected == {"M", "N"} and diff.engines_changed == {"llama"}
+
+
+def test_a_strata_json_edit_affects_its_model(tmp_path: Path) -> None:
+    """The referenced JSON is hashed at load, so an edit to it alone counts"""
+    sj = strata_json(tmp_path, "S")
+    models = {"S": {"engine": "strata", "config": str(sj)}}
+    old = load_config(write(tmp_path, ROUTER, models))
+    sj.write_text(json.dumps({"model_name": "S", "args": ["--native", "/s.gguf"], "edited": True}))
+    assert diff_configs(old, load_config(write(tmp_path, ROUTER, models))).affected == {"S"}
+
+
+@pytest.mark.parametrize("key, value", [("api_port", 9), ("llm_base_port", 31000), ("NUM_GPUS", 4)])
+def test_a_restart_only_key_refuses_the_reload_naming_it(tmp_path: Path, key: str, value: int) -> None:
+    """api_port, llm_base_port and NUM_GPUS apply only at a restart; the tunables apply live"""
+    old = load_config(write(tmp_path))
+    with pytest.raises(RestartRequired) as err:
+        diff_configs(old, load_config(write(tmp_path, with_(ROUTER, f"router.{key}", value))))
+    assert key in str(err.value)
+    live = load_config(write(tmp_path, with_(ROUTER, "router.MAX_MODELS_PER_GPU", 2)))
+    assert not diff_configs(old, live).affected
