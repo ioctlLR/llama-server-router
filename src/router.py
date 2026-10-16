@@ -29,7 +29,7 @@ from model_meta import MetaCache
 from pagecache import model_files, resident_bytes
 from procs import Spawner, asyncio_spawner
 from replicas import Placement, detect_num_gpus
-from scheduler import Envelope, ForwardResult, ReloadResult, Scheduler, Status, StreamQueue
+from scheduler import Envelope, ForwardResult, ReloadResult, RouterStopping, Scheduler, Status, StreamQueue
 
 __all__ = ["LLMRouter", "Status", "Envelope", "HistoryRow", "ForwardResult", "StreamQueue", "ReloadResult"]
 
@@ -189,22 +189,24 @@ class LLMRouter:
         stays the one detected at startup), and the restart-only [router] keys.
         A failure raises and the running config stays. Then the scheduler
         unloads the models whose spawn changed, swaps the config and reloads
-        them (Scheduler._reload); an [openai]-only change unloads nothing.
+        them (Scheduler._reload); an [openai]-only change unloads nothing. If a
+        reloaded model fails to come back, the previous config is swapped back
+        (result.rolled_back).
 
         Raises:
             ConfigError: If a file is invalid (nothing changed)
             RestartRequired: If a restart-only [router] key changed (nothing changed)
-            RuntimeError: If the router is stopping
+            RouterStopping: If the router is stopping
         """
         if self.status is Status.STOPPING:
-            raise RuntimeError("Router is stopping")
+            raise RouterStopping("Router is stopping")
         config = load_config(self._router_config_path, self._models_dir)
         placement = Placement.from_config(config, self.placement.num_gpus)
         diff = diff_configs(self.config, config) # RestartRequired before anything waits
         print(f"[ROUTER] reload: {self._router_config_path} and {len(config.models)} model(s) validated; "
               f"affected {sorted(diff.affected)}", flush=True)
         result = await self.scheduler.reload(config, placement)
-        if result.diff.engines_changed:
+        if result.diff.engines_changed and not result.rolled_back:
             await self._log_vulkan_devices(result.diff.engines_changed)
         return result
 

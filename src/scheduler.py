@@ -27,7 +27,8 @@ The decisions are the ones the README describes, unchanged by this module:
 - A config reload (_reload) is one operation of the owner: it unloads the
   models whose spawn changed under their GPUs' exclusive lease, swaps the
   config while still holding it, then reloads those still configured, so no
-  live replica ever runs from a config other than the current one.
+  live replica ever runs from a config other than the current one. If one of
+  them fails to come back, the same steps swap the previous config back.
 """
 
 from __future__ import annotations
@@ -66,6 +67,10 @@ class Status(Enum):
     ERROR    = "error"    # error
 
 
+class RouterStopping(RuntimeError):
+    """An operation or request refused, or ended, because the router is stopping."""
+
+
 class UnknownModel(ValueError):
     """A request or load names a model the current config does not have (never configured, or removed by a reload)."""
 
@@ -77,12 +82,19 @@ class ReloadResult:
 
     diff is what changed; unloaded the affected models that were resident,
     reloaded those of them still configured that came back (trigger "reload"),
-    failed the ones whose reload raised, with the reason.
+    failed the ones whose reload raised, with the worker's reason. A failure
+    rolls the reload back: then config is the previous one again, restored
+    the models that came back on it and rollback_failed those that did not.
+    config is the config the reload left in place.
     """
     diff: ConfigDiff
     unloaded: tuple[str, ...]
     reloaded: tuple[str, ...]
     failed: dict[str, str]
+    config: LoadedConfig
+    rolled_back: bool = False
+    restored: tuple[str, ...] = ()
+    rollback_failed: dict[str, str] = field(default_factory=dict)
 
 
 class Envelope(TypedDict):
@@ -250,7 +262,7 @@ class Scheduler:
         """
         if self.status is Status.STOPPING:
             coro.close()
-            raise RuntimeError("Router is stopping")
+            raise RouterStopping("Router is stopping")
         if self._tg is None:
             await self.start()
             if self._running:
@@ -285,13 +297,13 @@ class Scheduler:
             task = self._tg.create_task(runner())
         except RuntimeError:
             coro.close()
-            raise RuntimeError("Router is stopping") from None
+            raise RouterStopping("Router is stopping") from None
         task.add_done_callback(finished)
         try:
             return await asyncio.shield(outcome)
         except asyncio.CancelledError:
             if outcome.cancelled():
-                raise RuntimeError("Router is stopping") from None
+                raise RouterStopping("Router is stopping") from None
             raise
 
     # Lifecycle
@@ -348,7 +360,7 @@ class Scheduler:
         # Nothing joins the queue while STOPPING, so this is every request that never dispatched.
         for entry in self._queue:
             if not entry.future.done():
-                entry.future.set_exception(RuntimeError("Router is stopping"))
+                entry.future.set_exception(RouterStopping("Router is stopping"))
         self.state.clear()
         self._queue.clear()
         if self._preset_dir is not None:
@@ -849,64 +861,105 @@ class Scheduler:
 
         Raises:
             RestartRequired: If it changes a restart-only [router] key
-            RuntimeError: If the router is stopping
+            RouterStopping: If the router is stopping
         """
         return await self._submit(self._reload(config, placement))
 
     async def _reload(self, config: LoadedConfig, placement: Placement) -> ReloadResult:
         """
-        One reload, as an operation of the owner
+        One reload, as an operation of the owner: it applies fully, or the running config stays
 
         Diffed against the config the previous reload left (reloads queue on
-        _reload_lock). The affected models' GPUs, by the outgoing placement, are
-        taken exclusively, which waits out their in-flight work exactly as an
-        unload does; their replicas are stopped and the config swapped under that
-        lease, so a load queued meanwhile plans against the new config once it
-        gets the GPUs (and a model removed meanwhile fails as unknown there).
-        The affected models that were resident and are still configured are
-        then loaded again, one at a time, with trigger "reload". A queued request
-        can take the GPUs first, in which case its load (trigger "request")
-        brings the model back and the reload's own finds it resident.
+        _reload_lock). The affected models are swapped out (_swap_config) and
+        those that were resident and are still configured loaded again, one at a
+        time, with trigger "reload". A queued request can take the GPUs first, in
+        which case its load (trigger "request") brings the model back and the
+        reload's own finds it resident.
+
+        If any of them fails to come back, the new config is the likeliest cause,
+        and leaving it in place would fail every client of that model until the
+        files are fixed: the reload rolls back. Everything the new config may have
+        running (the affected models, and the added ones a request may have
+        loaded meanwhile) is swapped out again, the previous config and placement
+        swapped back in, and the models that were resident loaded from it, also
+        with trigger "reload". The previous config stays even if one of those
+        fails too. Only affected models that were resident are tested this way:
+        one that was not shows a bad config on its first request.
         """
         async with self._reload_lock:
-            diff = diff_configs(self.config, config)
-            # P2.7: revoke the leases on diff.affected here, before the unload below waits on the GPUs
-            # (a lease renews, so waiting it out could block a reload forever).
-            gpus = sorted({g for mid in diff.affected for g in self.placement.gpus_of(mid)})
-            lease = await self.locks.exclusive(gpus) if gpus else None
-            try:
-                self.reap_dead()
-                unloaded = tuple(sorted(diff.affected & self.state.loaded_models()))
-                ports = [p for p, r in self.state.replicas.items() if r.model in diff.affected]
-                if ports:
-                    print(f"[ROUTER] reload: unloading {list(unloaded)} (gpus {gpus})", flush=True)
-                    async with asyncio.TaskGroup() as tg:
-                        for port in ports:
-                            tg.create_task(self._kill_replica(port))
-                for mid in diff.affected:
-                    self.state.forget(mid)
-                self.config = config
-                self.settings = config.router
-                self.placement = placement
-                self.state.placement = placement
-            finally:
-                if lease is not None:
-                    await asyncio.shield(lease.release())
-                self._wake.set()
+            previous, previous_placement = self.config, self.placement
+            diff = diff_configs(previous, config)
+            # P2.7: revoke the leases on diff.affected here, before the swap below waits on the GPUs
+            # (a lease renews, so waiting it out could block a reload forever). A reload that then
+            # rolls back leaves them revoked: the holders were told, and must ask again.
+            unloaded = await self._swap_config(diff.affected, config, placement)
             print(f"[ROUTER] reload applied: affected {sorted(diff.affected)}, removed {sorted(diff.removed)}, "
                   f"added {sorted(diff.added)}, [openai] only {sorted(diff.openai_only)}", flush=True)
-            reloaded: list[str] = []
-            failed: dict[str, str] = {}
-            for mid in unloaded:
-                if mid not in self.config.models:
-                    continue # removed: stays unloaded
-                try:
-                    await self._load(mid, "reload")
-                    reloaded.append(mid)
-                except Exception as exc:
-                    print(f"[ROUTER] reload: {mid} did not come back: {exc}", flush=True)
-                    failed[mid] = str(exc)
-            return ReloadResult(diff=diff, unloaded=unloaded, reloaded=tuple(reloaded), failed=failed)
+            reloaded, failed = await self._reload_models(unloaded)
+            if not failed:
+                return ReloadResult(diff=diff, unloaded=unloaded, reloaded=reloaded, failed=failed, config=config)
+            print(f"[ROUTER] reload: {sorted(failed)} did not come back, rolling back to the previous config", flush=True)
+            await self._swap_config(diff.affected | diff.added, previous, previous_placement)
+            restored, rollback_failed = await self._reload_models(unloaded)
+            if rollback_failed:
+                print(f"[ROUTER] reload rollback: {sorted(rollback_failed)} did not come back on the previous config "
+                      "either; it stays", flush=True)
+            return ReloadResult(diff=diff, unloaded=unloaded, reloaded=reloaded, failed=failed, config=previous,
+                                rolled_back=True, restored=restored, rollback_failed=rollback_failed)
+
+    async def _swap_config(self, models: Iterable[str], config: LoadedConfig, placement: Placement) -> tuple[str, ...]:
+        """
+        Stops every replica of models and swaps config in, under their GPUs' exclusive lease
+
+        The GPUs are those of the models the running config places (where their
+        replicas are), so taking them waits out the in-flight work exactly as an
+        unload does, and a load of one of them that started first finishes and is
+        then stopped. The swap happens while the lease is held, so a load queued
+        meanwhile plans against the incoming config once it gets the GPUs (a model
+        that config lacks fails as unknown there), and no live replica ever runs
+        from a config other than the current one.
+
+        Returns:
+            The models that were resident when the lease was taken, sorted
+        """
+        models = frozenset(models)
+        gpus = sorted({g for mid in models if mid in self.config.models for g in self.placement.gpus_of(mid)})
+        lease = await self.locks.exclusive(gpus) if gpus else None
+        try:
+            self.reap_dead()
+            resident = tuple(sorted(models & self.state.loaded_models()))
+            ports = [p for p, r in self.state.replicas.items() if r.model in models]
+            if ports:
+                print(f"[ROUTER] reload: unloading {list(resident)} (gpus {gpus})", flush=True)
+                async with asyncio.TaskGroup() as tg:
+                    for port in ports:
+                        tg.create_task(self._kill_replica(port))
+            for mid in models:
+                self.state.forget(mid)
+            self.config = config
+            self.settings = config.router
+            self.placement = placement
+            self.state.placement = placement
+        finally:
+            if lease is not None:
+                await asyncio.shield(lease.release())
+            self._wake.set()
+        return resident
+
+    async def _reload_models(self, models: Iterable[str]) -> tuple[tuple[str, ...], dict[str, str]]:
+        """Loads each of models the current config still has (trigger "reload"); (loaded, model -> reason)."""
+        loaded: list[str] = []
+        failed: dict[str, str] = {}
+        for mid in models:
+            if mid not in self.config.models:
+                continue # removed: stays unloaded
+            try:
+                await self._load(mid, "reload")
+                loaded.append(mid)
+            except Exception as exc:
+                print(f"[ROUTER] reload: {mid} did not come back: {exc}", flush=True)
+                failed[mid] = str(exc)
+        return tuple(loaded), failed
 
     # Requests
 
@@ -921,7 +974,7 @@ class Scheduler:
         is_streaming = bool(request.pop("is_streaming", False))
         if self.status is Status.STOPPING:
             # Nothing joins the queue mid-stop, or it would be wiped unanswered.
-            future.set_exception(RuntimeError("Router is stopping"))
+            future.set_exception(RouterStopping("Router is stopping"))
             return future
         if not self._running:
             await self.start()
@@ -1027,7 +1080,7 @@ class Scheduler:
                     except asyncio.CancelledError:
                         # stop() cancelled the owner mid-load: this entry is in neither the queue nor the forwards.
                         if not entry.future.done() and not entry.dropped:
-                            entry.future.set_exception(RuntimeError("Router is stopping"))
+                            entry.future.set_exception(RouterStopping("Router is stopping"))
                         raise
                     except Exception as exc:
                         print(f"[ROUTER] failed to load {entry.model}: {exc}", flush=True)
@@ -1095,7 +1148,7 @@ class Scheduler:
             self._abandoned.discard(entry.future)
             return
         if not entry.future.done():
-            entry.future.set_exception(RuntimeError("Router is stopping"))
+            entry.future.set_exception(RouterStopping("Router is stopping"))
 
     async def _record(self, data: dict[str, Any] | None, entry: Pending) -> None:
         if not data or self._record_history is None:

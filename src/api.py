@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse, Response, HTMLRes
 from fastapi.staticfiles import StaticFiles
 from config import ConfigError, RestartRequired
 from router import LLMRouter, Envelope, HistoryRow, ReloadResult
-from scheduler import UnknownModel
+from scheduler import RouterStopping, UnknownModel
 from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
 import ollama_compat
@@ -166,8 +166,8 @@ async def router_restart():
 def reload_body(result: ReloadResult) -> dict:
     """A reload's outcome as the /router/reload reply (and the SIGHUP log line)"""
     diff = result.diff
-    return {
-        "success": not result.failed,
+    body = {
+        "success": not result.rolled_back,
         "affected": sorted(diff.affected),
         "removed": sorted(diff.removed),
         "added": sorted(diff.added),
@@ -175,7 +175,15 @@ def reload_body(result: ReloadResult) -> dict:
         "unloaded": list(result.unloaded),
         "reloaded": list(result.reloaded),
         "failed": result.failed,
+        "rolled_back": result.rolled_back,
     }
+    if result.rolled_back:
+        # The previous config is back; restored / rollback_failed say whether its models came back on it.
+        body["error"] = {"message": f"{', '.join(sorted(result.failed))} failed to load on the new config; "
+                                    "the previous config was restored", "code": "reload_failed"}
+        body["restored"] = list(result.restored)
+        body["rollback_failed"] = result.rollback_failed
+    return body
 
 @app.post("/router/reload")
 async def router_reload():
@@ -188,9 +196,12 @@ async def router_reload():
     runs the same reload.
 
     Returns:
-        200 with what changed, unloaded, reloaded and failed to reload; 400 with
-        the loader's message for an invalid file and 409 for a restart-only
-        [router] key (both leave the running config as it was); 503 while stopping
+        200 with what changed, unloaded and reloaded; 422 reload_failed when a
+        reloaded model failed to come back, with its worker's reason, after
+        rolling back to the previous config (restored / rollback_failed say how
+        that went); 400 with the loader's message for an invalid file and 409 for
+        a restart-only [router] key; 503 while stopping. Every refusal leaves the
+        running config as it was.
     """
     r = get_router()
     try:
@@ -199,8 +210,12 @@ async def router_reload():
         return JSONResponse(status_code=409, content={"success": False, "error": {"message": str(e), "code": "restart_required"}})
     except ConfigError as e:
         return JSONResponse(status_code=400, content={"success": False, "error": {"message": str(e), "code": "invalid_config"}})
-    except RuntimeError as e:
+    except RouterStopping as e:
         return JSONResponse(status_code=503, content={"success": False, "error": {"message": str(e), "code": "router_stopping"}})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"success": False, "error": {"message": str(e), "code": "reload_error"}})
+    if result.rolled_back:
+        return JSONResponse(status_code=422, content=reload_body(result))
     return reload_body(result)
 
 # overwrites /model/load /model/unload
