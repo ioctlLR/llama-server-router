@@ -4,7 +4,8 @@ Status: P0, P1 and P2 done and merged into `amd-monitoring-param-tags`
 (2026-10-08), deployed to `/opt` and soak-exercised (see "Rollout from P2").
 P3 + P3.5 next (`p3-local-build.md`); P3-0 to P3-3 done, on what is now the
 integration branch (see Sequencing, Branching). Decided 2026-10-16: P2.5 (one model,
-one file) and P2.6 (config hot reload) come before P3-4. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+one file) and P2.6 (config hot reload) come before P3-4. P2.5 merged 2026-10-16
+(`40325e7`), not deployed: `/opt` needs its configs converted first. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
@@ -547,8 +548,8 @@ next tier up.
   caller to answer.
 - **Affected models are unloaded, the rest stay loaded.** A model is affected
   when anything that shapes its spawn changed: its own file outside `[openai]`,
-  its engine's entry (`binary`, `defaults`, `vulkan_devices`: one engine edit
-  affects every model on it), or, for Strata, the referenced JSON (hashed at
+  its engine's entry (`binary`, `defaults`, `vulkan_devices`, `env`: one engine
+  edit affects every model on it), or, for Strata, the referenced JSON (hashed at
   load, so an edit to that file counts). An `[openai]`-only change applies
   without an unload.
 - `[router]` keys split into live tunables and restart-only ones (`api_port`,
@@ -559,6 +560,20 @@ next tier up.
   swap the frozen config, reload the affected models still configured (trigger
   `reload` in `/router/loads`). A removed model stays unloaded and its queued
   requests fail as unknown; a new one loads on first request or `/models/load`.
+- **`env` per engine** (added 2026-10-16): `[engines.<name>.env]`, string values,
+  set on every process spawned for that engine, over the router's own
+  environment. It is for settings with no command-line equivalent; the example
+  that prompted it is a llama.cpp Vulkan regression, in builds newer than the one
+  deployed, that needs an env var to hide the iGPU (what keeps `/opt` on the
+  older build). The router's per-replica masks are applied after it and always
+  win: `CUDA_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES` (and
+  `GGML_VK_VISIBLE_DEVICES` on an engine with `vulkan_devices`) in `env` are a
+  `ConfigError` naming the key, not silently overridden. The `--list-devices`
+  startup log runs with the engine's `env`, so it shows what the replicas see.
+  A Strata engine's `env` reaches `serve/server.py` and through it the engine
+  child; the Strata JSON's own `env` stays the engine's. `ROCR_VISIBLE_DEVICES`
+  (today required from `/etc/environment` by `run.sh`) can move into the ROCm
+  engine's `env`.
 
 **Exit criteria**
 
@@ -566,6 +581,8 @@ next tier up.
   replica's command and mask match the current config.
 - An `[openai]`-only edit reloads with no load event; an edit to one model's
   `[args]` unloads and reloads that model only; a bad file changes nothing.
+- A contract test shows an engine `env` key reaching the replica's environment,
+  the router's mask winning, and a mask key in `env` refused at load.
 
 ## P3 — Footprint, advisory only
 
