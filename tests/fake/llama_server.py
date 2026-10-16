@@ -238,7 +238,9 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
         return {"id": ident, "object": "chat.completion", "created": CREATED, "model": model,
                 "choices": [{"index": 0, "logprobs": None, "finish_reason": "stop",
                              "message": {"role": "assistant", "content": content}}],
-                "usage": usage, "timings": timings}
+                "usage": usage, "timings": timings,
+                # what the router forwarded, for tests of the fields it fills in
+                "fake_received": {"reasoning_effort": body.get("reasoning_effort")}}
 
     @app.get("/props")
     async def props(model: str | None = None):

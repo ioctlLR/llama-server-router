@@ -2,7 +2,7 @@ import asyncio
 import json
 import re
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException
@@ -15,6 +15,7 @@ from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
 import ollama_compat
 import openai_spec
+import request_defaults
 from footprint.sampler import FootprintSampler
 
 app = FastAPI()
@@ -769,8 +770,10 @@ async def proxy(full_path: str, request: Request):
     }
 
     # detect streaming: try to parse JSON and check "stream" field
+    parsed_body: Any = None
     try:
         parsed = cast(ProxyBody, json.loads(raw_body))
+        parsed_body = parsed
         envelope["is_streaming"] = parsed.get("stream", False)
         # include parsed model in envelope so the router can check it
         if "model" in parsed:
@@ -786,6 +789,15 @@ async def proxy(full_path: str, request: Request):
     requested_model = envelope.get("model", None)
     if not(requested_model is None) and not(requested_model in r.config.models):
         return _model_not_found(requested_model)
+
+    # the model's default effort, unless the request names its own (read per request: a reload applies it)
+    if requested_model is not None:
+        filled = request_defaults.fill_reasoning_effort(f"/{full_path}", parsed_body,
+                                                        r.models_config.get(requested_model))
+        if filled is not None:
+            envelope["body"] = json.dumps(filled).encode()
+            # the client's Content-Length sized the old body; httpx sizes the new one
+            envelope["headers"] = {k: v for k, v in envelope["headers"].items() if k.lower() != "content-length"}
 
     is_streaming = envelope.get("is_streaming", False)
 
