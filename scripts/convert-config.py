@@ -15,7 +15,12 @@ Usage:
 
 --check reloads the written set with the router's own loader and compares,
 per model, the preset the router will hand llama-server against the old
-section over [*], plus instances, gpus and binary.
+section over [*], plus instances, gpus and binary. It compares by key name: an
+alias pair the loader does not know (`ngl` in [*], `n-gpu-layers` in the
+section) lands as two keys in the one generated section, where llama.cpp picks
+by key order, not by layer. The definitive check is llama-server's own: start
+the binary bare on the old presets.ini and on each generated preset (all device
+masks empty, --no-models-autoload) and compare /models status.args.
 """
 
 from __future__ import annotations
