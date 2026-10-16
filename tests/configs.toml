@@ -10,7 +10,7 @@ load_timeout = 300.0
 # A swap needs the whole model to fit alone, so refuse to run on a busy card
 min_free_vram_mib = 20000
 
-# Copied verbatim into the generated config.json as its ROUTER section
+# Copied verbatim into the generated router.toml's [router] table
 [Router.settings]
 MAX_MODELS_PER_GPU = 1
 EVICTION_POLICY = "lru"
@@ -28,7 +28,7 @@ START_RETRIES = 1
 GRACEFUL_KILL_TIMEOUT = 5.0
 NUM_GPUS = 1
 
-# The [*] section of the generated presets.ini
+# The generated router.toml's engine defaults (what presets.ini's [*] was)
 [Presets]
 jinja = true
 fa = true

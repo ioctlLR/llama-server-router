@@ -9,7 +9,6 @@ before Future completed". Cleanup still finished, so only the exit status and
 the log showed it; a supervisor reading the status would see every stop fail.
 """
 
-import configparser
 import os
 import signal
 import subprocess
@@ -19,6 +18,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from core import tomlw
 from core.fake_boot import boot_router, fake_cfg
 
 pytestmark = pytest.mark.contract
@@ -47,15 +47,10 @@ def test_shutdown_signal_exits_zero_and_stops_once(tmp_path: Path, sig: signal.S
         proc.stop()
 
 
-def _slow_stream(config_json: Path, presets_ini: Path) -> None:
+def _slow_stream(_router_path: Path, models_dir: Path) -> None:
     """Every fake model streams over 60 s, far past the test's deadline."""
-    parser = configparser.ConfigParser(strict=False)
-    parser.read(presets_ini)
-    for section in parser.sections():
-        if section != "*":
-            parser.set(section, "fake-stream-s", "60")
-    with presets_ini.open("w") as f:
-        parser.write(f)
+    for model_file in models_dir.glob("*.toml"):
+        tomlw.edit(model_file, lambda d: d["args"].__setitem__("fake-stream-s", 60))
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])

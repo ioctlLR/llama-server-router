@@ -1,19 +1,21 @@
 """
-All three /v1/models source paths, over the fake llama-server: addon, filter, synthesize
+/v1/models has one path: config and files, never a process
 
-One builder (api_addon.build_models_report) serves every path, and every row on
-every path leaves with the four fields OpenAI's Model object requires.
+Every configured model gets a complete row whether or not anything is loaded:
+llama.cpp's rich meta from its weights' GGUF header, input modalities from its
+mmproj's header, the per-slot context from its preset (or [openai]), and the
+four fields OpenAI's Model object requires. Loading a model changes nothing in
+the listing, since no replica is asked.
 """
 
-import json
-import time
 from pathlib import Path
 
 import httpx
 import pytest
 
+from core import tomlw
 from core.fake_boot import RouterProcess, boot_router, fake_cfg
-from llama_server import CREATED
+from core.gguf_files import write_mmproj, write_model
 
 pytestmark = pytest.mark.contract
 
@@ -35,31 +37,6 @@ def get_models(proc: RouterProcess) -> dict[str, dict]:
     return {row["id"]: row for row in body["data"]}
 
 
-def get_models_with_upstream(proc: RouterProcess, timeout: float = 20.0) -> dict[str, dict]:
-    """
-    Polls /v1/models until the rows carry the upstream stamp (llama.cpp owned_by)
-
-    The idle metadata supervisor boots asynchronously after the router's API
-    is ready, so the first listing can be the synthesized fallback; the proxy
-    rows land within a second or two.
-
-    Args:
-        proc (RouterProcess)   : the running router
-        timeout (float)        : seconds to wait for upstream-stamped rows
-
-    Returns:
-        dict[str, dict]: the rows keyed by model id, proxy-backed
-    """
-    deadline = time.monotonic() + timeout
-    while True:
-        rows = get_models(proc)
-        if any(r.get("owned_by") == "llama.cpp" for r in rows.values()):
-            return rows
-        if time.monotonic() > deadline:
-            raise AssertionError(f"no upstream-stamped rows within {timeout}s: {rows}\n{proc.tail_log()}")
-        time.sleep(0.25)
-
-
 def assert_openai_fields(rows: list[dict]) -> None:
     """Every row carries the four required OpenAI Model fields, typed"""
     for row in rows:
@@ -69,78 +46,89 @@ def assert_openai_fields(rows: list[dict]) -> None:
         assert isinstance(row["owned_by"], str) and row["owned_by"], row
 
 
-def test_addon_path_prices_and_stamps_every_row(tmp_path: Path) -> None:
-    """models.json present: pricing lands, context_length is config-owned, fields complete"""
-    def patch(config_path: Path, presets_path: Path) -> None:
-        (config_path.parent / "models.json").write_text(json.dumps({
-            "FakeModel0-p2": {"pricing": {"input": 0.4, "output": 0.8}, "context_length": 2048},
-            "FakeModel1-p2": {},
-        }))
+def real_weights(tmp_path: Path):
+    """A boot patch pointing FakeModel0 at a tiny GGUF with an mmproj, FakeModel1 at one without"""
+    weights = write_model(tmp_path / "weights.gguf")
+    mmproj = write_mmproj(tmp_path / "mmproj.gguf", vision=True)
 
-    proc = boot_router(tmp_path, fake_cfg(), patch)
+    def patch(_router_path: Path, models_dir: Path) -> None:
+        def point(d: dict, with_mmproj: bool) -> None:
+            d["args"]["model"] = str(weights)
+            if with_mmproj:
+                d["args"]["mmproj"] = str(mmproj)
+        tomlw.edit(models_dir / "FakeModel0-p2.toml", lambda d: point(d, True))
+        tomlw.edit(models_dir / "FakeModel1-p2.toml", lambda d: point(d, False))
+    return patch
+
+
+def test_rich_meta_for_every_row_with_nothing_loaded(tmp_path: Path) -> None:
+    """Nothing loaded, no process running: every row still has llama.cpp's meta and its modalities"""
+    proc = boot_router(tmp_path, fake_cfg(), real_weights(tmp_path))
     try:
-        rows = get_models_with_upstream(proc)
-        assert set(rows) == {"FakeModel0-p2", "FakeModel1-p2"}
-        assert_openai_fields(list(rows.values()))
-        priced = rows["FakeModel0-p2"]
-        assert priced["pricing"]["prompt"] == "0.0000004"
-        assert priced["context_length"] == 2048
-        # upstream meta survives the addon overlay (idle supervisor proxy is live)
-        assert priced["meta"]["arch"] == "llama"
-        # the discovery fields follow context_length, not llama.cpp's own n_ctx
-        assert priced["max_model_len"] == 2048
-        assert priced["meta"]["n_ctx"] == 2048
-    finally:
-        proc.stop()
-
-
-def test_filter_path_stamps_configured_models_without_upstream_rows(tmp_path: Path) -> None:
-    """No models.json: upstream rows pass through, a configured model with no
-    upstream row still leaves with created and owned_by"""
-    def patch(config_path: Path, presets_path: Path) -> None:
-        cfg = json.loads(config_path.read_text())
-        cfg["LLM"]["Ghost-p2"] = {"num_instance": 1, "gpus": [0]}
-        config_path.write_text(json.dumps(cfg))
-
-    proc = boot_router(tmp_path, fake_cfg(), patch)
-    try:
-        rows = get_models_with_upstream(proc)
-        assert set(rows) == {"FakeModel0-p2", "FakeModel1-p2", "Ghost-p2"}
-        assert_openai_fields(list(rows.values()))
-        ghost = rows["Ghost-p2"]
-        assert ghost["owned_by"] == "llama-router"
-        assert ghost["object"] == "model"
-        # no preset window, so nothing to mirror
-        assert "max_model_len" not in ghost and "meta" not in ghost
-        # rows the fake does serve keep llama.cpp's own stamp and meta
-        served = rows["FakeModel0-p2"]
-        assert served["created"] == CREATED
-        assert served["owned_by"] == "llama.cpp"
-        assert served["context_length"] == 512  # per_slot_ctx: 1024 // 2 slots
-        # llama.cpp's meta.n_ctx is the whole 1024 across both slots; clients get one slot's
-        assert served["max_model_len"] == 512
-        assert served["meta"]["n_ctx"] == 512
-        assert served["meta"]["n_ctx_train"] == 1024
-    finally:
-        proc.stop()
-
-
-def test_synthesize_path_stamps_rows_with_no_supervisor(tmp_path: Path) -> None:
-    """No live supervisor at all: rows are synthesized from config + presets,
-    and still carry the four required fields"""
-    dead = tmp_path / "dead-llama-server.sh"
-    dead.write_text("#!/bin/sh\nexit 1\n")
-    dead.chmod(0o755)
-    cfg = fake_cfg(llama_server=str(dead), settings={"HEALTH_CHECK_TIMEOUT": 2.0})
-    proc = boot_router(tmp_path, cfg)
-    try:
+        assert httpx.get(f"{proc.base_url}/router", timeout=10.0).json()["ports"] == []
         rows = get_models(proc)
         assert set(rows) == {"FakeModel0-p2", "FakeModel1-p2"}
         assert_openai_fields(list(rows.values()))
         for row in rows.values():
-            assert row["owned_by"] == "llama-router"
+            meta = row["meta"]
+            assert (meta["vocab_type"], meta["n_vocab"], meta["n_ctx_train"], meta["n_embd"], meta["n_params"],
+                    meta["ftype"]) == (2, 6, 262144, 5120, 40, "Q5_K - Medium"), meta
+            assert meta["size"] > 0
             assert row["context_length"] == 512  # per_slot_ctx: 1024 // 2 slots
-            assert row["meta"] == {"n_ctx_train": 512, "n_ctx": 512}
-            assert row["max_model_len"] == 512
+            assert row["max_model_len"] == 512 and meta["n_ctx"] == 512
+            assert row["owned_by"] == "llamacpp"
+        assert rows["FakeModel0-p2"]["architecture"]["input_modalities"] == ["text", "image"]
+        assert rows["FakeModel1-p2"]["architecture"]["input_modalities"] == ["text"]
+        assert httpx.get(f"{proc.base_url}/router", timeout=10.0).json()["ports"] == [], "the listing spawned nothing"
+    finally:
+        proc.stop()
+
+
+def test_listing_is_the_same_loaded_or_not(tmp_path: Path) -> None:
+    """No replica is proxied: loading a model leaves its row exactly as it was"""
+    proc = boot_router(tmp_path, fake_cfg(), real_weights(tmp_path))
+    try:
+        before = get_models(proc)
+        r = httpx.post(f"{proc.base_url}/models/load", json={"model": "FakeModel0-p2"}, timeout=30.0)
+        assert r.status_code == 200, proc.tail_log()
+        assert get_models(proc) == before
+    finally:
+        proc.stop()
+
+
+def test_openai_table_prices_and_owns_context(tmp_path: Path) -> None:
+    """[openai] lands: pricing as decimal strings, its context_length over the preset's"""
+    def patch(_router_path: Path, models_dir: Path) -> None:
+        tomlw.edit(models_dir / "FakeModel0-p2.toml", lambda d: d.__setitem__(
+            "openai", {"pricing": {"input": 0.4, "output": 0.8}, "context_length": 2048}))
+
+    proc = boot_router(tmp_path, fake_cfg(), patch)
+    try:
+        rows = get_models(proc)
+        assert_openai_fields(list(rows.values()))
+        priced = rows["FakeModel0-p2"]
+        assert priced["pricing"]["prompt"] == "0.0000004"
+        assert priced["context_length"] == 2048
+        # the discovery fields follow context_length, not the preset's per-slot window
+        assert priced["max_model_len"] == 2048 and priced["meta"]["n_ctx"] == 2048
+        assert rows["FakeModel1-p2"]["context_length"] == 512
+    finally:
+        proc.stop()
+
+
+def test_model_with_no_preset_or_weights_still_gets_a_complete_row(tmp_path: Path) -> None:
+    """A model with an empty [args] (no weights file, no ctx-size) leaves with created and owned_by"""
+    def patch(_router_path: Path, models_dir: Path) -> None:
+        tomlw.write(models_dir / "Ghost-p2.toml", {"engine": "llama", "gpus": [0], "args": {}})
+
+    proc = boot_router(tmp_path, fake_cfg(), patch)
+    try:
+        rows = get_models(proc)
+        assert set(rows) == {"FakeModel0-p2", "FakeModel1-p2", "Ghost-p2"}
+        assert_openai_fields(list(rows.values()))
+        ghost = rows["Ghost-p2"]
+        assert ghost["owned_by"] == "llamacpp" and ghost["object"] == "model"
+        # no preset window and no readable weights: nothing to mirror, no meta
+        assert "max_model_len" not in ghost and "meta" not in ghost and "context_length" not in ghost
     finally:
         proc.stop()

@@ -16,6 +16,7 @@ return value, never raised. model_files: llama.cpp's preset model plus its
 the strata-config JSON.
 """
 
+import configparser
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from config import load_config
+from core import tomlw
 
 pytestmark = pytest.mark.unit
 
@@ -74,22 +76,31 @@ def pc():
     return pagecache
 
 
-@pytest.fixture(autouse=True)
-def _no_models_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """models.json is looked up beside config.json, not wherever the shell points"""
-    monkeypatch.delenv("MODELS_CONFIG_PATH", raising=False)
-
-
 def write_config(tmp_path: Path, llm: dict, presets: str) -> "object":
-    """A loaded config.json + presets.ini pair, the shape model_files takes"""
-    config = {
-        "LLM": llm,
-        "LLM-base-port": 30000,
-        "llama-server-executable": "/bin/llama-server",
-    }
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    (tmp_path / "presets.ini").write_text(presets)
-    return load_config(str(tmp_path / "config.json"), str(tmp_path / "presets.ini"))
+    """
+    A loaded router.toml + models/ set, the shape model_files takes
+
+    Args:
+        llm (dict)      : model id -> {"engine": "strata", "config": path} or {} (llama.cpp)
+        presets (str)   : INI text; a section's keys become that llama.cpp model's [args]
+    """
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.read_string(presets)
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(exist_ok=True)
+    for mid, entry in llm.items():
+        if entry.get("engine") == "strata":
+            body = {"engine": "strata", "config": entry["config"]}
+        else:
+            body = {"engine": "llama", "args": dict(parser[mid]) if parser.has_section(mid) else {}}
+        tomlw.write(models_dir / f"{mid}.toml", body)
+    tomlw.write(tmp_path / "router.toml", {
+        "router": {"llm_base_port": 30000},
+        "engines": {"llama": {"type": "llama.cpp", "binary": "/bin/llama-server"},
+                    "strata": {"type": "strata", "venv": "/fake/venv"}},
+    })
+    return load_config(str(tmp_path / "router.toml"), str(models_dir))
 
 
 # ---------------------------------------------------------------------------
@@ -203,8 +214,7 @@ def test_no_subprocess_is_used(pc) -> None:
 
 def test_examples_big_model_files(pc) -> None:
     """The examples/ config: a single-file llama.cpp model reports exactly its preset model"""
-    loaded = load_config(str(EXAMPLES / "config.json"), str(EXAMPLES / "presets.ini"),
-                         str(EXAMPLES / "models.json"))
+    loaded = load_config(str(EXAMPLES / "router.toml"), str(EXAMPLES / "models"))
     files = pc.model_files("Big-Model", loaded)
     assert files == [Path("/models/big-model.gguf")]
 
@@ -221,7 +231,7 @@ def test_llama_cpp_model_with_shards_and_mmproj(pc, tmp_path: Path) -> None:
         f.write_bytes(b"gguf")
     loaded = write_config(
         tmp_path,
-        {"M": {"num_instance": 1, "gpus": [0]}},
+        {"M": {}},
         f"[M]\nmodel = {main}\nmmproj = {mmproj}\n",
     )
     assert pc.model_files("M", loaded) == sorted([main, shard2, mmproj])
@@ -235,13 +245,13 @@ def test_llama_cpp_shards_that_do_not_exist_are_not_listed(pc, tmp_path: Path) -
     main = weights / "model-00001-of-00002.gguf"
     main.write_bytes(b"gguf")
     # main exists; model-00002-of-00002.gguf does not
-    loaded = write_config(tmp_path, {"M": {"num_instance": 1, "gpus": [0]}},
+    loaded = write_config(tmp_path, {"M": {}},
                           f"[M]\nmodel = {main}\n")
     assert pc.model_files("M", loaded) == [main]
 
 
 def test_strata_files_are_the_existing_path_args(pc, tmp_path: Path) -> None:
-    """Strata: every path-valued arg in the strata-config JSON that exists (a named one that is missing is not listed)"""
+    """Strata: every path-valued arg in the engine JSON that exists (a named one that is missing is not listed)"""
     data = tmp_path / "strata-data"
     data.mkdir()
     pack = data / "pack.bin"
@@ -265,7 +275,7 @@ def test_strata_files_are_the_existing_path_args(pc, tmp_path: Path) -> None:
         ],
         "cwd": str(tmp_path),
         "tokenizer": str(tmp_path / "absent-tokenizer"),  # not in the arg set
-        "model_name": "flash",
+        "model_name": "Flash",
         "log": str(tmp_path / "absent.log"),
         "lib_dirs": [str(tmp_path / "absent-libs")],
         "port": 8080,
@@ -278,8 +288,7 @@ def test_strata_files_are_the_existing_path_args(pc, tmp_path: Path) -> None:
     }))
     loaded = write_config(
         tmp_path,
-        {"Flash": {"engine": "strata", "venv": "/fake/venv",
-                   "strata-config": str(strata_cfg)}},
+        {"Flash": {"engine": "strata", "config": str(strata_cfg)}},
         "",
     )
     assert pc.model_files("Flash", loaded) == sorted([pack, native, ple, profile])
@@ -334,7 +343,7 @@ def test_mmproj_with_percent_sign_is_not_dropped(pc, tmp_path: Path) -> None:
     mmproj.write_bytes(b"gguf")
     loaded = write_config(
         tmp_path,
-        {"M": {"num_instance": 1, "gpus": [0]}},
+        {"M": {}},
         f"[M]\nmodel = {main}\nmmproj = {mmproj}\n",
     )
     files = pc.model_files("M", loaded)
@@ -380,14 +389,14 @@ def test_unsearchable_directory_skips_files_not_reported(pc, tmp_path: Path) -> 
 
 
 def test_empty_mmproj_does_not_become_cwd(pc, tmp_path: Path) -> None:
-    """An empty mmproj value in presets INI must not produce Path('.') in model_files"""
+    """An empty mmproj value in [args] must not produce Path('.') in model_files"""
     weights = tmp_path / "weights"
     weights.mkdir()
     main = weights / "model.gguf"
     main.write_bytes(b"gguf")
     loaded = write_config(
         tmp_path,
-        {"M": {"num_instance": 1, "gpus": [0]}},
+        {"M": {}},
         f"[M]\nmodel = {main}\nmmproj = \n",
     )
     files = pc.model_files("M", loaded)
@@ -408,7 +417,7 @@ def test_shard_sibling_directory_not_listed(pc, tmp_path: Path) -> None:
     (shard2_dir / "inner.txt").write_bytes(b"inner")
     loaded = write_config(
         tmp_path,
-        {"M": {"num_instance": 1, "gpus": [0]}},
+        {"M": {}},
         f"[M]\nmodel = {shard1}\n",
     )
     files = pc.model_files("M", loaded)

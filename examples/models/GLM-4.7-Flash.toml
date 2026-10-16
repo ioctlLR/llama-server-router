@@ -1,0 +1,11 @@
+engine = "vulkan"
+gpus = [2]
+instances = 1
+
+[args]
+model = "/models/GLM-4.7-Flash-IQ4_XS.gguf"
+c = 65536
+b = 16384
+ub = 512
+parallel = 4
+

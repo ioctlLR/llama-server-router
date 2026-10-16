@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from core import tomlw
 from core.fake_boot import boot_router, fake_cfg
 
 pytestmark = pytest.mark.contract
@@ -21,11 +22,9 @@ pytestmark = pytest.mark.contract
 WORKER_LINE = "invalid device: Vulkan1"
 
 
-def add_fake_fail(config_path: Path, presets_path: Path) -> None:
-    text = presets_path.read_text()
-    marker = "[FakeModel0-p2]\n"
-    assert marker in text
-    presets_path.write_text(text.replace(marker, f"{marker}fake-fail = {WORKER_LINE}\n"))
+def add_fake_fail(_router_path: Path, models_dir: Path) -> None:
+    # A key in [args] reaches the replica's generated preset untouched, where the fake reads it.
+    tomlw.edit(models_dir / "FakeModel0-p2.toml", lambda d: d["args"].__setitem__("fake-fail", WORKER_LINE))
 
 
 def test_load_failure_carries_the_workers_error_line(tmp_path: Path) -> None:

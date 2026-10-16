@@ -12,13 +12,13 @@ invariants the scheduler's prose promises:
   that GPU: no lease without a lock, no lock without a request;
 - a replica that has ports but is not yet hosting its model exists only under a
   load's exclusive lock: no model has ports without a lease;
-- the idle metadata supervisor is never a replica, never shares a port or a pid
-  with one, and is dead whenever a real replica is loaded;
 - every child the router spawned is one it still tracks (no orphans), masked to
   its model's GPUs, and signalled the way it was spawned (session group for
-  Strata, leader only for llama.cpp);
+  Strata, leader only for llama.cpp); a llama.cpp child was handed a preset
+  naming its own model and no other;
 - once everything is released and drained, no lock, lease, swap or request is
-  left behind, and router.stop() leaves no child alive.
+  left behind, nothing at all runs while no model is loaded, and router.stop()
+  leaves no child alive.
 
 The explicit tests at the bottom pin the sequences the plan calls out: a client
 that cancels while its model is loading, a crash that reloads on the next
@@ -47,11 +47,11 @@ pytestmark = pytest.mark.stateful
 # Two GPUs, one resident model per GPU. A has two replicas; D spans both GPUs
 # (so loading it evicts on both); S runs on Strata (own session, no /models/load).
 MODELS: dict[str, dict[str, Any]] = {
-    "A": {"num_instance": 2, "gpus": [0]},
-    "B": {"num_instance": 1, "gpus": [0]},
-    "C": {"num_instance": 1, "gpus": [1]},
-    "D": {"num_instance": 1, "gpus": [0, 1]},
-    "S": {"num_instance": 1, "gpus": [1], "engine": "strata"},
+    "A": {"instances": 2, "gpus": [0]},
+    "B": {"instances": 1, "gpus": [0]},
+    "C": {"instances": 1, "gpus": [1]},
+    "D": {"instances": 1, "gpus": [0, 1]},
+    "S": {"instances": 1, "gpus": [1], "engine": "strata"},
 }
 MODEL_IDS = sorted(MODELS)
 SETTLE = 0.015 # seconds the loop runs after a step; polls are 1 ms
@@ -84,18 +84,10 @@ class InprocRouter:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.world = FakeWorld()
-        config_path, presets_path = write_inproc_configs(self.work_dir, models, settings_overrides)
-        self.router = LLMRouter(str(config_path), str(presets_path),
+        router_path, models_dir = write_inproc_configs(self.work_dir, models, settings_overrides)
+        self.router = LLMRouter(str(router_path), str(models_dir),
                                 spawner=self.world.spawn, transport=self.world.transport)
         self.router._history_db_path = str(self.work_dir / "history.db")
-        self.reconciled_since_crash = True
-        original = self.router.scheduler._reconcile_idle_supervisor
-
-        async def reconcile_and_note() -> None:
-            await original()
-            self.reconciled_since_crash = True
-
-        self.router.scheduler._reconcile_idle_supervisor = reconcile_and_note
         self.run(self.router.start())
 
     def run(self, coro: Any) -> Any:
@@ -196,23 +188,20 @@ def check_invariants(ctx: InprocRouter) -> None:
                 for g in model_gpus[child.model]:
                     assert snap.gpus[g].writer, f"port {port} loading {child.model} without gpu {g} locked"
 
-    # The idle supervisor is never a replica.
-    assert snap.idle_port not in snap.replicas
-    assert snap.idle_pid not in {r.pid for r in snap.replicas.values()}
-
-    # No orphans: every live child is a tracked replica or the idle supervisor.
-    tracked = {r.pid for r in snap.replicas.values()} | ({snap.idle_pid} if snap.idle_alive else set())
+    # No orphans: every live child is a tracked replica.
+    tracked = {r.pid for r in snap.replicas.values()}
     for child in ctx.world.alive():
         assert child.pid in tracked, f"live {child.kind} pid {child.pid} on port {child.port} is untracked"
 
-    # Each child carries the mask of the model it hosts and the signalling mode it was spawned with.
+    # Each child carries the mask of the model it hosts and the signalling mode it was spawned with,
+    # and a llama.cpp child knows one model only: the preset it was handed names nothing else.
     for child in ctx.world.children.values():
-        if child.kind == "idle":
-            assert child.env["CUDA_VISIBLE_DEVICES"] == "" and child.env["HIP_VISIBLE_DEVICES"] == ""
-            assert child.env["GGML_VK_VISIBLE_DEVICES"] == ""
-            assert not child.session
-            continue
         assert child.session == (child.kind == "strata")
+        if child.kind == "llama":
+            named = set(child.app.state.presets)
+            assert len(named) == 1, f"pid {child.pid} was handed a preset naming {sorted(named)}"
+            if child.model is not None:
+                assert named == {child.model}, f"pid {child.pid} hosts {child.model} from a preset for {named}"
         if child.model is not None:
             mask = ",".join(str(g) for g in model_gpus[child.model])
             assert child.env["CUDA_VISIBLE_DEVICES"] == mask and child.env["HIP_VISIBLE_DEVICES"] == mask
@@ -257,7 +246,7 @@ class SchedulerMachine(RuleBasedStateMachine):
 
     @rule(data=st.data())
     def crash_replica(self, data: st.DataObject) -> None:
-        live = sorted(c.port for c in self.ctx.world.alive() if c.kind != "idle")
+        live = sorted(c.port for c in self.ctx.world.alive())
         if not live:
             return
         self.ctx.crash(data.draw(st.sampled_from(live)))
@@ -296,10 +285,10 @@ class SchedulerMachine(RuleBasedStateMachine):
         loaded = self.ctx.run(self.ctx.router.get_loaded_models()) # reaps dead replicas, as /router/models does
         snap = self.ctx.snapshot()
         assert all(r.alive and r.model is not None for r in snap.replicas.values()), snap
-        if loaded:
-            assert not snap.idle_alive, f"idle supervisor alive beside {loaded}"
-        elif self.ctx.reconciled_since_crash:
-            assert snap.idle_alive, "nothing loaded and no idle supervisor"
+        if not loaded:
+            # With nothing loaded, no engine process runs at all (P2.5: no idle supervisor).
+            alive = [(c.kind, c.port) for c in self.ctx.world.alive()]
+            assert not alive, f"nothing loaded but children alive: {alive}"
         self.recorder.check_resident_times() # times tracks residents, once everything has settled
         self.ops.clear()
         event(f"loaded after drain: {len(loaded)}")
@@ -310,7 +299,7 @@ class SchedulerMachine(RuleBasedStateMachine):
         self.recorder.check()
 
     def teardown(self) -> None:
-        spawned = [c for c in self.ctx.world.children.values() if c.kind != "idle"]
+        spawned = list(self.ctx.world.children.values())
         event(f"replicas spawned: {min(len(spawned), 6)}")
         event(f"replicas killed by the router: {min(sum(1 for c in spawned if c.signals), 6)}")
         event(f"crashed: {min(sum(1 for c in spawned if c.returncode == 137), 3)}")

@@ -14,8 +14,10 @@ from monitor import AMDGPUMonitor, GPUMonitor, StatusTimeline
 from footprint import sampler as footprint_sampler
 from translate.translate import TranslationService
 
-ROUTER_CONFIG_PATH  = os.environ.get("ROUTER_CONFIG_PATH", "/configs/config.json")
-LLAMA_PRESETS_PATH  = os.environ.get("LLAMA_PRESETS_PATH", "/configs/presets.ini")
+# router.toml; the model files are read from MODELS_DIR, default models/ beside it (config.models_dir_for)
+ROUTER_CONFIG_PATH  = os.environ.get("ROUTER_CONFIG_PATH",
+                                     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                                  "configs", "router.toml"))
 ROUTER_HOST         = os.environ.get("ROUTER_HOST", "0.0.0.0")
 
 
@@ -41,7 +43,7 @@ def _print_status(router: LLMRouter):
     Args:
         router (LLMRouter): The router whose state should be printed
     """
-    api_port = router.config.api_port
+    api_port = router.config.router.api_port
     print(f"[main] LLM Router listening on port {api_port}", flush=True)
     print(f"[main] status : {router.status.value}", flush=True)
     print(f"[main] instances: {router.ports()}", flush=True)
@@ -55,7 +57,7 @@ async def main():
     installs signal handlers, and runs uvicorn until shutdown
     """
     try:
-        router = LLMRouter(ROUTER_CONFIG_PATH, LLAMA_PRESETS_PATH)
+        router = LLMRouter(ROUTER_CONFIG_PATH)
     except ConfigError as exc:
         print(f"[main] config error, not starting:\n{exc}", flush=True)
         sys.exit(2)
@@ -116,7 +118,7 @@ async def main():
 
     asyncio.create_task(_monitor_loop())
 
-    api_port = router.config.api_port
+    api_port = router.config.router.api_port
     config = uvicorn.Config(app=api.app, host=ROUTER_HOST, port=api_port, log_level="info")
     loop = asyncio.get_running_loop()
     shutdown: asyncio.Task[None] | None = None

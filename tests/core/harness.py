@@ -20,6 +20,8 @@ from typing import Any, BinaryIO
 
 import httpx
 
+from core import tomlw
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = REPO_ROOT / "tests" / "configs.toml"
 
@@ -123,69 +125,54 @@ def llama_server(cfg: dict[str, Any]) -> str:
     return os.environ.get("LLAMA_SERVER", str(cfg["Router"]["llama_server"]))
 
 
-def _ini_value(value: bool | int | float | str) -> str:
-    """
-    Renders one preset value the way llama.cpp's INI parser expects it
-
-    Args:
-        value: A bool, number or string from the test configuration.
-
-    Returns:
-        The string written to the right of the equals sign.
-    """
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
-
-
 def write_configs(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path]:
     """
-    Writes the router JSON and the llama.cpp presets INI the test router boots from
+    Writes the router.toml and the models/<id>.toml files the test router boots from
 
     Each model is emitted once per slot count, so changing the slot count is a
-    model swap and never an edit to a file a live process already read.
+    model swap and never an edit to a file a live process already read. One
+    llama.cpp engine, "llama", carries the [Presets] keys as its defaults.
 
     Args:
         cfg: The parsed test configuration.
-        work_dir: The directory both generated files land in.
+        work_dir: The directory both land in (models/ beneath it).
 
     Returns:
-        The (config.json, presets.ini) paths.
+        The (router.toml, models directory) paths.
     """
     slot_counts = sorted(set(int(n) for n in cfg["Models"]["slot_counts"]))
-    llm: dict[str, Any] = {}
-    sections: list[tuple[str, dict[str, Any]]] = []
+    models_dir = work_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    for stale in models_dir.glob("*.toml"):
+        stale.unlink()
     for index in (0, 1):
         model = cfg["Models"][f"model_{index}"]
         for slots in slot_counts:
             name = model_id(cfg, index, slots)
-            llm[name] = {"num_instance": 1, "gpus": list(model["gpus"])}
-            sections.append((name, {
-                "model": str(weights_path(cfg, index)),
-                "c": int(cfg["Models"]["per_slot_ctx"]) * slots,
-                "b": int(model["b"]),
-                "ub": int(model["ub"]),
-                "parallel": slots,
-            }))
+            tomlw.write(models_dir / f"{name}.toml", {
+                "engine": "llama",
+                "gpus": list(model["gpus"]),
+                "instances": 1,
+                "args": {
+                    "model": str(weights_path(cfg, index)),
+                    "c": int(cfg["Models"]["per_slot_ctx"]) * slots,
+                    "b": int(model["b"]),
+                    "ub": int(model["ub"]),
+                    "parallel": slots,
+                },
+            })
 
-    router_config = {
-        "LLM": llm,
-        "ROUTER": cfg["Router"]["settings"],
-        "API-port": int(cfg["Router"]["api_port"]),
-        "LLM-base-port": int(cfg["Router"]["llm_base_port"]),
-        "llama-server-executable": llama_server(cfg),
-    }
-    config_path = work_dir / "config.json"
-    config_path.write_text(json.dumps(router_config, indent=2) + "\n")
-
-    lines = ["[*]"]
-    lines += [f"{key} = {_ini_value(value)}" for key, value in cfg["Presets"].items()]
-    for name, section in sections:
-        lines += ["", f"[{name}]"]
-        lines += [f"{key} = {_ini_value(value)}" for key, value in section.items()]
-    presets_path = work_dir / "presets.ini"
-    presets_path.write_text("\n".join(lines) + "\n")
-    return config_path, presets_path
+    router_path = tomlw.write(work_dir / "router.toml", {
+        "router": {
+            "api_port": int(cfg["Router"]["api_port"]),
+            "llm_base_port": int(cfg["Router"]["llm_base_port"]),
+            **cfg["Router"]["settings"],
+        },
+        "engines": {
+            "llama": {"type": "llama.cpp", "binary": llama_server(cfg), "defaults": dict(cfg["Presets"])},
+        },
+    })
+    return router_path, models_dir
 
 
 class RouterProcess:
@@ -212,15 +199,15 @@ class RouterProcess:
 
     def start(self) -> None:
         """
-        Generates the config pair, spawns the router and waits for its API
+        Generates the router.toml and model files, spawns the router and waits for its API
 
         Raises:
             RuntimeError: If the router exits early or never answers /router.
         """
-        config_path, presets_path = write_configs(self.cfg, self.work_dir)
+        router_path, models_dir = write_configs(self.cfg, self.work_dir)
         env = dict(os.environ)
-        env["ROUTER_CONFIG_PATH"] = str(config_path)
-        env["LLAMA_PRESETS_PATH"] = str(presets_path)
+        env["ROUTER_CONFIG_PATH"] = str(router_path)
+        env["MODELS_DIR"] = str(models_dir)
         env["ROUTER_HOST"] = self.host
         env["HISTORY_DB_PATH"] = str(self.work_dir / "monitor" / "history.db")
         self._log = open(self.log_path, "wb")

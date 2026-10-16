@@ -1,12 +1,12 @@
 """
 The GPU mask the router hands its llama-server children
 
-CUDA_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES carry the router's GPU ids: the
-pinned mask for replicas, empty for the idle metadata supervisor. Vulkan numbers
-devices its own way (an iGPU can be Vulkan0), so GGML_VK_VISIBLE_DEVICES goes
-through ROUTER.VULKAN_DEVICES: translated when the map is set, inherited when it
-is not, and always empty for the idle supervisor. A shim that records its
-environment before exec'ing the fake server proves it.
+CUDA_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES carry the router's GPU ids, the
+model's pinned mask. Vulkan numbers devices its own way (an iGPU can be
+Vulkan0), so GGML_VK_VISIBLE_DEVICES goes through the engine's vulkan_devices:
+translated when the map is set, inherited when it is not. Nothing is spawned
+until a model is asked for: with nothing loaded, no llama-server runs. A shim
+that records its environment before exec'ing the fake server proves it.
 """
 
 import json
@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from core import tomlw
 from core.fake_boot import FAKE_SERVER, boot_router, fake_cfg
 
 pytestmark = pytest.mark.contract
@@ -73,22 +74,35 @@ def write_shim(tmp_path: Path) -> tuple[Path, Path]:
     return shim, dump
 
 
-def launches(tmp_path: Path, settings: dict | None = None) -> tuple[list[dict], list[dict], str]:
+def vulkan_patch(devices: list[int] | None):
+    """A boot patch setting the engine's vulkan_devices (None: no patch)"""
+    if devices is None:
+        return None
+
+    def patch(router_path: Path, _models_dir: Path) -> None:
+        tomlw.edit(router_path, lambda d: d["engines"]["llama"].__setitem__("vulkan_devices", devices))
+    return patch
+
+
+def launches(tmp_path: Path, vulkan: list[int] | None = None) -> tuple[list[dict], list[dict], str]:
     """
     Boots a router over the shim, loads one model, and returns what was spawned
 
     Args:
         tmp_path (Path)         : scratch directory
-        settings (dict | None)  : ROUTER overrides
+        vulkan (list | None)    : the engine's vulkan_devices
 
     Returns:
-        tuple: (idle supervisor launches, replica launches, router log tail)
+        tuple: (launches before any request, replica launches, router log tail)
     """
     shim, dump = write_shim(tmp_path)
-    proc = boot_router(tmp_path, fake_cfg(llama_server=str(shim), settings=settings))
+    proc = boot_router(tmp_path, fake_cfg(llama_server=str(shim)), patch=vulkan_patch(vulkan))
     try:
-        # The first request follows the idle supervisor's launch at start, then
-        # loads the model: one launch with an empty mask, one with the pinned mask.
+        time.sleep(0.5)
+        before = read_entries(dump)
+        status = httpx.get(f"{proc.base_url}/router", timeout=10.0).json()
+        assert status["ports"] == [] and status["instances"] == {}, status
+        # The first request loads the model: one launch, with the pinned mask.
         resp = httpx.post(
             f"{proc.base_url}/v1/chat/completions",
             json={"model": "FakeModel0-p2", "messages": [{"role": "user", "content": "hi"}]},
@@ -99,37 +113,41 @@ def launches(tmp_path: Path, settings: dict | None = None) -> tuple[list[dict], 
         entries: list[dict] = []
         while time.monotonic() < deadline:
             entries = read_entries(dump)
-            if any(e["cuda"] == "" for e in entries) and any(e["cuda"] == "0" for e in entries):
+            if any(e["cuda"] == "0" for e in entries):
                 break
             time.sleep(0.2)
-        idle = [e for e in entries if e["cuda"] == ""]
         replicas = [e for e in entries if e["cuda"] == "0"]
-        assert idle, f"idle supervisor never launched through the shim: {entries}"
         assert replicas, f"no replica launch recorded with the pinned mask: {entries}"
-        return idle, replicas, proc.tail_log(200)
+        assert len(entries) == len(replicas), f"a launch without the pinned mask: {entries}"
+        return before, replicas, proc.tail_log(200)
     finally:
         proc.stop()
 
 
 def test_without_vulkan_map_the_vulkan_mask_is_inherited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """No map: replicas get CUDA/HIP only and Vulkan picks its own device; idle hides all"""
+    """No map: replicas get CUDA/HIP only and Vulkan picks its own device"""
     monkeypatch.delenv("GGML_VK_VISIBLE_DEVICES", raising=False)
-    idle, replicas, _ = launches(tmp_path)
-    assert idle[0]["hip"] == "" and idle[0]["vk"] == ""
+    _before, replicas, _ = launches(tmp_path)
     assert replicas[0]["hip"] == "0" and replicas[0]["vk"] == "unset"
 
 
+def test_nothing_runs_until_a_model_is_asked_for(tmp_path: Path) -> None:
+    """With nothing loaded, no llama-server is running: no launch at startup, none in /router"""
+    before, replicas, _ = launches(tmp_path)
+    assert before == [], f"launched with nothing loaded: {before}"
+    assert len(replicas) == 1
+
+
 def test_vulkan_map_translates_router_gpu_to_vulkan_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """VULKAN_DEVICES [1]: router GPU 0 is Vulkan1 for the replica, and the map is logged"""
+    """vulkan_devices [1]: router GPU 0 is Vulkan1 for the replica, and the map is logged"""
     monkeypatch.delenv("GGML_VK_VISIBLE_DEVICES", raising=False)
-    idle, replicas, log = launches(tmp_path, {"VULKAN_DEVICES": [1]})
-    assert idle[0]["vk"] == ""
+    _before, replicas, log = launches(tmp_path, vulkan=[1])
     assert replicas[0]["cuda"] == "0" and replicas[0]["hip"] == "0" and replicas[0]["vk"] == "1"
-    assert "GPU 0 -> Vulkan1 (Fake dGPU" in log
+    assert "engine llama: GPU 0 -> Vulkan1 (Fake dGPU" in log
 
 
 def test_vulkan_map_missing_a_pinned_gpu_fails_startup(tmp_path: Path) -> None:
     """A map with no entry for a pinned GPU stops the router instead of guessing"""
     shim, _ = write_shim(tmp_path)
-    with pytest.raises(RuntimeError, match="VULKAN_DEVICES"):
-        boot_router(tmp_path, fake_cfg(llama_server=str(shim), settings={"VULKAN_DEVICES": []}))
+    with pytest.raises(RuntimeError, match="engines.llama.vulkan_devices"):
+        boot_router(tmp_path, fake_cfg(llama_server=str(shim)), patch=vulkan_patch([]))

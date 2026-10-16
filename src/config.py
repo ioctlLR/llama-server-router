@@ -1,28 +1,42 @@
 """
-One typed loader for the router's three config files
+One typed loader for the router's config: router.toml plus one file per model
 
-config.json (router + per-model placement) and models.json (the /v1/models
-addon layer) are owned by the router, so they are validated strictly: frozen
-Pydantic models with extra="forbid", so a misspelled key is a startup error that
-names the key and the file instead of a silent no-op. The presets INI is
-llama.cpp's format and is handed to llama-server by path; the loader only parses
-the keys the router itself reads and leaves every other key to llama.cpp.
+router.toml holds the [router] settings and the engines ([engines.<name>], an
+object keyed by name). Each model lives in models/<id>.toml, the id being the
+file stem: its engine, GPUs and instance count, its llama.cpp preset keys
+([args]) and its /v1/models overlay ([openai]). A Strata model names its
+engine's own JSON (config = "<path>") instead of carrying [args]; that file is
+the engine's, read here only to check it serves the model and to find its log
+and GGUF.
+
+Everything the router owns is a frozen Pydantic model with extra="forbid", so a
+misspelled key is a startup error that names the key and the file. [args] is
+llama.cpp's passthrough: the loader types only the keys the router reads (see
+PRESET_KEYS) and hands every key to llama-server as the INI it generates per
+replica (ModelCfg.preset_items). TOML is read with the standard library's
+tomllib.
 """
 
 from __future__ import annotations
 
-import configparser
+import hashlib
 import json
 import os
+import re
+import tomllib
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, NonNegativeInt, PositiveInt, ValidationError, field_validator, model_validator
+from pydantic import (BaseModel, ConfigDict, Field, NonNegativeFloat, NonNegativeInt, PositiveInt, StrictBool,
+                      StrictFloat, StrictInt, StrictStr, ValidationError, field_validator, model_validator)
 
 # Kept in step with api_addon.STANDARD_EFFORTS / DISABLE_KEYWORDS, which report them.
 Effort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
 DisableKeyword = Literal["none", "lowest", "qwen"]
 GpuSpec = int | str
+# One INI value: the generated preset is flat, so [args] and defaults hold scalars only.
+Scalar = StrictBool | StrictInt | StrictFloat | StrictStr
 
 
 class ConfigError(Exception):
@@ -35,12 +49,14 @@ class _Strict(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# config.json
+# router.toml
 # ---------------------------------------------------------------------------
 
 
 class RouterSettings(_Strict):
-    """Scheduler tunables from config.json's ROUTER section; every key optional."""
+    """router.toml's [router] table: ports and the scheduler tunables; only llm_base_port is required."""
+    api_port: int = 8000 # the router's own API port
+    llm_base_port: int # the first port a replica may take
     HEALTH_CHECK_INTERVAL: NonNegativeFloat = 1.0 # seconds between health polls
     HEALTH_CHECK_TIMEOUT: NonNegativeFloat = 30.0 # max seconds to wait for /health
     UNLOAD_POLL_INTERVAL: NonNegativeFloat = 0.5 # seconds between polls waiting for unload to finish
@@ -56,7 +72,6 @@ class RouterSettings(_Strict):
     QUEUE_HEAD_GRACE: NonNegativeFloat = 0.0 # seconds a blocked head tolerates cache hits jumping it (0 = arrival order is absolute)
     NUM_GPUS: PositiveInt | None = None # override for GPU detection
     STRICT_OPENAI_MODELS: bool = False # public /v1/models rows carry only OpenAI Model fields
-    VULKAN_DEVICES: list[NonNegativeInt] | None = None # router GPU i -> Vulkan device index; None leaves GGML_VK_VISIBLE_DEVICES inherited
 
     @field_validator("EVICTION_POLICY", mode="before")
     @classmethod
@@ -64,61 +79,43 @@ class RouterSettings(_Strict):
         return v.lower() if isinstance(v, str) else v
 
 
-class ModelCfg(_Strict):
+class LlamaCppEngine(_Strict):
     """
-    One model's entry in config.json's LLM section
+    A llama-server build: its binary, the preset keys every model on it gets, and its Vulkan map
 
-    The optional executable overrides the global one, so a model can run a
-    different llama.cpp build. engine "strata" runs Strata's serve/server.py
-    under the venv's python instead of llama-server; strata-server defaults to
-    <venv>/../serve/server.py.
+    vulkan_devices maps router GPU i to the Vulkan device index, which Vulkan
+    numbers its own way (on the dev box Vulkan0 is the iGPU); absent, the
+    replicas inherit GGML_VK_VISIBLE_DEVICES. A ROCm or CUDA build has none.
     """
-    num_instance: PositiveInt = 1
-    gpus: GpuSpec | list[GpuSpec] | None = None # None -> [0]; -1 / "all" / "*" -> every GPU
-    llama_server_executable: str | None = Field(None, alias="llama-server-executable")
-    engine: Literal["llama.cpp", "strata"] = "llama.cpp"
-    venv: str | None = None
-    strata_server: str | None = Field(None, alias="strata-server")
-    strata_config: str | None = Field(None, alias="strata-config")
-
-    @field_validator("gpus")
-    @classmethod
-    def _gpu_ids(cls, v: GpuSpec | list[GpuSpec] | None) -> GpuSpec | list[GpuSpec] | None:
-        # Range checks need the detected GPU count, so they stay in LLMRouter._resolve_gpus.
-        for item in v if isinstance(v, list) else [v]:
-            if isinstance(item, str) and item.strip().lower() not in ("all", "*"):
-                raise ValueError(f"gpu id {item!r} is not an int, -1, 'all' or '*'")
-            if isinstance(item, int) and item < -1:
-                raise ValueError(f"gpu id {item} is negative (only -1, meaning all, is allowed)")
-        return v
-
-    @model_validator(mode="after")
-    def _strata_has_config(self) -> ModelCfg:
-        if self.is_strata and not self.strata_config:
-            raise ValueError("engine 'strata' requires strata-config")
-        return self
-
-    @property
-    def is_strata(self) -> bool:
-        return self.engine == "strata"
+    type: Literal["llama.cpp"]
+    binary: str
+    defaults: dict[str, Scalar] = Field(default_factory=dict) # what the presets INI's [*] was
+    vulkan_devices: list[NonNegativeInt] | None = None
 
 
-class RouterConfig(_Strict):
-    """config.json: the models the router may load, where, and the scheduler's knobs."""
-    LLM: dict[str, ModelCfg]
-    api_port: int = Field(8000, alias="API-port")
-    llm_base_port: int = Field(alias="LLM-base-port")
-    llama_server_executable: str = Field(alias="llama-server-executable")
-    router: RouterSettings = Field(default_factory=RouterSettings, alias="ROUTER")
+class StrataEngine(_Strict):
+    """Strata's serve/server.py under a venv's python; server defaults to <venv>/../serve/server.py."""
+    type: Literal["strata"]
+    venv: str
+    server: str | None = None
+
+
+Engine = Annotated[LlamaCppEngine | StrataEngine, Field(discriminator="type")]
+
+
+class RouterFile(_Strict):
+    """router.toml: the router settings and the engines, keyed by name."""
+    router: RouterSettings
+    engines: Annotated[dict[str, Engine], Field(min_length=1)]
 
 
 # ---------------------------------------------------------------------------
-# models.json
+# models/<id>.toml
 # ---------------------------------------------------------------------------
 
 
 class Architecture(_Strict):
-    """OpenRouter's architecture block, overlaid onto the upstream row."""
+    """OpenRouter's architecture block, overlaid onto the row the router derives."""
     modality: str | None = None
     input_modalities: list[str] | None = None
     output_modalities: list[str] | None = None
@@ -148,7 +145,7 @@ class Pricing(_Strict):
 
 
 class ModelAddon(_Strict):
-    """One model's models.json entry: the fields the router adds to /v1/models."""
+    """A model's [openai] table: the fields the router adds to its /v1/models row."""
     architecture: Architecture | None = None
     context_length: PositiveInt | None = None
     max_output_tokens: PositiveInt | None = None
@@ -158,126 +155,251 @@ class ModelAddon(_Strict):
     param_tags: list[str] | None = None
 
 
-class ModelsFile(_Strict):
-    """models.json: model id -> addon entry."""
-    models: dict[str, ModelAddon]
+class ModelFile(_Strict):
+    """One models/<id>.toml as written; resolved against its engine into a ModelCfg."""
+    engine: str
+    gpus: GpuSpec | list[GpuSpec] | None = None # None -> [0]; -1 / "all" / "*" -> every GPU
+    instances: PositiveInt = 1
+    args: dict[str, Scalar] | None = None # llama.cpp preset keys (llama.cpp engines only)
+    config: str | None = None # the engine's own JSON (strata engines only)
+    openai: ModelAddon = Field(default_factory=ModelAddon)
+
+    @field_validator("gpus")
+    @classmethod
+    def _gpu_ids(cls, v: GpuSpec | list[GpuSpec] | None) -> GpuSpec | list[GpuSpec] | None:
+        # Range checks need the detected GPU count, so they stay in replicas.resolve_gpus.
+        for item in v if isinstance(v, list) else [v]:
+            if isinstance(item, str) and item.strip().lower() not in ("all", "*"):
+                raise ValueError(f"gpu id {item!r} is not an int, -1, 'all' or '*'")
+            if isinstance(item, int) and item < -1:
+                raise ValueError(f"gpu id {item} is negative (only -1, meaning all, is allowed)")
+        return v
 
 
 # ---------------------------------------------------------------------------
-# presets INI (llama.cpp passthrough)
+# [args]: llama.cpp's passthrough, typed only where the router reads it
 # ---------------------------------------------------------------------------
+
+
+# The keys the router reads, by every spelling llama.cpp accepts in a preset (an option's
+# args without their dashes, common/preset.cpp get_map_key_opt).
+PRESET_KEYS: dict[str, tuple[str, ...]] = {
+    "model": ("m", "model"),
+    "ctx_size": ("c", "ctx-size"),
+    "parallel": ("np", "parallel"),
+    "cram": ("cram", "cache-ram"),
+    "ctk": ("ctk", "cache-type-k"),
+    "ctv": ("ctv", "cache-type-v"),
+    "mmproj": ("mm", "mmproj"),
+    "kv_unified_per_slot": ("kv-unified-per-slot",),
+    "n_predict": ("n", "predict", "n-predict"),
+}
+_INT_KEYS = {"ctx_size", "parallel", "cram", "kv_unified_per_slot", "n_predict"}
+_SPELLING = {spelling: name for name, spellings in PRESET_KEYS.items() for spelling in spellings}
+# llama.cpp's preset grammar (common/preset.cpp): ident ::= [a-zA-Z_] [a-zA-Z0-9_.-]*, and any
+# ';' or '#' in a value starts a comment, so neither can be written into the generated INI.
+_INI_KEY = re.compile(r"[a-zA-Z_][a-zA-Z0-9_.-]*")
 
 
 @dataclass(frozen=True)
 class PresetFacts:
-    """The preset keys the router reads for one model, after [*] fallback."""
+    """The preset keys the router reads for one model, after the engine defaults merge."""
     model: str | None = None
     ctx_size: int | None = None # "c" / "ctx-size"
     parallel: int | None = None # "np" / "parallel"
     cram: int | None = None # "cram" / "cache-ram", MiB
+    ctk: str | None = None # "ctk" / "cache-type-k"
+    ctv: str | None = None # "ctv" / "cache-type-v"
     mmproj: str | None = None # multimodal projector file; blank is "not set"
+    kv_unified_per_slot: int | None = None # the per-slot window under --kv-unified
+    n_predict: int | None = None # "n" / "predict" / "n-predict": the generation cap
 
     @property
     def context_window(self) -> int | None:
         """
-        The per-request context: llama.cpp splits -c evenly across --parallel slots
+        The per-request context
+
+        kv-unified-per-slot when set: llama-server sizes the unified pool as
+        parallel * per-slot and caps each slot at it. Otherwise llama.cpp splits
+        -c evenly across the --parallel slots.
 
         Returns:
-            floor(ctx_size / parallel), parallel defaulting to 1, or None without a ctx-size
+            The per-slot window, floor(ctx_size / parallel) without a per-slot key, or None
         """
+        if self.kv_unified_per_slot:
+            return self.kv_unified_per_slot
         if self.ctx_size is None:
             return None
         return self.ctx_size // max(self.parallel or 1, 1)
 
 
-_PRESET_KEYS: dict[str, tuple[str, ...]] = {
-    "model": ("model", "m"),
-    "ctx_size": ("c", "ctx-size"),
-    "parallel": ("np", "parallel"),
-    "cram": ("cram", "cache-ram"),
-    "mmproj": ("mmproj",),
-}
+def ini_value(value: bool | int | float | str) -> str:
+    """A TOML scalar as llama.cpp's INI reads it: bools as true/false, numbers by str()."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
 
 
-def load_presets(path: str, model_ids: list[str]) -> dict[str, PresetFacts]:
-    """
-    Parses the keys the router reads out of the presets INI
-
-    Each model's section overrides the [*] global, and either spelling of a key
-    is accepted. Every other key is llama.cpp's and is not read here. A missing
-    or unparseable file, or an unparseable value, is logged and treated as
-    unset, as llama-server reports it on its own when it reads the file.
-
-    Args:
-        path (str)              : The presets INI path
-        model_ids (list[str])   : The configured models to resolve facts for
-
-    Returns:
-        A {model_id: PresetFacts} map with an entry for every configured model
-    """
-    parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"), strict=False)
-    try:
-        read = parser.read(path)
-    except configparser.Error as exc:
-        print(f"[ROUTER] could not parse presets {path!r}: {exc}", flush=True)
-        read = []
-    if not read:
-        return {mid: PresetFacts() for mid in model_ids}
-
-    def value(model_id: str, keys: tuple[str, ...], raw: bool = False) -> str | None:
-        for section in (model_id, "*"):
-            for key in keys:
-                if parser.has_option(section, key):
-                    return parser.get(section, key, raw=raw)
-        return None
-
-    facts: dict[str, PresetFacts] = {}
-    for mid in model_ids:
-        found: dict[str, Any] = {}
-        for name, keys in _PRESET_KEYS.items():
-            # A path may hold a literal "%", which interpolation would reject.
-            raw = value(mid, keys, raw=(name == "mmproj"))
-            if raw is None:
-                continue
-            if name == "model":
-                found[name] = raw
-                continue
-            if name == "mmproj":
-                if raw.strip():
-                    found[name] = raw.strip()
-                continue
+def _check_ini_table(path: str, where: str, table: dict[str, Scalar]) -> list[str]:
+    """The lines of complaint about keys or values llama.cpp's INI grammar cannot carry."""
+    errors: list[str] = []
+    for key, value in table.items():
+        if not _INI_KEY.fullmatch(key):
+            errors.append(f"  {where}.{key}: not a llama.cpp option name")
+        text = ini_value(value)
+        if any(c in text for c in ";#\r\n"):
+            errors.append(f"  {where}.{key}: value {text!r} holds ';', '#' or a newline, which the preset INI cannot carry")
+        name = _SPELLING.get(key)
+        if name in _INT_KEYS:
             try:
-                found[name] = int(raw)
+                int(text)
             except ValueError:
-                print(f"[ROUTER] presets {path!r} [{mid}]: {keys[0]} = {raw!r} is not an int, ignoring", flush=True)
-        facts[mid] = PresetFacts(**found)
-    return facts
+                errors.append(f"  {where}.{key}: {text!r} is not an integer")
+        twins = [k for k in table if k != key and name is not None and _SPELLING.get(k) == name]
+        if twins and key < twins[0]:
+            errors.append(f"  {where}: {key} and {twins[0]} are the same llama.cpp option, set once")
+    return errors
+
+
+def merge_args(defaults: dict[str, Scalar], args: dict[str, Scalar]) -> dict[str, Scalar]:
+    """
+    The engine's defaults merged under the model's [args], as one preset section
+
+    The model wins on any key it sets. For the options the router knows by
+    every spelling (PRESET_KEYS), a model's spelling also drops the defaults'
+    other spellings, as llama.cpp's own [*] cascade would (it merges by option,
+    not by key name). Defaults come first, so the section reads like the old
+    [*] then the model's own section.
+    """
+    overridden = {_SPELLING[k] for k in args if k in _SPELLING}
+    merged = {k: v for k, v in defaults.items() if k not in args and _SPELLING.get(k) not in overridden}
+    merged.update(args)
+    return merged
+
+
+def preset_facts(merged: dict[str, Scalar]) -> PresetFacts:
+    """Reads the typed keys out of a merged preset section (checked as ints at load)."""
+    found: dict[str, Any] = {}
+    for key, value in merged.items():
+        name = _SPELLING.get(key)
+        if name is None:
+            continue
+        text = ini_value(value).strip()
+        if name in _INT_KEYS:
+            found[name] = int(text)
+        elif text:
+            found[name] = text
+    return PresetFacts(**found)
 
 
 # ---------------------------------------------------------------------------
-# Loader
+# Strata: by reference
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
+class StrataRef:
+    """
+    What the router reads out of a Strata model's engine JSON
+
+    The file is the engine's and is handed to Strata as it is (strata_command
+    overrides its port and gpu on the command line); sha256 is its hash at
+    load, so a later edit to it is visible.
+    """
+    config: str
+    log: str | None = None
+    native: str | None = None # the --native GGUF: the model's metadata source
+    vision: bool = False
+    args: tuple[str, ...] = ()
+    sha256: str = ""
+
+
+def _strata_ref(model_id: str, model_path: str, config: str) -> StrataRef:
+    """
+    Reads and checks a Strata model's engine JSON
+
+    Raises:
+        ConfigError: If the JSON is unreadable, or its model_name is not the model id
+    """
+    path = config if os.path.isabs(config) else os.path.join(os.path.dirname(model_path), config)
+    try:
+        raw = Path(path).read_bytes()
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"{model_path}: config {path!r} cannot be read as JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{model_path}: config {path!r} is not a JSON object")
+    if data.get("model_name") != model_id:
+        raise ConfigError(f"{model_path}: config {path!r} serves model_name {data.get('model_name')!r}, "
+                          f"not {model_id!r} (Strata has no flag for the name, so the file must match)")
+    args = data.get("args") if isinstance(data.get("args"), list) else []
+    args = tuple(str(a) for a in args)
+    native = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--native"), None)
+    log = data.get("log") if isinstance(data.get("log"), str) else None
+    return StrataRef(config=path, log=log, native=native, vision=bool(data.get("vision")),
+                     args=args, sha256=hashlib.sha256(raw).hexdigest())
+
+
+# ---------------------------------------------------------------------------
+# Resolved config
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ModelCfg:
+    """
+    One configured model, resolved against its engine
+
+    args is the model's own [args] exactly as written; preset_items() is what
+    llama-server is handed (the engine defaults merged under it), and facts the
+    typed keys read from that merge.
+    """
+    id: str
+    path: str # the models/<id>.toml it came from
+    engine: str
+    engine_cfg: LlamaCppEngine | StrataEngine
+    gpus: GpuSpec | list[GpuSpec] | None = None
+    instances: int = 1
+    args: dict[str, Scalar] = field(default_factory=dict)
+    facts: PresetFacts = field(default_factory=PresetFacts)
+    openai: ModelAddon = field(default_factory=ModelAddon)
+    strata: StrataRef | None = None
+
+    @property
+    def is_strata(self) -> bool:
+        return isinstance(self.engine_cfg, StrataEngine)
+
+    def merged_args(self) -> dict[str, Scalar]:
+        """The preset section as typed values: engine defaults under [args] (empty for Strata)."""
+        if not isinstance(self.engine_cfg, LlamaCppEngine):
+            return {}
+        return merge_args(self.engine_cfg.defaults, self.args)
+
+    def preset_items(self) -> dict[str, str]:
+        """The one preset section llama-server gets, as INI text values."""
+        return {k: ini_value(v) for k, v in self.merged_args().items()}
+
+
+@dataclass(frozen=True)
 class LoadedConfig:
-    """Everything the router reads from its config files, validated once at startup."""
-    router: RouterConfig
-    models: dict[str, ModelAddon] = field(default_factory=dict)
-    presets: dict[str, PresetFacts] = field(default_factory=dict)
-    models_path: str | None = None # the models.json actually read, if any
+    """Everything the router reads from router.toml and models/, validated once at startup."""
+    router: RouterSettings
+    engines: dict[str, LlamaCppEngine | StrataEngine]
+    models: dict[str, ModelCfg] # by id, in file-name order
+    router_path: str = ""
+    models_dir: str = ""
 
     def models_dict(self) -> dict[str, dict[str, Any]]:
         """
-        The models.json content as plain dicts, exactly the keys the file set
+        Every model's [openai] table as plain dicts, exactly the keys the file set
 
         The report builders (api_addon, ollama_compat) take dicts; dumping with
         exclude_unset hands them the file's own shape, now known to be valid.
 
         Returns:
-            A {model_id: entry} map
+            A {model_id: entry} map with an entry for every configured model
         """
-        return {mid: m.model_dump(exclude_unset=True) for mid, m in self.models.items()}
+        return {mid: m.openai.model_dump(exclude_unset=True) for mid, m in self.models.items()}
 
 
 def _format_errors(path: str, exc: ValidationError) -> str:
@@ -292,8 +414,19 @@ def _format_errors(path: str, exc: ValidationError) -> str:
         The message for ConfigError
     """
     lines = [f"{path}: invalid config"]
+    seen: set[str] = set()
     for err in exc.errors():
-        loc = ".".join(str(p) for p in err["loc"])
+        # A union's arms show up in the location: the engine type after engines.<name>, and one
+        # error per scalar type under a preset table's key. Drop them; keep the first per key.
+        parts = [str(p) for p in err["loc"]]
+        if len(parts) >= 3 and parts[0] == "engines" and parts[2] in ("llama.cpp", "strata"):
+            del parts[2]
+        if len(parts) >= 3 and parts[-3] in ("args", "defaults") and parts[-1] in ("bool", "int", "float", "str"):
+            del parts[-1]
+        loc = ".".join(parts)
+        if loc in seen:
+            continue
+        seen.add(loc)
         if err["type"] == "extra_forbidden":
             lines.append(f"  {loc}: unknown key")
         elif err["type"] == "missing":
@@ -303,66 +436,97 @@ def _format_errors(path: str, exc: ValidationError) -> str:
     return "\n".join(lines)
 
 
-def _read_json(path: str) -> Any:
+def _read_toml(path: str) -> dict[str, Any]:
     try:
-        with open(path, "r") as f:
-            return json.load(f)
-    except json.JSONDecodeError as exc:
-        raise ConfigError(f"{path}: not valid JSON: {exc}") from exc
-    except (OSError, UnicodeDecodeError) as exc:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: not valid TOML: {exc}") from exc
+    except OSError as exc:
         raise ConfigError(f"{path}: cannot be read: {exc}") from exc
 
 
-def models_path_for(router_config_path: str) -> str:
+def models_dir_for(router_path: str) -> str:
     """
-    Where models.json is looked for: MODELS_CONFIG_PATH, else beside config.json
+    Where the model files are looked for: MODELS_DIR, else models/ beside router.toml
 
     Args:
-        router_config_path (str): The config.json path
+        router_path (str): The router.toml path
 
     Returns:
-        The models.json path (it may not exist)
+        The models directory (it may not exist)
     """
-    return os.environ.get("MODELS_CONFIG_PATH") or os.path.join(os.path.dirname(router_config_path), "models.json")
+    return os.environ.get("MODELS_DIR") or os.path.join(os.path.dirname(os.path.abspath(router_path)), "models")
 
 
-def load_config(router_config_path: str, presets_path: str, models_path: str | None = None) -> LoadedConfig:
+def _load_model(path: Path, engines: dict[str, LlamaCppEngine | StrataEngine]) -> ModelCfg:
     """
-    Loads and validates config.json, models.json and the presets INI
+    Loads and resolves one models/<id>.toml
 
-    models.json is optional: a missing file means no addon layer. A present one
-    that fails to parse or validate is a startup error, like config.json.
+    Raises:
+        ConfigError: If the file is malformed, names an unknown engine, or mixes the engines' keys
+    """
+    mid, where = path.stem, str(path)
+    try:
+        mf = ModelFile.model_validate(_read_toml(where))
+    except ValidationError as exc:
+        raise ConfigError(_format_errors(where, exc)) from exc
+    engine = engines.get(mf.engine)
+    if engine is None:
+        raise ConfigError(f"{where}: engine {mf.engine!r} is not in router.toml's engines {sorted(engines)}")
+    if isinstance(engine, StrataEngine):
+        if mf.args is not None:
+            raise ConfigError(f"{where}: [args] is for llama.cpp engines; a Strata model names its JSON with config")
+        if not mf.config:
+            raise ConfigError(f"{where}: engine {mf.engine!r} is Strata, which requires config = \"<engine JSON>\"")
+        return ModelCfg(id=mid, path=where, engine=mf.engine, engine_cfg=engine, gpus=mf.gpus,
+                        instances=mf.instances, openai=mf.openai, strata=_strata_ref(mid, where, mf.config))
+    if mf.config is not None:
+        raise ConfigError(f"{where}: config is for Strata engines; a llama.cpp model carries [args]")
+    args = dict(mf.args or {})
+    errors = _check_ini_table(where, "args", args)
+    if errors:
+        raise ConfigError("\n".join([f"{where}: invalid config", *errors]))
+    merged = merge_args(engine.defaults, args)
+    return ModelCfg(id=mid, path=where, engine=mf.engine, engine_cfg=engine, gpus=mf.gpus,
+                    instances=mf.instances, args=args, facts=preset_facts(merged), openai=mf.openai)
+
+
+def load_config(router_path: str, models_dir: str | None = None) -> LoadedConfig:
+    """
+    Loads and validates router.toml and every models/<id>.toml
 
     Args:
-        router_config_path (str)    : config.json
-        presets_path (str)          : the presets INI handed to llama-server
-        models_path (str | None)    : models.json, defaulting to models_path_for(router_config_path)
+        router_path (str)          : router.toml
+        models_dir (str | None)    : the model files' directory, defaulting to models_dir_for(router_path)
 
     Returns:
         The validated config
 
     Raises:
-        ConfigError: If config.json or models.json is malformed or carries an unknown key
+        ConfigError: If a file is malformed, carries an unknown key, or references something that does not exist
     """
     try:
-        router = RouterConfig.model_validate(_read_json(router_config_path))
+        rf = RouterFile.model_validate(_read_toml(router_path))
     except ValidationError as exc:
-        raise ConfigError(_format_errors(router_config_path, exc)) from exc
+        raise ConfigError(_format_errors(router_path, exc)) from exc
+    errors: list[str] = []
+    for name, engine in rf.engines.items():
+        if isinstance(engine, LlamaCppEngine):
+            errors += _check_ini_table(router_path, f"engines.{name}.defaults", engine.defaults)
+    if errors:
+        raise ConfigError("\n".join([f"{router_path}: invalid config", *errors]))
 
-    models: dict[str, ModelAddon] = {}
-    models_path = models_path or models_path_for(router_config_path)
-    read_models: str | None = None
-    if os.path.exists(models_path):
-        raw = _read_json(models_path)
-        try:
-            models = ModelsFile.model_validate({"models": raw}).models
-        except ValidationError as exc:
-            # Drop the wrapper key so locations read as they do in the file.
-            raise ConfigError(_format_errors(models_path, exc).replace("  models.", "  ")) from exc
-        read_models = models_path
-        unknown = sorted(set(models) - set(router.LLM))
-        if unknown:
-            print(f"[ROUTER] {models_path}: entries for models not in config.json LLM, unused: {unknown}", flush=True)
-
-    presets = load_presets(presets_path, list(router.LLM))
-    return LoadedConfig(router=router, models=models, presets=presets, models_path=read_models)
+    models_dir = models_dir or models_dir_for(router_path)
+    if not os.path.isdir(models_dir):
+        raise ConfigError(f"{models_dir}: the models directory does not exist")
+    models: dict[str, ModelCfg] = {}
+    for path in sorted(Path(models_dir).glob("*.toml")):
+        cfg = _load_model(path, rf.engines)
+        models[cfg.id] = cfg
+    if not models:
+        raise ConfigError(f"{models_dir}: no models/<id>.toml files")
+    # Each engine's vulkan_devices is checked against its models' resolved GPUs in
+    # replicas.Placement.from_config, which knows the GPU count.
+    return LoadedConfig(router=rf.router, engines=dict(rf.engines), models=models,
+                        router_path=router_path, models_dir=models_dir)

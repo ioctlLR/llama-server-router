@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -47,7 +48,7 @@ def launcher_script(work_dir: Path, executable: str | None = None) -> Path:
         executable (str | None)       : interpreter, defaults to this pytest's
 
     Returns:
-        Path: the executable shim to name as llama-server-executable
+        Path: the executable shim to name as the engine's binary
     """
     path = work_dir / "fake-llama-server.sh"
     exe = executable or sys.executable
@@ -62,7 +63,7 @@ def fake_cfg(llama_server: str | None = None, settings: dict[str, Any] | None = 
 
     Args:
         llama_server (str | None)     : shim path, filled in by boot_router if None
-        settings (dict | None)        : overrides merged into the ROUTER section
+        settings (dict | None)        : overrides merged into router.toml's [router] table
 
     Returns:
         dict[str, Any]: a cfg ready for core.harness.write_configs
@@ -96,10 +97,11 @@ def fake_cfg(llama_server: str | None = None, settings: dict[str, Any] | None = 
 
 class PatchedRouterProcess(RouterProcess):
     """
-    RouterProcess with a hook to edit the generated config.json before boot
+    RouterProcess with a hook to edit the generated router.toml and model files before boot
 
-    Lets a test add an LLM entry the cfg builder cannot express (a model with no
-    preset section) or flip a ROUTER flag, without forking the harness.
+    Lets a test add a model the cfg builder cannot express (a model with no
+    [args]), edit one's [openai] table or flip a [router] flag, without forking
+    the harness (core.tomlw.edit rewrites a file through a dict).
     """
 
     def __init__(self, cfg: dict[str, Any], work_dir: Path,
@@ -108,14 +110,15 @@ class PatchedRouterProcess(RouterProcess):
         self._patch = patch
 
     def start(self) -> None:
-        """Generates the config pair, applies the patch, spawns and waits like the parent"""
-        config_path, presets_path = write_configs(self.cfg, self.work_dir)
+        """Generates router.toml and the model files, applies the patch, spawns and waits like the parent"""
+        router_path, models_dir = write_configs(self.cfg, self.work_dir)
         if self._patch is not None:
-            self._patch(config_path, presets_path)
-        self.port = int(json.loads(config_path.read_text())["API-port"])
+            self._patch(router_path, models_dir)
+        with open(router_path, "rb") as f:
+            self.port = int(tomllib.load(f)["router"]["api_port"])
         env = dict(os.environ)
-        env["ROUTER_CONFIG_PATH"] = str(config_path)
-        env["LLAMA_PRESETS_PATH"] = str(presets_path)
+        env["ROUTER_CONFIG_PATH"] = str(router_path)
+        env["MODELS_DIR"] = str(models_dir)
         env["ROUTER_HOST"] = self.host
         env["HISTORY_DB_PATH"] = str(self.work_dir / "monitor" / "history.db")
         self._log = open(self.log_path, "wb")
@@ -138,7 +141,7 @@ def boot_router(work_dir: Path, cfg: dict[str, Any],
     Args:
         work_dir (Path)   : scratch directory for configs, logs and the history DB
         cfg (dict)        : cfg from fake_cfg (ports are assigned here)
-        patch (Callable)  : called with (config.json, presets.ini) before spawn
+        patch (Callable)  : called with (router.toml, models directory) before spawn
 
     Returns:
         RouterProcess: the running router; the caller must stop() it

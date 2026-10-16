@@ -26,10 +26,10 @@ from scheduler import Scheduler, Status
 pytestmark = pytest.mark.stateful
 
 MODELS: dict[str, dict[str, Any]] = {
-    "A": {"num_instance": 1, "gpus": [0]},
-    "B": {"num_instance": 1, "gpus": [0]},
-    "C": {"num_instance": 1, "gpus": [1]},
-    "S": {"num_instance": 1, "gpus": [1], "engine": "strata"},
+    "A": {"instances": 1, "gpus": [0]},
+    "B": {"instances": 1, "gpus": [0]},
+    "C": {"instances": 1, "gpus": [1]},
+    "S": {"instances": 1, "gpus": [1], "engine": "strata"},
 }
 
 
@@ -39,10 +39,10 @@ class Harness:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.world = FakeWorld()
-        config_path, presets_path = write_inproc_configs(self.work_dir, models, settings)
-        loaded = load_config(str(config_path), str(presets_path))
-        placement = Placement.from_config(loaded.router, detect_num_gpus(loaded.router))
-        self.sched = Scheduler(loaded.router, str(presets_path), placement,
+        router_path, models_dir = write_inproc_configs(self.work_dir, models, settings)
+        loaded = load_config(str(router_path), str(models_dir))
+        placement = Placement.from_config(loaded, detect_num_gpus(loaded))
+        self.sched = Scheduler(loaded, placement,
                                spawner=self.world.spawn, transport=self.world.transport)
         self.run(self.sched.start())
 
@@ -90,20 +90,41 @@ def h() -> Harness:
         harness.close()
 
 
-def test_load_unload_and_the_idle_supervisor(h: Harness) -> None:
-    """start brings the idle supervisor; a load replaces it with a replica; unload brings it back"""
+def test_load_unload_and_nothing_runs_unloaded(h: Harness) -> None:
+    """start spawns nothing; a load spawns its replica; unload leaves no process at all"""
     view = h.sched.inspect()
-    assert view["idle"]["alive"] and not view["replicas"]
+    assert not view["replicas"] and not h.world.children, "nothing is spawned while nothing is loaded"
     assert h.run(h.sched.load_model("A")) is True
     view = h.sched.inspect()
-    assert not view["idle"]["alive"]
     assert [r["model"] for r in view["replicas"].values()] == ["A"]
     assert all(r["ready"] and r["alive"] for r in view["replicas"].values())
     assert h.sched.gpu_statuses() == {0: "idle", 1: "idle"}
     h.run(h.sched.unload_model("A"))
     view = h.sched.inspect()
-    assert view["idle"]["alive"] and not view["replicas"]
+    assert not view["replicas"] and not h.world.alive()
     assert all(not g["writer"] and g["readers"] == 0 for g in view["gpus"].values())
+
+
+def test_replica_preset_names_only_its_model(h: Harness) -> None:
+    """A replica is handed a one-section preset: the engine defaults merged under its [args]"""
+    assert h.run(h.sched.load_model("A")) is True
+    child = next(c for c in h.world.alive() if c.kind == "llama")
+    preset = Path(child.cmd[child.cmd.index("--models-preset") + 1])
+    assert preset.read_text().splitlines()[1:] == [
+        "[A]", "jinja = true", "model = /models/A.gguf", "c = 1024", "np = 2"]
+    assert "--no-models-autoload" in child.cmd
+    assert set(child.app.state.presets) == {"A"}
+    h.run(h.sched.stop())
+    assert not preset.exists() and not preset.parent.exists(), "stop() removes the generated presets"
+    h.run(h.sched.start())
+
+
+def test_modelless_request_with_nothing_loaded_asks_for_a_model(h: Harness) -> None:
+    """No idle supervisor answers a request naming no model: it fails with 'specify a model'"""
+    fut = send_modelless(h)
+    h.wait_for(fut, timeout=5.0)
+    assert isinstance(fut.exception(), RuntimeError) and "specify a model" in str(fut.exception())
+    assert not h.world.children
 
 
 def test_a_request_loads_serves_and_is_recorded(h: Harness) -> None:
@@ -126,7 +147,7 @@ def test_failed_load_reports_the_workers_error_line(h: Harness) -> None:
     assert "exit_code 1" in message
     view = h.sched.inspect()
     assert not any(g["writer"] for g in view["gpus"].values()), "the failed load released GPU 0"
-    assert not view["replicas"] and view["idle"]["alive"]
+    assert not view["replicas"] and not h.world.alive()
     # One attempt only: a deterministic failure is not retried (START_RETRIES is 2 here).
     assert sum(1 for c in h.world.children.values() if c.kind == "llama") == 1
 
@@ -150,7 +171,7 @@ def test_missing_executable_is_a_readable_failure() -> None:
         h.sched._spawner = no_such_binary
         with pytest.raises(RuntimeError, match="could not be spawned"):
             h.run(h.sched.load_model("A"))
-        assert h.sched.inspect()["idle"]["alive"]
+        assert not h.sched.inspect()["replicas"]
     finally:
         h.close()
 
@@ -195,7 +216,7 @@ def test_concurrent_loads_on_disjoint_gpus_get_distinct_ports(h: Harness) -> Non
     view = h.sched.inspect()
     assert sorted(r["model"] for r in view["replicas"].values()) == ["A", "C"]
     assert len(view["replicas"]) == 2 and not h.sched.state.reserved
-    assert all(c.port in view["replicas"] for c in h.world.alive() if c.kind != "idle")
+    assert all(c.port in view["replicas"] for c in h.world.alive())
 
 
 def test_a_load_on_an_inactive_router_starts_the_owner(h: Harness) -> None:
@@ -277,15 +298,15 @@ def test_submit_then_stop_in_the_same_iteration_does_not_hang(h: Harness) -> Non
     h.run(h.sched.start())
 
 
-def test_stop_right_after_start_leaves_no_idle_supervisor(h: Harness) -> None:
-    """start()'s idle-supervisor spawn is cancelled by a stop() racing it, so nothing survives"""
+def test_stop_right_after_start_leaves_nothing(h: Harness) -> None:
+    """A stop() racing start() leaves no child and an inactive scheduler"""
     assert h.run(h.sched.stop()) is True
     start = h.loop.create_task(h.sched.start())
     stop = h.loop.create_task(h.sched.stop())
     h.run(asyncio.wait_for(asyncio.gather(start, stop, return_exceptions=True), 10.0))
     h.settle()
     assert not h.world.alive(), [c.kind for c in h.world.alive()]
-    assert h.sched.state.idle is None
+    assert not h.sched.state.replicas
     h.run(h.sched.start())
 
 
@@ -361,7 +382,6 @@ def test_modelless_request_goes_to_a_ready_replica_on_its_own_gpus(h: Harness) -
     fut = send_modelless(h)
     h.wait_for(fut, timeout=5.0)
     assert fut.done() and fut.exception() is None, "served while A is still loading"
-    assert h.world.by_port[port_c].kind != "idle"
     view = h.sched.inspect()
     assert view["gpus"][0]["readers"] == 0 and view["gpus"][1]["readers"] == 0
     h.world.release_load("A")

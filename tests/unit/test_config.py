@@ -1,163 +1,244 @@
 """
-The typed config loader: config.json and models.json strict, the presets INI passthrough
+The typed config loader: router.toml and one models/<id>.toml per model
 
-An unknown key in a router-owned file is a startup error naming the key and the
-file; the examples load and round-trip unchanged; the presets loader reads only
-the keys the router uses and leaves every other key to llama.cpp.
+An unknown key in a router-owned table is a startup error naming the key and
+the file; examples/ loads; a model's [args] pass through to llama.cpp except
+for the keys the router reads, which are typed after the engine defaults merge
+under them; a Strata model's engine JSON must serve the model's own id.
 """
 
 import json
+import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from config import ConfigError, load_config, load_presets
+from config import ConfigError, load_config, merge_args
+from core import tomlw
 
 pytestmark = pytest.mark.unit
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
-MINIMAL = {
-    "LLM": {"M": {"num_instance": 1, "gpus": [0]}},
-    "LLM-base-port": 30000,
-    "llama-server-executable": "/bin/llama-server",
+ROUTER: dict[str, Any] = {
+    "router": {"llm_base_port": 30000},
+    "engines": {"llama": {"type": "llama.cpp", "binary": "/bin/llama-server"},
+                "strata": {"type": "strata", "venv": "/opt/strata/.venv"}},
 }
+MODEL: dict[str, Any] = {"engine": "llama", "gpus": [0], "args": {"model": "/m.gguf"}}
 
 
 @pytest.fixture(autouse=True)
 def _no_models_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """models.json is looked up beside config.json, not wherever the shell points"""
-    monkeypatch.delenv("MODELS_CONFIG_PATH", raising=False)
+    """models/ is looked up beside router.toml, not wherever the shell points"""
+    monkeypatch.delenv("MODELS_DIR", raising=False)
 
 
-def write(tmp_path: Path, config: dict, models: dict | None = None, presets: str = "") -> tuple[str, str]:
+def write(tmp_path: Path, router: dict[str, Any] = ROUTER, models: dict[str, dict[str, Any]] | None = None) -> str:
     """
-    Writes a config.json (and optionally models.json) plus a presets INI
+    Writes a router.toml and a models/ directory
 
     Args:
         tmp_path (Path)         : scratch directory
-        config (dict)           : config.json content
-        models (dict | None)    : models.json content, omitted when None
-        presets (str)           : presets INI text
+        router (dict)           : router.toml content
+        models (dict | None)    : model id -> its file's content (default: one model "M")
 
     Returns:
-        tuple[str, str]: the config.json and presets paths
+        str: the router.toml path (models/ is beside it)
     """
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    if models is not None:
-        (tmp_path / "models.json").write_text(json.dumps(models))
-    (tmp_path / "presets.ini").write_text(presets)
-    return str(tmp_path / "config.json"), str(tmp_path / "presets.ini")
+    (tmp_path / "models").mkdir(exist_ok=True)
+    for mid, body in (models if models is not None else {"M": MODEL}).items():
+        tomlw.write(tmp_path / "models" / f"{mid}.toml", body)
+    return str(tomlw.write(tmp_path / "router.toml", router))
 
 
-def with_(base: dict, **patch) -> dict:
-    """Deep-copies base and applies top-level overrides"""
+def with_(base: dict, path: str, value: Any) -> dict:
+    """Deep-copies base and sets one dotted path (None deletes it)"""
     out = json.loads(json.dumps(base))
-    out.update(patch)
+    *parents, last = path.split(".")
+    node = out
+    for key in parents:
+        node = node.setdefault(key, {})
+    if value is None:
+        node.pop(last, None)
+    else:
+        node[last] = value
     return out
 
 
-def test_examples_load_and_round_trip() -> None:
-    """examples/ validate, and dumping by alias gives back exactly the files' content"""
-    loaded = load_config(str(EXAMPLES / "config.json"), str(EXAMPLES / "presets.ini"),
-                         str(EXAMPLES / "models.json"))
-    raw_config = json.loads((EXAMPLES / "config.json").read_text())
-    raw_models = json.loads((EXAMPLES / "models.json").read_text())
-    assert loaded.router.model_dump(by_alias=True, exclude_unset=True) == raw_config
-    assert loaded.models_dict() == raw_models
+def test_examples_load_and_keep_their_openai_tables() -> None:
+    """examples/ validate, and each model's [openai] comes back exactly as the file set it"""
+    loaded = load_config(str(EXAMPLES / "router.toml"))
+    assert set(loaded.models) == {p.stem for p in (EXAMPLES / "models").glob("*.toml")}
+    for mid, entry in loaded.models_dict().items():
+        with open(EXAMPLES / "models" / f"{mid}.toml", "rb") as f:
+            assert entry == tomllib.load(f).get("openai", {}), mid
 
 
 def test_defaults_match_the_documented_ones(tmp_path: Path) -> None:
-    """A config with no ROUTER section gets the documented defaults"""
-    loaded = load_config(*write(tmp_path, MINIMAL))
-    s = loaded.router.router
+    """A router.toml with only llm_base_port gets the documented defaults"""
+    loaded = load_config(write(tmp_path))
+    s = loaded.router
     assert (s.MAX_MODELS_PER_GPU, s.EVICTION_POLICY, s.QUEUE_HEAD_GRACE, s.QUEUE_FORCE_LOAD_TIMEOUT) == (1, "lru", 0.0, 300.0)
-    assert s.EVICTION_COOLDOWN == 0.0 and s.VULKAN_DEVICES is None and s.STRICT_OPENAI_MODELS is False
-    assert loaded.router.api_port == 8000
-    assert loaded.models == {} and loaded.models_path is None
+    assert s.EVICTION_COOLDOWN == 0.0 and s.STRICT_OPENAI_MODELS is False and s.api_port == 8000
+    m = loaded.models["M"]
+    assert (m.engine, m.instances, m.gpus, m.is_strata) == ("llama", 1, [0], False)
+    assert loaded.models_dict() == {"M": {}}
 
 
-@pytest.mark.parametrize("config, where", [
-    (with_(MINIMAL, **{"API-prot": 1}), "API-prot"),
-    (with_(MINIMAL, ROUTER={"MAX_MODEL_PER_GPU": 2}), "ROUTER.MAX_MODEL_PER_GPU"),
-    (with_(MINIMAL, LLM={"M": {"num_instance": 1, "gpu": [0]}}), "LLM.M.gpu"),
+@pytest.mark.parametrize("router, where", [
+    (with_(ROUTER, "router.MAX_MODEL_PER_GPU", 2), "router.MAX_MODEL_PER_GPU"),
+    (with_(ROUTER, "routr", {}), "routr"),
+    (with_(ROUTER, "engines.llama.binnary", "x"), "engines.llama.binnary"),
+    (with_(ROUTER, "engines.strata.binary", "x"), "engines.strata.binary"),
 ])
-def test_unknown_config_key_names_key_and_file(tmp_path: Path, config: dict, where: str) -> None:
-    """A misspelled key anywhere in config.json stops startup, naming the key and file"""
-    paths = write(tmp_path, config)
+def test_unknown_router_key_names_key_and_file(tmp_path: Path, router: dict, where: str) -> None:
+    """A misspelled key anywhere in router.toml stops startup, naming the key and file"""
+    path = write(tmp_path, router)
     with pytest.raises(ConfigError) as err:
-        load_config(*paths)
-    assert str(tmp_path / "config.json") in str(err.value)
+        load_config(path)
+    assert path in str(err.value)
     assert f"{where}: unknown key" in str(err.value)
 
 
-def test_unknown_models_key_names_key_and_file(tmp_path: Path) -> None:
-    """A misspelled models.json key (the old 'cost' name included) stops startup"""
-    paths = write(tmp_path, MINIMAL, models={"M": {"cost": {"input": 1}}})
+@pytest.mark.parametrize("model, where", [
+    (with_(MODEL, "gpu", [0]), "gpu"),
+    (with_(MODEL, "openai.cost", {"input": 1}), "openai.cost"),
+    (with_(MODEL, "openai.pricing.inptu", 1), "openai.pricing.inptu"),
+])
+def test_unknown_model_key_names_key_and_file(tmp_path: Path, model: dict, where: str) -> None:
+    """A misspelled key in a model file (the old 'cost' name included) stops startup"""
+    write(tmp_path, models={"M": model})
     with pytest.raises(ConfigError) as err:
-        load_config(*paths)
-    assert str(tmp_path / "models.json") in str(err.value)
-    assert "M.cost: unknown key" in str(err.value)
+        load_config(str(tmp_path / "router.toml"))
+    assert str(tmp_path / "models" / "M.toml") in str(err.value)
+    assert f"{where}: unknown key" in str(err.value)
 
 
-@pytest.mark.parametrize("config", [
-    with_(MINIMAL, ROUTER={"EVICTION_POLICY": "mru"}),
-    with_(MINIMAL, ROUTER={"VULKAN_DEVICES": [-1]}),
-    with_(MINIMAL, LLM={"M": {"num_instance": 0}}),
-    with_(MINIMAL, LLM={"M": {"gpus": "first"}}),
-    with_(MINIMAL, LLM={"M": {"engine": "vllm"}}),
-    with_(MINIMAL, LLM={"M": {"engine": "strata"}}),
-    {k: v for k, v in MINIMAL.items() if k != "LLM-base-port"},
+@pytest.mark.parametrize("router", [
+    with_(ROUTER, "router.EVICTION_POLICY", "mru"),
+    with_(ROUTER, "router.llm_base_port", None),
+    with_(ROUTER, "engines.llama.vulkan_devices", [-1]),
+    with_(ROUTER, "engines.llama.type", "vllm"),
+    with_(ROUTER, "engines.llama.defaults", {"jinja": [1, 2]}),
+    with_(ROUTER, "engines.llama.defaults", {"chat-template": "a;b"}),
+    {"router": {"llm_base_port": 30000}, "engines": {}},
 ])
-def test_invalid_config_values_are_startup_errors(tmp_path: Path, config: dict) -> None:
-    """Bad values, a strata model with no strata-config, and a missing required key all fail"""
+def test_invalid_router_values_are_startup_errors(tmp_path: Path, router: dict) -> None:
+    """Bad values, an unknown engine type, an unwritable default and no engine at all fail"""
     with pytest.raises(ConfigError):
-        load_config(*write(tmp_path, config))
+        load_config(write(tmp_path, router))
 
 
-@pytest.mark.parametrize("models", [
-    {"M": {"reasoning_effort": {"options": ["turbo"]}}},
-    {"M": {"reasoning_effort": {"options": ["low"], "default": "high"}}},
-    {"M": {"pricing": {"input": -1}}},
-    {"M": {"architecture": {"tokeniser": "x"}}},
+@pytest.mark.parametrize("model, says", [
+    (with_(MODEL, "instances", 0), "instances"),
+    (with_(MODEL, "gpus", "first"), "gpus"),
+    (with_(MODEL, "engine", "vllm"), "engine 'vllm' is not in router.toml"),
+    (with_(MODEL, "config", "/s.json"), "config is for Strata engines"),
+    ({"engine": "strata", "args": {"model": "/m"}}, "[args] is for llama.cpp engines"),
+    ({"engine": "strata"}, "requires config"),
+    (with_(MODEL, "args.c", "big"), "args.c: 'big' is not an integer"),
+    (with_(MODEL, "args.ctx-size", 8192) | {"args": {"c": 4096, "ctx-size": 8192}}, "same llama.cpp option"),
+    (with_(MODEL, "args.path", "/a#b"), "cannot carry"),
+    (with_(MODEL, "args", {"bad key": 1}), "not a llama.cpp option name"),
+    (with_(MODEL, "args", {"tensor-split": [1, 2]}), "args.tensor-split"),
+    (with_(MODEL, "openai.reasoning_effort", {"options": ["turbo"]}), "reasoning_effort"),
+    (with_(MODEL, "openai.reasoning_effort", {"options": ["low"], "default": "high"}), "reasoning_effort"),
+    (with_(MODEL, "openai.pricing", {"input": -1}), "pricing"),
 ])
-def test_invalid_models_values_are_startup_errors(tmp_path: Path, models: dict) -> None:
-    """models.json values that used to be warned about and dropped now fail startup"""
-    with pytest.raises(ConfigError):
-        load_config(*write(tmp_path, MINIMAL, models=models))
+def test_invalid_model_values_are_startup_errors(tmp_path: Path, model: dict, says: str) -> None:
+    """Bad values, engine/key mismatches and preset values the INI cannot carry fail, naming the file"""
+    write(tmp_path, models={"M": model})
+    with pytest.raises(ConfigError) as err:
+        load_config(str(tmp_path / "router.toml"))
+    assert str(tmp_path / "models" / "M.toml") in str(err.value)
+    assert says in str(err.value)
 
 
-def test_unreadable_models_json_is_a_config_error(tmp_path: Path) -> None:
-    """A models.json that exists but cannot be read stops startup cleanly, not with a traceback"""
-    paths = write(tmp_path, MINIMAL)
-    (tmp_path / "models.json").mkdir() # open() raises IsADirectoryError, an OSError, even as root
-    with pytest.raises(ConfigError, match="models.json: cannot be read"):
-        load_config(*paths)
+def test_unreadable_or_missing_model_files_are_config_errors(tmp_path: Path) -> None:
+    """A model file that is not TOML, an empty models/ and a missing one stop startup cleanly"""
+    path = write(tmp_path)
+    (tmp_path / "models" / "Broken.toml").write_text("engine = [unclosed\n")
+    with pytest.raises(ConfigError, match="Broken.toml: not valid TOML"):
+        load_config(path)
+    (tmp_path / "models" / "Broken.toml").unlink()
+    (tmp_path / "models" / "M.toml").unlink()
+    with pytest.raises(ConfigError, match="no models/<id>.toml files"):
+        load_config(path)
+    with pytest.raises(ConfigError, match="the models directory does not exist"):
+        load_config(path, str(tmp_path / "absent"))
+
+
+def test_models_dir_env_and_file_stem_is_the_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """MODELS_DIR moves the model files; a dotted stem is the whole id"""
+    path = write(tmp_path)
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    tomlw.write(other / "Qwen3.8-27B.toml", MODEL)
+    monkeypatch.setenv("MODELS_DIR", str(other))
+    assert list(load_config(path).models) == ["Qwen3.8-27B"]
 
 
 def test_eviction_policy_is_case_insensitive(tmp_path: Path) -> None:
-    """'LRU' keeps working, as the old lower() did"""
-    loaded = load_config(*write(tmp_path, with_(MINIMAL, ROUTER={"EVICTION_POLICY": "FIFO"})))
-    assert loaded.router.router.EVICTION_POLICY == "fifo"
+    """'FIFO' keeps working, as the old lower() did"""
+    loaded = load_config(write(tmp_path, with_(ROUTER, "router.EVICTION_POLICY", "FIFO")))
+    assert loaded.router.EVICTION_POLICY == "fifo"
 
 
-def test_presets_read_router_keys_and_pass_the_rest(tmp_path: Path) -> None:
-    """Per-model over [*], either spelling, unknown llama.cpp keys ignored without error"""
-    presets = tmp_path / "presets.ini"
-    presets.write_text(
-        "[*]\nctx-size = 8192\nnp = 2\nsome-future-llama-flag = on\n\n"
-        "[A]\nm = /models/a.gguf\nparallel = 4\ncram = 2048\n\n"
-        "[B]\nc = 1000\nflash-attn = on\n"
-    )
-    facts = load_presets(str(presets), ["A", "B", "C"])
-    assert facts["A"].model == "/models/a.gguf"
-    assert (facts["A"].ctx_size, facts["A"].parallel, facts["A"].cram) == (8192, 4, 2048)
-    assert facts["A"].context_window == 2048
-    assert facts["B"].context_window == 500
-    assert facts["C"].context_window == 4096
+def test_args_merge_over_engine_defaults_and_pass_through(tmp_path: Path) -> None:
+    """The model's [args] win over the engine defaults; unknown llama.cpp keys pass untouched"""
+    router = with_(ROUTER, "engines.llama.defaults",
+                   {"jinja": True, "ctx-size": 8192, "np": 2, "temp": 0.6, "some-future-flag": "on"})
+    loaded = load_config(write(tmp_path, router, models={
+        "A": {"engine": "llama", "args": {"m": "/a.gguf", "parallel": 4, "cram": 2048, "temp": 1.0}},
+        "B": {"engine": "llama", "args": {"c": 1000, "flash-attn": "on"}},
+        "C": {"engine": "llama"},
+    }))
+    a, b, c = (loaded.models[m] for m in "ABC")
+    # parallel replaces the defaults' np (one option, two spellings); temp is the model's
+    assert a.preset_items() == {"jinja": "true", "ctx-size": "8192", "temp": "1.0", "some-future-flag": "on",
+                                "m": "/a.gguf", "parallel": "4", "cram": "2048"}
+    assert (a.facts.model, a.facts.ctx_size, a.facts.parallel, a.facts.cram) == ("/a.gguf", 8192, 4, 2048)
+    assert a.facts.context_window == 2048
+    assert b.facts.context_window == 500 and "ctx-size" not in b.preset_items()
+    assert c.facts.context_window == 4096 and c.args == {}
 
 
-def test_missing_presets_file_is_not_an_error(tmp_path: Path) -> None:
-    """llama-server owns the presets file; the router just has no facts without it"""
-    facts = load_presets(str(tmp_path / "absent.ini"), ["A"])
-    assert facts["A"].context_window is None
+def test_kv_unified_per_slot_is_the_context_window(tmp_path: Path) -> None:
+    """Under --kv-unified the per-slot key is the window, not c / np"""
+    loaded = load_config(write(tmp_path, models={"M": with_(MODEL, "args", {
+        "c": 393216, "np": 2, "kv-unified": True, "kv-unified-per-slot": 200000})}))
+    assert loaded.models["M"].facts.context_window == 200000
+
+
+def test_merge_args_drops_every_default_spelling_the_model_overrides() -> None:
+    """ctk in the model removes cache-type-k from the defaults; unrelated keys stay"""
+    assert merge_args({"cache-type-k": "q4_0", "ngl": 99}, {"ctk": "q8_0"}) == {"ngl": 99, "ctk": "q8_0"}
+
+
+def strata_json(tmp_path: Path, model_name: str) -> Path:
+    path = tmp_path / "flash.json"
+    path.write_text(json.dumps({"model_name": model_name, "log": "/var/log/strata.log", "vision": True,
+                                "args": ["--pack", "/p", "--native", "/n-00001-of-00002.gguf", "--spec", "4"]}))
+    return path
+
+
+def test_strata_model_reads_its_engine_json(tmp_path: Path) -> None:
+    """A Strata model names its JSON; the loader reads its log, --native GGUF and vision key"""
+    cfg = strata_json(tmp_path, "Flash")
+    loaded = load_config(write(tmp_path, models={"Flash": {"engine": "strata", "gpus": [0], "config": str(cfg)}}))
+    m = loaded.models["Flash"]
+    assert m.is_strata and m.strata is not None and m.preset_items() == {}
+    assert (m.strata.config, m.strata.log, m.strata.native, m.strata.vision) == (
+        str(cfg), "/var/log/strata.log", "/n-00001-of-00002.gguf", True)
+    assert len(m.strata.sha256) == 64
+
+
+def test_strata_json_must_serve_the_model_id(tmp_path: Path) -> None:
+    """Strata has no flag for the model name, so a JSON for another model is refused"""
+    cfg = strata_json(tmp_path, "Other")
+    with pytest.raises(ConfigError, match="serves model_name 'Other', not 'Flash'"):
+        load_config(write(tmp_path, models={"Flash": {"engine": "strata", "config": str(cfg)}}))
+    with pytest.raises(ConfigError, match="cannot be read as JSON"):
+        load_config(write(tmp_path, models={"Flash": {"engine": "strata", "config": str(tmp_path / "absent.json")}}))
