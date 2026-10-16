@@ -9,8 +9,8 @@ fake clock), sampling once after every step, and checks after every step the
 rules a footprint window has to keep:
 
 - **the ledger closes**: for every card, ``sysfs used == Σ trees' vram + the
-  window's unattributed``, where Σ covers ready replicas, a replica that is
-  still loading, and the idle supervisor, per pdev — over the whole window
+  window's unattributed``, where Σ covers ready replicas and a replica that is
+  still loading, per pdev — over the whole window
   (last, p95, max), and only for the cards the latest sysfs read answered: a
   card that went dark is in the report nowhere;
 - **a rate is one process's delta**: every fault-rate point is the counter
@@ -30,8 +30,7 @@ rules a footprint window has to keep:
   whatever the injected clock does between two samples (the clock steps past the
   window *and* backwards, as a wall clock's correction does — a sample stamped
   behind an older one still has to leave when it ages out), a model with no
-  points left in the window is gone, and the idle supervisor is never a model
-  (not even a model named ``idle``);
+  points left in the window is gone;
 - **``report()`` is plain data**: JSON-serializable, and reading it leaves the
   windows alone.
 
@@ -51,9 +50,7 @@ whose ``mem_info_vram_used`` does not exist at all (a GPU whose driver does not
 expose amdgpu's attribute, a card being taken from the box), is in ``device``
 nowhere and closes no ledger, so no number read before it stopped answering is
 served as its latest; a client on a device with no card under the root is
-reported nowhere and closes no ledger either. A crashed idle supervisor listed
-by ``inspect()`` with a pid and ``alive=False`` is owed no sample and no
-subtraction: its number may be someone else's tree.
+reported nowhere and closes no ledger either.
 
 The explicit tests at the bottom pin the sequences the machine found.
 """
@@ -82,10 +79,9 @@ PORTS = [8080, 8081, 8082]
 ROOTS = [200, 300, 400]        # root pids the world hands out (the worker is root + 1)
 KIDS = [250, 350, 450]         # extra children forked under a root
 # pids a tree's *child* wore: the kernel hands a dead child's number to the next
-# process, so it can come back as another tree's root (or the supervisor's)
-RECYCLED = [201, 301, 401, 501]
-IDLE_PID = 500
-MODELS = ["dense", "moe", "idle"]   # "idle": a model wearing the supervisor's name
+# process, so it can come back as another tree's root
+RECYCLED = [201, 301, 401]
+MODELS = ["dense", "moe"]
 PDEVS = [GPU, IGPU, NO_CARD]   # NO_CARD: a client on a device sysfs has no card for
 ENGINES = ["llama.cpp", "strata"]
 # 7201, so a point never lands exactly on the window horizon (the sampler prunes
@@ -142,7 +138,6 @@ class FootprintRecorder(RuleBasedStateMachine):
         self.latest_engine: dict[str, str | None] = {}
         self.rates: dict[str, list[dict]] = {}
         self.ledger: dict[str, list[dict]] = {}   # pdev -> the ledgers that closed
-        self.idle_points: list[dict] = []
         self.latest: Any = None              # what the newest sample had to produce
         self.took = 0                        # samples taken: invariants start with none
 
@@ -176,14 +171,12 @@ class FootprintRecorder(RuleBasedStateMachine):
                 self.rates.setdefault(model, []).append(
                     {"t": now, "minflt_per_s": point["minflt_per_s"],
                      "majflt_per_s": point["majflt_per_s"]})
-        if expect.idle is not None:
-            self.idle_points.append({"t": now, **expect.idle})
 
     # ------------------------------------------------------------------
     # the rules driving the world
     # ------------------------------------------------------------------
 
-    @rule(port=st.sampled_from(PORTS), pid=st.sampled_from(ROOTS + RECYCLED + [IDLE_PID]),
+    @rule(port=st.sampled_from(PORTS), pid=st.sampled_from(ROOTS + RECYCLED),
           model=st.sampled_from(MODELS), engine=st.sampled_from(ENGINES),
           ready=st.booleans(), worker=st.booleans(),
           vram=st.sampled_from([0, 1 * MiB, 4 * MiB, 31 * MiB]),
@@ -191,9 +184,8 @@ class FootprintRecorder(RuleBasedStateMachine):
     def spawn(self, port: int, pid: int, model: str, engine: str, ready: bool, worker: bool,
               vram: int, pdev: str, faults: int) -> None:
         """A replica spawns — onto a free port, and onto a *pid number* the
-        kernel may have recycled from a replica, a replica's worker, or the idle
-        supervisor that already died (a process of its own, with a lifetime of
-        faults of its own), with the worker under it or alone, its VRAM on a
+        kernel may have recycled from a replica or a replica's worker that
+        already died (a process of its own, with a lifetime of faults of its own), with the worker under it or alone, its VRAM on a
         card the box's sysfs does not report"""
         self.world.spawn(model, port, pid, engine=engine, ready=ready, worker=worker,
                          vram=vram, pdev=pdev, minflt=faults, majflt=faults // 1000)
@@ -313,27 +305,6 @@ class FootprintRecorder(RuleBasedStateMachine):
     def fork_child(self, port: int, pid: int) -> None:
         """A child with a lifetime of faults of its own joins the tree"""
         self.world.fork_child(port, pid)
-        self.step()
-
-    @rule(pid=st.sampled_from(ROOTS + RECYCLED + [IDLE_PID]), vram=st.sampled_from([0, 100 * KiB, 96 * MiB]))
-    def idle_up(self, pid: int, vram: int) -> None:
-        """The idle metadata supervisor runs — on its reserved number, or on one
-        the kernel took back from a replica, a worker, or the supervisor itself
-        that died: the control, not a model"""
-        self.world.spawn("__idle__", 29999, pid, ready=True, vram=vram, idle=True)
-        self.step()
-
-    @rule()
-    def idle_crashes(self) -> None:
-        """The supervisor's process dies: ``inspect()`` still lists it with its
-        pid (``alive=False``, it is reaped lazily) and its number goes back to
-        the kernel. Its tree is owed no sample and no subtraction."""
-        self.world.idle_crash()
-        self.step()
-
-    @rule()
-    def idle_down(self) -> None:
-        self.world.idle_down()
         self.step()
 
     @rule(seconds=st.sampled_from(STEPS))
@@ -495,32 +466,6 @@ class FootprintRecorder(RuleBasedStateMachine):
             )
 
     @invariant()
-    def the_idle_supervisor_is_a_control_not_a_model(self) -> None:
-        """Sampled apart, never summed into a model, and never confused with a
-        model that happens to be named idle"""
-        if not self.took:
-            return
-        report = self.sampler.report()
-        horizon = self.clock.now - sampler.WINDOW_S
-        self.idle_points = [p for p in self.idle_points if p["t"] >= horizon]
-        idle = report["idle"]
-        assert all(rep.model != "__idle__" for rep in self.world.replicas.values())
-        assert "__idle__" not in report["models"], "the idle supervisor was counted as a model"
-        if not self.idle_points:
-            assert idle is None, f"no idle supervisor is running, the control reports {idle}"
-            return
-        assert idle is not None, "the idle supervisor is running and the control is None"
-        assert idle["samples"] == len(self.idle_points)
-        newest = self.idle_points[-1]
-        for key in ("vram_bytes", "anon_bytes", "mapped_bytes"):
-            values = [p[key] for p in self.idle_points]
-            assert idle[key]["last"] == newest[key], f"idle.{key}: {idle[key]['last']} != {newest[key]}"
-            assert idle[key]["max"] == max(values), f"idle.{key}.max {idle[key]['max']} != {max(values)}"
-            assert idle[key]["p95"] == nearest_rank(values), (
-                f"idle.{key}.p95 {idle[key]['p95']} != the nearest rank {nearest_rank(values)}"
-            )
-
-    @invariant()
     def report_is_plain_data_and_reading_it_changes_nothing(self) -> None:
         """P3-6 serves this dict; reading it runs on the event loop beside a
         sample, so it is JSON data and a snapshot"""
@@ -529,7 +474,7 @@ class FootprintRecorder(RuleBasedStateMachine):
         first = self.sampler.report()
         json.dumps(first)
         assert first["window_s"] == 7200
-        assert set(first) == {"window_s", "models", "idle", "unattributed", "device"}
+        assert set(first) == {"window_s", "models", "unattributed", "device"}
         again = self.sampler.report()
         assert again == first, "report() consumed part of a window"
 
@@ -789,34 +734,33 @@ def test_the_machine_sequence_a_child_joining_a_recycled_pid_one_pid_tree(sample
 
 
 def test_a_sample_in_flight_never_shows_the_loop_a_half_sampled_window(sampler_over) -> None:
-    """A model's point, the idle control and the per-card ledger are one sample,
-    and ``report()`` runs on the event loop while ``sample()`` runs in a worker
-    thread. Stopping the sample inside the idle supervisor's VRAM read — after
-    the model's tree is read, before the sysfs read — the loop must be served the
-    last *whole* sample of every row: a window published read by read would give
-    the loop a model measured with its new tree and a control, a ledger and a
-    device map from the sample before it, and P3-6 cannot tell that apart.
+    """Every model's point and the per-card ledger are one sample, and
+    ``report()`` runs on the event loop while ``sample()`` runs in a worker
+    thread. Stopping the sample inside the second replica's VRAM read — after
+    the first model's tree is read, before the sysfs read — the loop must be
+    served the last *whole* sample of every row: a window published read by read
+    would give the loop one model measured with its new tree and another model,
+    a ledger and a device map from the sample before it, and P3-6 cannot tell
+    that apart.
 
-    The supervisor's DRM fd is a pipe whose writer is released by the test, so
-    the sample stops there: no sleeps."""
+    The second worker's DRM fd is a pipe whose writer is released by the test,
+    so the sample stops there: no sleeps."""
     s, clock, world = sampler_over
     world.spawn("dense", 8080, 200, vram=4 * MiB, pdev=GPU, minflt=1_000, majflt=10)
-    world.spawn("__idle__", 29999, 500, vram=96 * KiB, idle=True)
+    world.spawn("moe", 8081, 300, vram=2 * MiB, pdev=GPU, minflt=1_000, majflt=10)
     whole = sample(s, clock, world)
     assert whole["models"]["dense"]["vram_bytes"]["last"] == 4 * MiB
-    assert whole["idle"]["vram_bytes"]["last"] == 96 * KiB
-    assert whole["unattributed"][GPU]["last"] == world.used()[GPU] - 4 * MiB - 96 * KiB
+    assert whole["models"]["moe"]["vram_bytes"]["last"] == 2 * MiB
+    assert whole["unattributed"][GPU]["last"] == world.used()[GPU] - 4 * MiB - 2 * MiB
 
-    gate = world.gate_fdinfo(501)                    # the supervisor's VRAM read is next
+    gate = world.gate_fdinfo(301)                    # moe's worker VRAM read is next after dense's
     world.set_client(8080, 9 * MiB)                  # the world moves behind the sample
     world.set_foreign(GPU, world.foreign[GPU] + 8 * MiB)
     clock.now += 5
 
     inflight = threading.Thread(target=s.sample, args=(world.snapshot(),), daemon=True)
     inflight.start()
-    assert gate.reader_arrived.wait(timeout=10), (
-        "the sample never reached the idle supervisor's VRAM read"
-    )
+    assert gate.reader_arrived.wait(timeout=10), "the sample never reached moe's VRAM read"
 
     mid = s.report()                                 # the event loop, mid-sample
     json.dumps(mid)
@@ -826,13 +770,9 @@ def test_a_sample_in_flight_never_shows_the_loop_a_half_sampled_window(sampler_o
     )
     assert mid["models"]["dense"]["vram_bytes"]["last"] == 4 * MiB, (
         f"the loop was served a model point of {mid['models']['dense']['vram_bytes']['last']} "
-        "bytes from a sample whose control and ledger are still the previous one's"
+        "bytes from a sample whose other model and ledger are still the previous one's"
     )
-    assert mid["idle"]["vram_bytes"]["last"] == 96 * KiB, (
-        f"the loop was served a control of {mid['idle']['vram_bytes']['last']} bytes from a "
-        "sample that has not read the supervisor's tree yet"
-    )
-    assert mid["idle"]["samples"] == 1
+    assert mid["models"]["moe"]["samples"] == 1
     assert mid["unattributed"][GPU]["last"] == whole["unattributed"][GPU]["last"], (
         f"the loop was served a card ledger of {mid['unattributed'][GPU]['last']} from a "
         "sample whose sysfs read has not happened yet"
@@ -845,9 +785,9 @@ def test_a_sample_in_flight_never_shows_the_loop_a_half_sampled_window(sampler_o
     after = s.report()
     assert after["models"]["dense"]["samples"] == 2
     assert after["models"]["dense"]["vram_bytes"]["last"] == 9 * MiB
-    assert after["idle"]["samples"] == 2
-    assert after["idle"]["vram_bytes"]["last"] == 96 * KiB
-    assert after["unattributed"][GPU]["last"] == world.used()[GPU] - 9 * MiB - 96 * KiB
+    assert after["models"]["moe"]["samples"] == 2
+    assert after["models"]["moe"]["vram_bytes"]["last"] == 2 * MiB
+    assert after["unattributed"][GPU]["last"] == world.used()[GPU] - 9 * MiB - 2 * MiB
 
 
 def test_a_model_reloaded_on_another_engine_reports_the_engine_it_runs_now(sampler_over) -> None:
@@ -886,24 +826,3 @@ def test_a_model_reloaded_on_another_engine_reports_the_engine_it_runs_now(sampl
         "byte point's"
     )
     assert moe["replicas"] == 0, "`replicas` is the latest sample's view too"
-
-
-def test_the_idle_supervisor_stays_apart_from_a_model_named_idle(sampler_over) -> None:
-    """The control and a model of the same name stay apart in both directions:
-    the supervisor's VRAM is subtracted from unattributed, its numbers are the
-    control's and not the model's window, and its faults never rate the model"""
-    s, clock, world = sampler_over
-    world.spawn("idle", 8080, 200, vram=4 * MiB, minflt=1_000, majflt=10)
-    world.spawn("__idle__", 29999, 500, vram=96 * MiB, idle=True, minflt=40, majflt=4)
-    report = sample(s, clock, world)
-    assert report["models"]["idle"]["vram_bytes"]["last"] == 4 * MiB
-    assert report["idle"]["vram_bytes"]["last"] == 96 * MiB
-    assert report["unattributed"][GPU]["last"] == world.used()[GPU] - 4 * MiB - 96 * MiB
-    clock.now += 5
-    world.idle_down()
-    world.faults(8080, 5_000, 50)
-    report = sample(s, clock, world)
-    assert report["models"]["idle"]["vram_bytes"]["last"] == 4 * MiB
-    assert report["models"]["idle"]["minflt_per_s"]["last"] == pytest.approx(TREE_RATE)
-    assert report["idle"]["samples"] == 1, "the control's window outlives the supervisor"
-    assert report["unattributed"][GPU]["last"] == world.used()[GPU] - 4 * MiB

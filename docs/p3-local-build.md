@@ -245,8 +245,9 @@ client ids across two pids count once. The committed tests
 Each replica's tree sampled every 5 s from `main.py`'s monitor loop (off the
 event loop via `asyncio.to_thread`), kept in a 2-hour rolling window per
 model like `GPUMonitor`; per model: last, p95, max of VRAM, anon, mapped, fault
-rate. `unattributed` = sysfs used − Σ trees − the idle supervisor. The idle
-supervisor is sampled too and must read ~0 VRAM (it is the control).
+rate. `unattributed` = sysfs used − Σ trees. (Built with the idle supervisor
+sampled as a ~0 VRAM control; P2.5 removed the supervisor and the control
+with it.)
 
 Wiring facts (not design; the shape is the tests'): the pids come from
 `Scheduler.inspect()` (`replicas[port]` carries `model`, `pid`, `engine`;

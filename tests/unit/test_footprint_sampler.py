@@ -4,8 +4,7 @@ P3-2 footprint sampler: ``src/footprint/sampler.py``
 Each replica's process tree is sampled every ``INTERVAL_S`` (5 s) and kept in
 a ``WINDOW_S`` (2 h) rolling window per model, like ``GPUMonitor``; per model
 the window gives last, p95 and max of VRAM, anon RAM, mapped RAM and the fault
-rates. ``unattributed`` = sysfs used − Σ trees − the idle supervisor, per pdev.
-The idle supervisor is sampled too, as the control: it must read ~0 VRAM.
+rates. ``unattributed`` = sysfs used − Σ trees, per pdev.
 
 The interface these tests fix (the card leaves the shape to the tests):
 
@@ -15,8 +14,8 @@ The interface these tests fix (the card leaves the shape to the tests):
   dict, read on the event loop by the caller; ``sample`` itself only reads
   files, so ``main.py``'s monitor loop runs it through ``asyncio.to_thread``
   every ``INTERVAL_S``. It never raises on a vanished pid or a missing sysfs.
-  ``replicas[port]`` and ``idle`` carry ``alive``: an entry whose process is
-  gone (a crash, a supervisor reaped lazily) is owed no point and no
+  ``replicas[port]`` carries ``alive``: an entry whose process is
+  gone (a crash, reaped lazily) is owed no point and no
   subtraction, whatever pid it lists — the number may be someone else's.
   ``main.py`` builds the one sampler and sets it as ``api.footprint_sampler``
   (P3-6 serves ``report()`` from there); ``report()`` runs on the event loop
@@ -33,8 +32,6 @@ The interface these tests fix (the card leaves the shape to the tests):
                           "anon_bytes":   {...}, "mapped_bytes": {...},
                           "minflt_per_s": {"last": float|None, "p95": ..., "max": ...},
                           "majflt_per_s": {...}}},
-       "idle": None | {"samples": int, "vram_bytes": {...}, "anon_bytes": {...},
-                       "mapped_bytes": {...}},
        "unattributed": {pdev: {"last": int, "p95": int, "max": int}},
        "device": {pdev: {"used_bytes": int, "total_bytes": int}}}   # the latest sysfs read:
        #  a card the read answered is in it; one it did not (dark, gone) is not
@@ -151,11 +148,10 @@ def replica(model: str, pid: int, *, engine: str = "llama.cpp", ready: bool = Tr
             "engine": engine}
 
 
-def snapshot(replicas: dict[int, dict] | None = None, idle_pid: int | None = None) -> dict:
-    """A ``Scheduler.inspect()``-shaped dict (``idle.pid`` is None when no supervisor runs)"""
+def snapshot(replicas: dict[int, dict] | None = None) -> dict:
+    """A ``Scheduler.inspect()``-shaped dict"""
     return {"gpus": {0: {"readers": 0, "writer": False}},
             "replicas": replicas or {},
-            "idle": {"port": 29999, "pid": idle_pid, "alive": idle_pid is not None},
             "queued": 0, "forwarding": 0, "status": "inactive", "running": True}
 
 
@@ -168,7 +164,7 @@ def clock() -> FakeClock:
 def proc(tmp_path: Path) -> Path:
     """Router 100; replica A of model "dense" (supervisor 200 -> worker 201, 4 GiB on the
     dGPU, plus a 64 KiB client on the iGPU); replica of model "moe" on Strata (wrapper
-    300 -> engine 301, 8 GiB); the idle supervisor 400 (no DRM client at all)."""
+    300 -> engine 301, 8 GiB)."""
     root = tmp_path / "proc"
     write_pid(root, 100, 1, "python")
     write_pid(root, 200, 100, "llama-server", smaps={"Rss": 1000, "Anonymous": 400, "Swap": 0},
@@ -179,7 +175,6 @@ def proc(tmp_path: Path) -> Path:
     write_pid(root, 300, 100, "python", smaps={"Rss": 2000, "Anonymous": 1500, "Swap": 0})
     write_pid(root, 301, 300, "strata", smaps={"Rss": 9000, "Anonymous": 8000, "Swap": 0},
               fdinfo={"7": drm("20", GPU, 8 * 1024 * 1024)}, minflt=500, majflt=5)
-    write_pid(root, 400, 100, "llama-server", smaps={"Rss": 300, "Anonymous": 200, "Swap": 0})
     return root
 
 
@@ -219,7 +214,7 @@ def test_roots_default_to_the_real_ones(sampler_mod):
     s = sampler_mod.FootprintSampler()
     s.sample(snapshot())
     report = s.report()
-    assert report["models"] == {} and report["idle"] is None
+    assert report["models"] == {} and "idle" not in report
     assert report["window_s"] == 7200
 
 
@@ -230,7 +225,7 @@ def test_roots_default_to_the_real_ones(sampler_mod):
 
 def test_a_model_is_its_replica_tree_including_the_worker(make):
     s = make()
-    s.sample(snapshot(BOTH, idle_pid=None))
+    s.sample(snapshot(BOTH))
     dense = s.report()["models"]["dense"]
     assert dense["engine"] == "llama.cpp"
     assert dense["replicas"] == 1 and dense["samples"] == 1
@@ -311,36 +306,13 @@ def test_a_model_whose_trees_all_vanished_gets_no_point(make, clock):
 
 
 # ---------------------------------------------------------------------------
-# the idle supervisor is the control
-# ---------------------------------------------------------------------------
-
-
-def test_the_idle_supervisor_is_sampled_apart_and_reads_zero_vram(make):
-    s = make()
-    s.sample(snapshot(idle_pid=400))
-    report = s.report()
-    assert report["models"] == {}
-    idle = report["idle"]
-    assert idle["samples"] == 1
-    assert idle["vram_bytes"] == {"last": 0, "p95": 0, "max": 0}
-    assert idle["anon_bytes"]["last"] == 200 * KiB
-    assert idle["mapped_bytes"]["last"] == 100 * KiB
-
-
-def test_no_idle_supervisor_reports_none(make):
-    s = make()
-    s.sample(snapshot(BOTH, idle_pid=None))
-    assert s.report()["idle"] is None
-
-
-# ---------------------------------------------------------------------------
 # unattributed and device, per pdev
 # ---------------------------------------------------------------------------
 
 
 def test_unattributed_is_sysfs_used_minus_every_tree_per_pdev(make):
     s = make()
-    s.sample(snapshot(BOTH, idle_pid=400))
+    s.sample(snapshot(BOTH))
     report = s.report()
     assert report["device"] == {GPU: {"used_bytes": 13 * 1024 * MiB, "total_bytes": 32 * 1024 * MiB},
                                 IGPU: {"used_bytes": 2 * 1024 * MiB, "total_bytes": 4 * 1024 * MiB}}
@@ -348,15 +320,6 @@ def test_unattributed_is_sysfs_used_minus_every_tree_per_pdev(make):
     igpu = 2 * 1024 * MiB - 64 * KiB
     assert report["unattributed"] == {GPU: {"last": gpu, "p95": gpu, "max": gpu},
                                       IGPU: {"last": igpu, "p95": igpu, "max": igpu}}
-
-
-def test_the_idle_supervisors_vram_is_subtracted_too(make, proc: Path):
-    write_pid(proc, 400, 100, "llama-server", fdinfo={"3": drm("40", GPU, 1024)})
-    s = make()
-    s.sample(snapshot(idle_pid=400))
-    report = s.report()
-    assert report["idle"]["vram_bytes"]["last"] == 1024 * KiB
-    assert report["unattributed"][GPU]["last"] == 13 * 1024 * MiB - 1024 * KiB
 
 
 def test_a_loading_replicas_vram_is_not_unattributed(make):
@@ -382,17 +345,17 @@ def test_a_sysfs_read_that_answers_no_card_leaves_no_card_in_the_report(make, sy
     will keep drawing as present for the rest of the process's life. /proc keeps
     answering throughout, so the trees are still sampled."""
     s = make()
-    s.sample(snapshot(BOTH, idle_pid=400))
+    s.sample(snapshot(BOTH))
     assert set(s.report()["device"]) == {GPU, IGPU}
     shutil.rmtree(sysfs / "card2")          # one card leaves sysfs, the other answers
     clock.advance(5)
-    s.sample(snapshot(BOTH, idle_pid=400))
+    s.sample(snapshot(BOTH))
     report = s.report()
     assert set(report["device"]) == {GPU}, f"the report presents {report['device']} as this read"
     assert report["device"][GPU]["used_bytes"] == 13 * 1024 * MiB
     shutil.rmtree(sysfs)                    # /sys/class/drm answers nothing at all
     clock.advance(5)
-    s.sample(snapshot(BOTH, idle_pid=400))
+    s.sample(snapshot(BOTH))
     report = s.report()
     assert report["device"] == {}, (
         f"no card answered this read and the report still presents {report['device']}: those "
@@ -644,7 +607,6 @@ def test_a_sample_raises_nothing_over_files_a_live_proc_hands_it(
     (d / "fdinfo" / "7").write_text("drm-pdev:\t0000:03:00.0\ndrm-client-id:\t9\ndrm-memory-vram:\tnot-a-number\n")
     (root / "201" / "stat").parent.mkdir(parents=True)
     (root / "201" / "stat").write_bytes(b"201 (x)\n")  # nothing after the comm
-    write_pid(root, 400, 100, "llama-server")
 
     drm = tmp_path / "drm"
     write_card(drm, "card1", GPU, used=4 * 1024 * MiB)
@@ -652,11 +614,10 @@ def test_a_sample_raises_nothing_over_files_a_live_proc_hands_it(
     (drm / "card2" / "device").mkdir(parents=True)     # a card with no uevent
     (drm / "version").write_text("2.0.0\n")
     s = sampler_mod.FootprintSampler(proc_root=root, sysfs_root=drm, clock=clock)
-    s.sample(snapshot({8080: replica("dense", 200)}, idle_pid=400))
+    s.sample(snapshot({8080: replica("dense", 200)}))
     report = s.report()
     assert report["device"] == {}                       # the unreadable card is no card
     assert report["unattributed"] == {}
-    assert report["idle"]["vram_bytes"]["last"] == 0
     assert report["models"]["dense"]["vram_bytes"]["last"] == 0
     assert report["models"]["dense"]["anon_bytes"]["last"] == 1024
 
@@ -692,29 +653,6 @@ def test_sysfs_entries_that_are_not_cards_are_skipped(make, tmp_path: Path):
     # dense's worker holds 4 GiB on the dGPU and 64 KiB on the iGPU
     assert report["unattributed"][GPU]["last"] == 1024 * KiB
     assert report["unattributed"][IGPU]["last"] == 448 * KiB
-
-
-def test_an_idle_supervisor_listed_dead_is_never_sampled(make, proc: Path):
-    """The supervisor's process died and it is reaped lazily: ``inspect()`` keeps
-    listing it with its pid and ``alive=False``, and the kernel may hand that
-    number to the next process. Its tree is owed no control point and no
-    subtraction: reading it would report a stranger's tree as the router's idle
-    control and take its VRAM out of ``unattributed``."""
-    write_pid(proc, 400, 100, "llama-server", smaps={"Rss": 300, "Anonymous": 200, "Swap": 0},
-              fdinfo={"3": drm("40", GPU, 512)})
-    dead = {"port": 29999, "pid": 400, "alive": False}
-    s = make()
-    s.sample(snapshot(idle_pid=None) | {"idle": dead})
-    report = s.report()
-    assert report["idle"] is None, (
-        f"the scheduler says the supervisor's process is gone and the control reports {report['idle']}"
-    )
-    assert report["unattributed"][GPU]["last"] == 13 * 1024 * MiB, (
-        "a dead supervisor's tree was subtracted from the card: its VRAM is released "
-        "with its process, so subtracting it undercounts the card"
-    )
-    clock_now = s.report()
-    assert clock_now["idle"] is None
 
 
 def test_a_sample_in_flight_never_shows_the_loop_a_half_updated_window(make, proc: Path, clock):

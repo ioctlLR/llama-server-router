@@ -13,12 +13,8 @@ may be running in its thread, so a lock keeps each window whole to both.
 
 ``sample(snapshot)`` takes one sample. *snapshot* is ``Scheduler.inspect()``'s
 dict, read on the event loop by the caller: ``replicas[port]`` carries
-``model``, ``ready``, ``alive``, ``pid``, ``engine`` and ``idle`` carries
-``pid`` (None when no supervisor runs) and ``alive`` — a supervisor whose
-process died and has not been reaped is listed with its pid and
-``alive=False``, and its tree is then someone else's, so the control is
-sampled only while it is alive. Each tree comes from P3-1's
-``measure.tree``/``vram_bytes``/``ram``:
+``model``, ``ready``, ``alive``, ``pid`` and ``engine``. Each tree comes from
+P3-1's ``measure.tree``/``vram_bytes``/``ram``:
 
 - a replica's tree is ``measure.tree(pid)`` from the spawned root pid
   (llama-server's supervisor, Strata's serve wrapper), so the worker/engine
@@ -29,10 +25,9 @@ sampled only while it is alive. Each tree comes from P3-1's
 - a live replica that is still loading is nonetheless subtracted from
   ``unattributed``, since its VRAM belongs to it;
 - a model whose every tree is empty this round (all its pids vanished) gets
-  no sample point, not a point of zeros;
-- the idle supervisor is sampled too, as the control: it must read ~0 VRAM.
+  no sample point, not a point of zeros.
 
-``unattributed`` = sysfs used − Σ trees − the idle supervisor, per pdev.
+``unattributed`` = sysfs used − Σ trees, per pdev.
 sysfs is per card (``<sysfs_root>/card*/device/mem_info_vram_used``, the
 card's pdev from ``device/uevent``'s ``PCI_SLOT_NAME``, as P3-0's probe reads
 it), so ``unattributed`` is per pdev, against the trees' ``per_pdev``.
@@ -123,7 +118,6 @@ class FootprintSampler:
         # windows, so neither may see the other's half-updated one.
         self._lock = threading.Lock()
         self._models: dict[str, _ModelWindow] = {}
-        self._idle: deque = deque()   # (t, vram, anon, mapped)
         self._unattributed: dict[str, deque] = {}  # pdev -> (t, value)
         self._device: dict[str, dict] = {}
         # (pid, starttime) -> (t, minflt, majflt) of every process of every
@@ -175,18 +169,6 @@ class FootprintSampler:
                         procs[(p, f[0])] = (f[1], f[2])
                 models.setdefault(r["model"], []).append((r.get("engine"), vram, ram, procs))
 
-        # The idle supervisor, the control: it must read ~0 VRAM.
-        idle = snapshot.get("idle") or {}
-        idle_pid = idle.get("pid")
-        idle_point = None
-        if idle_pid is not None and idle.get("alive", True):
-            pids = measure.tree(idle_pid, self._proc_root)
-            if pids:
-                vram = measure.vram_bytes(pids, self._proc_root)
-                ram = measure.ram(pids, self._proc_root)
-                subtract.append(vram["per_pdev"])
-                idle_point = (now, vram["vram_bytes"], ram["anon_bytes"], ram["mapped_bytes"])
-
         devices = self._read_sysfs()
 
         with self._lock:
@@ -223,8 +205,6 @@ class FootprintSampler:
             # reports 0 replicas
             for model, rec in self._models.items():
                 rec.replicas = ready_count.get(model, 0)
-            if idle_point is not None:
-                self._idle.append(idle_point)
             # The report's `device` is the latest sysfs read, so a read that
             # answers no card (wedged, gone, unreadable root) replaces it with
             # the empty map: the cards that left are not presented again, and
@@ -242,7 +222,7 @@ class FootprintSampler:
 
     def report(self) -> dict:
         """The window as plain data: per model last/p95/max of VRAM, anon,
-        mapped and the fault rates; the idle control; ``unattributed`` per
+        mapped and the fault rates; ``unattributed`` per
         pdev (its own window); ``device`` the latest sysfs read."""
         now = self._clock()
         with self._lock:
@@ -261,18 +241,10 @@ class FootprintSampler:
                     "minflt_per_s": _summary([r for _, r in rec.minflt]),
                     "majflt_per_s": _summary([r for _, r in rec.majflt]),
                 }
-            idle = None
-            if self._idle:
-                idle = {
-                    "samples": len(self._idle),
-                    "vram_bytes": _summary([p[1] for p in self._idle]),
-                    "anon_bytes": _summary([p[2] for p in self._idle]),
-                    "mapped_bytes": _summary([p[3] for p in self._idle]),
-                }
             unattributed = {pdev: _summary([v for _, v in points])
                             for pdev, points in self._unattributed.items() if points}
             device = {pdev: dict(dev) for pdev, dev in self._device.items()}
-        return {"window_s": WINDOW_S, "models": models, "idle": idle,
+        return {"window_s": WINDOW_S, "models": models,
                 "unattributed": unattributed, "device": device}
 
     # ------------------------------------------------------------------
@@ -321,7 +293,6 @@ class FootprintSampler:
             rec.minflt = deque(p for p in rec.minflt if p[0] >= horizon)
             rec.majflt = deque(p for p in rec.majflt if p[0] >= horizon)
         self._models = {name: rec for name, rec in self._models.items() if rec.points}
-        self._idle = deque(p for p in self._idle if p[0] >= horizon)
         self._unattributed = {
             pdev: deque(pt for pt in pts if pt[0] >= horizon)
             for pdev, pts in self._unattributed.items()}

@@ -30,9 +30,6 @@ The world's facts:
   read answered.
 - a device with no card under the root at all (``NO_CARD``) can hold a client:
   VRAM that is real and read by nothing, so it closes no ledger.
-- the idle supervisor can die where it stands (``idle_crash()``): ``inspect()``
-  keeps listing it with its pid and ``alive=False`` (it is reaped lazily) while
-  its client is released and its number goes back to the kernel.
 - the ``Scheduler.inspect()``-shaped snapshot the sampler is fed is built from
   the same state, so a sample, the ledger and the rates all describe one world.
 - a read can be stopped mid-flight (``gate_fdinfo``): the file becomes a pipe and
@@ -99,7 +96,6 @@ class Sample:
     """What one sample of this world must produce, per model"""
     points: dict[str, dict] = field(default_factory=dict)   # model -> the sample point
     ready: dict[str, int] = field(default_factory=dict)      # model -> alive & ready replicas
-    idle: dict | None = None                                 # the idle supervisor's point
 
 
 def write_proc(root: Path, p: Proc) -> None:
@@ -142,7 +138,6 @@ class FakeWorld:
         self.procs: dict[int, Proc] = {}
         self.children: dict[int, list[int]] = {}
         self.replicas: dict[int, Replica] = {}
-        self.idle: Replica | None = None   # alive=False: listed by inspect(), process gone
         self._starttime = 1000
         write_proc(self.proc_root, Proc(pid=ROUTER_PID, ppid=1, starttime=self._tick(),
                                         comm="python", anon_kib=50_000, rss_kib=80_000))
@@ -166,16 +161,16 @@ class FakeWorld:
 
     def spawn(self, model: str, port: int, pid: int, *, engine: str = "llama.cpp",
               ready: bool = True, vram: int = 4 * MiB, pdev: str = GPU,
-              worker: bool = True, idle: bool = False,
+              worker: bool = True,
               minflt: int = 1000, majflt: int = 10) -> None:
         """Spawn a tree at *pid* (supervisor + worker, the VRAM in the worker)
-        and report it as a replica — or as the idle supervisor.
+        and report it as a replica.
 
         A *pid* already in use means pid reuse: the kernel gives a recycled
         number to a new process, so this one gets a fresh starttime and fresh
         lifetime counters, exactly as a real respawn does. The kernel only
-        hands out a number once its old owner is gone, so the replica (or the
-        supervisor) that wore it dies first: its ``inspect()`` entry goes to
+        hands out a number once its old owner is gone, so the replica that
+        wore it dies first: its ``inspect()`` entry goes to
         alive=False with its VRAM released, as a crash leaves it.
         """
         self.supersede(pid, worker=worker)
@@ -194,16 +189,12 @@ class FakeWorld:
             self.procs[w.pid] = w
             write_proc(self.proc_root, w)
             self.children.setdefault(pid, []).append(w.pid)
-        rep = Replica(port=port, model=model, pid=pid, engine=engine, ready=ready)
-        if idle:
-            self.idle = rep
-        else:
-            self.replicas[port] = rep
+        self.replicas[port] = Replica(port=port, model=model, pid=pid, engine=engine, ready=ready)
         self.refresh_sysfs()
 
     def supersede(self, pid: int, worker: bool) -> None:
-        """A pid number is about to be handed to a new process: the replica (or
-        the idle supervisor) that wore it has died, so ``inspect()`` marks it
+        """A pid number is about to be handed to a new process: the replica
+        that wore it has died, so ``inspect()`` marks it
         alive=False and its DRM client is released."""
         numbers = {pid, pid + 1} if worker else {pid}
         for rep in self.replicas.values():
@@ -214,8 +205,6 @@ class FakeWorld:
                     if p is not None:
                         p.client = None
                         write_proc(self.proc_root, p)
-        if self.idle is not None and self.idle.pid in numbers:
-            self.idle_down()
 
     def retire(self, pid: int) -> None:
         """A process exits: its pid leaves the fake /proc and its DRM client
@@ -258,12 +247,6 @@ class FakeWorld:
             self.retire(pid)
         self.refresh_sysfs()
 
-    def idle_down(self) -> None:
-        if self.idle is not None:
-            self.retire(self.idle.pid)
-            self.idle = None
-            self.refresh_sysfs()
-
     def faults(self, port: int, dmin: int, dmaj: int) -> None:
         """The tree generates faults (a load reading weights, a generation)"""
         rep = self.replicas.get(port)
@@ -301,22 +284,6 @@ class FakeWorld:
     def set_foreign(self, pdev: str, used: int) -> None:
         """VRAM held by processes the router was never told about"""
         self.foreign[pdev] = used
-        self.refresh_sysfs()
-
-    def idle_crash(self) -> None:
-        """The idle supervisor's process died: ``inspect()`` keeps listing it with
-        its pid and ``alive=False`` (the supervisor is reaped lazily), its DRM
-        client is released, and its pid number goes back to the kernel. A reader
-        must not sample a tree whose process is gone: the number may be someone
-        else's by the next sample."""
-        if self.idle is None:
-            return
-        self.idle.alive = False
-        for pid in self.tree(self.idle.pid):
-            p = self.procs.get(pid)
-            if p is not None:
-                p.client = None
-                write_proc(self.proc_root, p)
         self.refresh_sysfs()
 
     def set_card_visible(self, pdev: str, visible: bool = True) -> None:
@@ -427,8 +394,6 @@ class FakeWorld:
             "replicas": {port: {"model": r.model, "ready": r.ready, "inflight": 0,
                                 "alive": r.alive, "pid": r.pid, "engine": r.engine}
                          for port, r in sorted(self.replicas.items())},
-            "idle": {"port": 29999, "pid": self.idle.pid if self.idle else None,
-                     "alive": self.idle is not None and self.idle.alive},
             "queued": 0, "forwarding": 0, "status": "inactive", "running": True,
         }
 
@@ -463,13 +428,9 @@ class FakeWorld:
 
     def attributed(self) -> dict[str, int]:
         """The VRAM the sampler must subtract per pdev: every alive replica's
-        tree (ready or still loading) and the idle supervisor's while it lives
-        (a supervisor ``inspect()`` lists dead is owed no subtraction)"""
+        tree (ready or still loading)"""
         out: dict[str, int] = {}
-        trees = [r for r in self.replicas.values() if r.alive]
-        if self.idle is not None and self.idle.alive:
-            trees.append(self.idle)
-        for rep in trees:
+        for rep in (r for r in self.replicas.values() if r.alive):
             for pid in self.tree(rep.pid):
                 p = self.procs.get(pid)
                 if p is not None and p.client is not None:
@@ -534,13 +495,6 @@ class FakeWorld:
                     point["rated"] += 1
         for model, r in ((r.model, r) for r in self.replicas.values()):
             out.ready[model] = out.ready.get(model, 0) + (1 if (r.alive and r.ready) else 0)
-        if self.idle is not None and self.idle.alive:
-            pids = self.tree(self.idle.pid)
-            if pids:
-                _, _, _, anon, mapped = self.counters(pids)
-                vram = sum(self.procs[pid].client[1] for pid in pids
-                           if self.procs[pid].client is not None)
-                out.idle = {"vram_bytes": vram, "anon_bytes": anon, "mapped_bytes": mapped}
         return out
 
     def records(self, snapshot: dict, prev: dict[tuple[int, int], tuple],
