@@ -42,7 +42,9 @@ What the result carries (the budget terms P3-4 sums):
   them raises ``ValueError`` rather than reading as an architecture-less one;
 - the model-level facts ``/v1/models`` reports for every model, loaded or
   not (P2.5): ``file_type`` (``general.file_type``, llama.cpp's ftype enum),
-  ``tokenizer_model`` (``tokenizer.ggml.model``), ``n_tokens`` (the length of
+  ``tokenizer_model`` (``tokenizer.ggml.model``), ``tokenizer_pre``
+  (``tokenizer.ggml.pre``), ``chat_template`` (``tokenizer.chat_template``),
+  ``n_tokens`` (the length of
   ``tokenizer.ggml.tokens``), ``context_length`` (``<arch>.context_length``)
   and ``n_params`` (every tensor's element count, summed over every shard);
 - ``split_count`` and ``files``: a split model (``-NNNNN-of-MMMMM.gguf``) is
@@ -255,6 +257,8 @@ class GGUFMeta:
     files: list[Path] = field(default_factory=list)
     file_type: int | None = None
     tokenizer_model: str | None = None
+    tokenizer_pre: str | None = None
+    chat_template: str | None = None
     n_tokens: int | None = None
     context_length: int | None = None
     n_params: int = 0
@@ -458,6 +462,8 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
         files=files,
         file_type=_int_or_none(kv.get("general.file_type")),
         tokenizer_model=kv.get("tokenizer.ggml.model") if isinstance(kv.get("tokenizer.ggml.model"), str) else None,
+        tokenizer_pre=kv.get("tokenizer.ggml.pre") if isinstance(kv.get("tokenizer.ggml.pre"), str) else None,
+        chat_template=kv.get("tokenizer.chat_template") if isinstance(kv.get("tokenizer.chat_template"), str) else None,
         n_tokens=len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else None,
         context_length=arch_int("context_length"),
         n_params=n_params,

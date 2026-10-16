@@ -120,7 +120,6 @@ def show_report(
     model_id: str,
     models_config: dict[str, Any],
     row: dict[str, Any] | None,
-    context_window: int | None,
 ) -> dict[str, Any]:
     """
     Builds the /api/show reply for one configured model
@@ -129,27 +128,27 @@ def show_report(
         model_id: The model id (must be configured)
         models_config: Every model's [openai] table
         row: The model's /v1/models row from models_report(), or None
-        context_window: The preset's per-request context (c / np), or None
 
     Returns:
         Ollama's show object with model_info context length and capabilities
     """
     cfg = _cfg(models_config, model_id)
     row = row or {}
-    # Same resolution as /v1/models: its row already applied [openai] > preset.
+    # The /v1/models row's context, so the two never disagree
     ctx = row.get("context_length")
-    if not (isinstance(ctx, int) and ctx > 0):
-        cfg_ctx = cfg.get("context_length")
-        ctx = cfg_ctx if isinstance(cfg_ctx, int) and cfg_ctx > 0 else context_window
     arch = _architecture(row)
     model_info: dict[str, Any] = {"general.architecture": arch}
     if isinstance(ctx, int) and ctx > 0:
         model_info[f"{arch}.context_length"] = ctx
+    # From the /v1/models row's supported_parameters (the engine and the chat template).
     # Cline and Continue silently disable tool calling when "tools" is absent.
-    capabilities = ["completion", "tools"]
+    params = row.get("supported_parameters") or []
+    capabilities = ["completion"]
+    if "tools" in params:
+        capabilities.append("tools")
     if _has_vision(row):
         capabilities.append("vision")
-    if cfg.get("reasoning_effort") is not None:
+    if "reasoning" in params:
         capabilities.append("thinking")
     return {
         "modelfile": "",

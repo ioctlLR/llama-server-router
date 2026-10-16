@@ -587,7 +587,7 @@ async def ollama_show(request: Request):
         )
     report = await r.models_report()
     row = next((d for d in report.get("data", []) if isinstance(d, dict) and d.get("id") == model_id), None)
-    return ollama_compat.show_report(model_id, r.models_config, row, r.model_context_windows().get(model_id))
+    return ollama_compat.show_report(model_id, r.models_config, row)
 
 @app.get("/router/gpu")
 async def router_gpu():

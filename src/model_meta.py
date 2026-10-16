@@ -4,9 +4,12 @@ What /v1/models says about a model's weights, read from the files, not a process
 Every configured model gets llama.cpp's rich `meta` all the time, loaded or
 not, Strata's included: it comes from the GGUF header (footprint.gguf_meta,
 P3-3's reader) of the llama.cpp preset's `model` or the Strata JSON's
-`--native` file. Input modalities come from the mmproj file's own header
-(clip.has_vision_encoder / clip.has_audio_encoder) or Strata's `vision` key.
-Nothing here starts or asks a process.
+`--native` file, as does the tokenizer (tokenizer.ggml.pre, raw) and the
+chat template's capabilities (chat_template.probe, of the template the engine
+renders: a chat-template-file or Strata pack template, else the header's). Input
+modalities come from the mmproj file's own header (clip.has_vision_encoder /
+clip.has_audio_encoder) or Strata's `vision` key. Nothing here starts or asks
+a process.
 
 A header that cannot be read (a missing file, not GGUF) is logged once and the
 model's row simply carries no rich meta; the report never fails over it.
@@ -18,6 +21,7 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
+from chat_template import TemplateCaps, probe
 from config import ModelCfg
 from footprint.gguf_meta import read_gguf_meta
 
@@ -52,10 +56,12 @@ class FileMeta:
     """
     meta: dict[str, Any]
     input_modalities: tuple[str, ...] = ("text",)
+    tokenizer: str | None = None # tokenizer.ggml.pre as the header writes it ("qwen35", "llama-bpe", ...)
+    template: TemplateCaps | None = None # None: no template the router could render
 
 
-def _weights_meta(path: str) -> dict[str, Any]:
-    """llama.cpp's /v1/models meta keys from one model's GGUF header (all shards)."""
+def _weights_meta(path: str) -> tuple[dict[str, Any], str | None, TemplateCaps | None]:
+    """llama.cpp's meta keys, the tokenizer name and the embedded chat template's caps from one GGUF header."""
     m = read_gguf_meta(path)
     meta: dict[str, Any] = {}
     if m.tokenizer_model is not None and m.tokenizer_model in VOCAB_TYPES:
@@ -71,7 +77,13 @@ def _weights_meta(path: str) -> dict[str, Any]:
     meta["size"] = sum(m.tensor_bytes.values())
     if m.file_type is not None:
         meta["ftype"] = FTYPE_NAMES.get(m.file_type, f"unknown ({m.file_type})")
-    return meta
+    return meta, m.tokenizer_pre, probe(m.chat_template) if m.chat_template else None
+
+
+def _template_file_caps(path: str) -> TemplateCaps | None:
+    """The caps of a chat template kept in its own file."""
+    with open(path, encoding="utf-8") as f:
+        return probe(f.read())
 
 
 def _mmproj_modalities(path: str) -> tuple[str, ...]:
@@ -134,5 +146,13 @@ class MetaCache:
             extra = ()
             if cfg.facts.mmproj:
                 extra = self._cached("mmproj", cfg.facts.mmproj, _mmproj_modalities) or ()
-        meta = self._cached("weights", weights, _weights_meta) if weights else None
-        return FileMeta(meta=dict(meta or {}), input_modalities=("text", *extra))
+        meta, tokenizer, header_caps = (self._cached("weights", weights, _weights_meta) if weights else None) or (
+            {}, None, None)
+        source = cfg.template_source()
+        if source is None:
+            caps = None
+        elif source[0] == "file":
+            caps = self._cached("template", source[1], _template_file_caps)
+        else:
+            caps = header_caps
+        return FileMeta(meta=dict(meta), input_modalities=("text", *extra), tokenizer=tokenizer, template=caps)

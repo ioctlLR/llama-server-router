@@ -58,6 +58,8 @@ def config(tmp_path: Path, num_gpus: int = 2, vulkan: list[int] | None = None, *
     (tmp_path / "models").mkdir(exist_ok=True)
     for mid, body in models.items():
         body = {"engine": "vk", **body}
+        if body["engine"] != "strata":
+            body["args"] = {"np": 1, **body.get("args", {})} # one slot unless the test says otherwise
         if body["engine"] == "strata":
             cfg = tmp_path / f"{mid}.json"
             cfg.write_text(json.dumps({"model_name": mid}))
@@ -123,7 +125,7 @@ def test_preset_ini_names_one_model_under_the_engine_defaults(tmp_path: Path) ->
                                                        "temp": 1.0, "mmproj": ""}}})
     text = preset_ini(cfg.models["Qwen3.8-27B"])
     assert text.splitlines()[0].startswith("#")
-    assert text.splitlines()[1:] == ["[*]", "jinja = true", "[Qwen3.8-27B]", "model = /m.gguf", "fa = on",
+    assert text.splitlines()[1:] == ["[*]", "jinja = true", "[Qwen3.8-27B]", "np = 1", "model = /m.gguf", "fa = on",
                                      "kv-unified = true", "temp = 1.0", "mmproj = "]
 
 
@@ -137,12 +139,12 @@ def test_preset_ini_lets_llama_cpp_merge_aliases_by_option(tmp_path: Path) -> No
     and the model's value wins, as it did with the shared presets.ini.
     """
     (tmp_path / "models").mkdir()
-    tomlw.write(tmp_path / "models" / "M.toml", {"engine": "vk", "args": {"n-gpu-layers": 40, "flash-attn": "off"}})
+    tomlw.write(tmp_path / "models" / "M.toml", {"engine": "vk", "args": {"n-gpu-layers": 40, "flash-attn": "off", "np": 1}})
     tomlw.write(tmp_path / "router.toml", {"router": {"llm_base_port": 30000},
                                            "engines": {"vk": {"type": "llama.cpp", "binary": "/b",
                                                               "defaults": {"ngl": 99, "fa": "on"}}}})
     text = preset_ini(load_config(str(tmp_path / "router.toml")).models["M"])
-    assert text.splitlines()[1:] == ["[*]", "ngl = 99", "fa = on", "[M]", "n-gpu-layers = 40", "flash-attn = off"]
+    assert text.splitlines()[1:] == ["[*]", "ngl = 99", "fa = on", "[M]", "n-gpu-layers = 40", "flash-attn = off", "np = 1"]
 
 
 def test_the_strata_arm_has_no_incremental_load() -> None:

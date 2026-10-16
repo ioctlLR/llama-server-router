@@ -48,19 +48,20 @@ def booted(tmp_path: Path) -> Any:
         proc.stop()
 
 
-def context_length(base_url: str, model: str) -> int | None:
-    return httpx.get(f"{base_url}/v1/models/{model}", timeout=10.0).json().get("context_length")
+def output_cap(base_url: str, model: str) -> int | None:
+    """max_output_tokens: an [openai]-owned field (the fixture sets no n-predict), so an [openai] edit shows in it"""
+    return httpx.get(f"{base_url}/v1/models/{model}", timeout=10.0).json().get("max_output_tokens")
 
 
 def test_openai_only_edit_applies_without_a_load(booted: Any) -> None:
     """An [openai] edit reloads with nothing unloaded, and /v1/models shows it"""
     proc, _router_path, models = booted
-    tomlw.edit(models / f"{M1}.toml", lambda d: d.setdefault("openai", {}).__setitem__("context_length", 4321))
+    tomlw.edit(models / f"{M1}.toml", lambda d: d.setdefault("openai", {}).__setitem__("max_output_tokens", 4321))
     resp = httpx.post(f"{proc.base_url}/router/reload", timeout=30.0)
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["success"] and body["openai_only"] == [M1] and body["affected"] == [] and body["unloaded"] == []
-    assert context_length(proc.base_url, M1) == 4321
+    assert output_cap(proc.base_url, M1) == 4321
     assert httpx.get(f"{proc.base_url}/router/loads", timeout=10.0).json() == []
 
 
@@ -90,7 +91,7 @@ def test_bad_file_is_a_400_and_a_restart_only_key_a_409(booted: Any) -> None:
     tomlw.edit(router_path, lambda d: d["router"].__setitem__("llm_base_port", d["router"]["llm_base_port"] + 1))
     resp = httpx.post(f"{proc.base_url}/router/reload", timeout=30.0)
     assert resp.status_code == 409 and "llm_base_port" in resp.json()["error"]["message"], resp.text
-    assert context_length(proc.base_url, M1) is not None
+    assert httpx.get(f"{proc.base_url}/v1/models/{M1}", timeout=10.0).status_code == 200
 
 
 def test_sighup_runs_the_same_reload(booted: Any) -> None:
@@ -98,10 +99,10 @@ def test_sighup_runs_the_same_reload(booted: Any) -> None:
     proc, _router_path, models = booted
     assert proc._proc is not None
     assert "[main] SIGHUP reloads the config (stdin is not a terminal)" in proc.tail_log(200)
-    tomlw.edit(models / f"{M1}.toml", lambda d: d.setdefault("openai", {}).__setitem__("context_length", 5555))
+    tomlw.edit(models / f"{M1}.toml", lambda d: d.setdefault("openai", {}).__setitem__("max_output_tokens", 5555))
     os.kill(proc._proc.pid, signal.SIGHUP)
     deadline = time.monotonic() + 10.0
-    while context_length(proc.base_url, M1) != 5555:
+    while output_cap(proc.base_url, M1) != 5555:
         assert time.monotonic() < deadline, proc.tail_log()
         time.sleep(0.1)
     assert '"openai_only": ["FakeModel1-p2"]' in proc.tail_log(200)
@@ -114,23 +115,23 @@ def test_sighup_runs_the_same_reload(booted: Any) -> None:
         time.sleep(0.1)
     assert "instance: unknown key" in proc.tail_log(200)
     assert proc._proc.poll() is None, "SIGHUP stopped the router"
-    assert context_length(proc.base_url, M1) == 5555
+    assert output_cap(proc.base_url, M1) == 5555
 
 
 def test_a_failing_model_rolls_the_reload_back(booted: Any) -> None:
     """A resident model whose new config fails to load: 422 with the worker's line, the previous config back"""
     proc, _router_path, models = booted
     assert httpx.post(f"{proc.base_url}/models/load", json={"model": M0}, timeout=60.0).status_code == 200
-    before = context_length(proc.base_url, M1)
+    before = output_cap(proc.base_url, M1)
     tomlw.edit(models / f"{M0}.toml", lambda d: d["args"].__setitem__("fake-fail", "invalid device: Vulkan5"))
-    tomlw.edit(models / f"{M1}.toml", lambda d: d.setdefault("openai", {}).__setitem__("context_length", 7777))
+    tomlw.edit(models / f"{M1}.toml", lambda d: d.setdefault("openai", {}).__setitem__("max_output_tokens", 7777))
     resp = httpx.post(f"{proc.base_url}/router/reload", timeout=60.0)
     assert resp.status_code == 422, resp.text
     body = resp.json()
     assert body["error"]["code"] == "reload_failed" and body["rolled_back"] is True and body["success"] is False
     assert "invalid device: Vulkan5" in body["failed"][M0], body
     assert body["restored"] == [M0] and body["rollback_failed"] == {}
-    assert context_length(proc.base_url, M1) == before, "the rolled-back reload's [openai] edit stayed"
+    assert output_cap(proc.base_url, M1) == before, "the rolled-back reload's [openai] edit stayed"
     assert list(httpx.get(f"{proc.base_url}/router", timeout=10.0).json()["instances"].values()) == [M0]
     rows = httpx.get(f"{proc.base_url}/router/loads", timeout=10.0).json()
     assert [(r["trigger"], r["outcome"]) for r in rows[:2]] == [("reload", "ok"), ("reload", "failed")], rows

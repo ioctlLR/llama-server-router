@@ -7,17 +7,16 @@ model = "/models/Qwen3.8-27B-Q5_K_M.gguf"
 # the vision projector; /v1/models reads its header for the input modalities
 mmproj = "/models/mmproj-Qwen3.8-27B-F16.gguf"
 # One unified KV pool shared by the slots, each capped at kv-unified-per-slot:
-# the per-request window /v1/models reports when [openai] sets none
+# the per-request window /v1/models reports (a unified pool needs it, or np = 1)
 c = 400000
 np = 3
 kv-unified = true
 kv-unified-per-slot = 200000
 
-# The /v1/models overlay (what models.json was): it wins over what the files say
+# The /v1/models overlay (what models.json was): what the engine and files cannot say.
+# Context, modalities, tokenizer and supported parameters are derived (a tokenizer here overrides the header's).
 [openai]
-context_length = 262144
 max_output_tokens = 32000
-parameters = ["stop", "tools", "tool_choice", "temperature", "top_k", "top_p", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "reasoning_effort"]
 
 [openai.architecture]
 tokenizer = "qwen3"

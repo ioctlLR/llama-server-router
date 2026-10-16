@@ -96,8 +96,8 @@ def test_listing_is_the_same_loaded_or_not(tmp_path: Path) -> None:
         proc.stop()
 
 
-def test_openai_table_prices_and_owns_context(tmp_path: Path) -> None:
-    """[openai] lands: pricing as decimal strings, its context_length over the preset's"""
+def test_openai_table_prices_but_the_preset_owns_context(tmp_path: Path) -> None:
+    """[openai] lands its pricing as decimal strings; its context_length loses to the preset's, with a warning"""
     def patch(_router_path: Path, models_dir: Path) -> None:
         tomlw.edit(models_dir / "FakeModel0-p2.toml", lambda d: d.__setitem__(
             "openai", {"pricing": {"input": 0.4, "output": 0.8}, "context_length": 2048}))
@@ -108,18 +108,17 @@ def test_openai_table_prices_and_owns_context(tmp_path: Path) -> None:
         assert_openai_fields(list(rows.values()))
         priced = rows["FakeModel0-p2"]
         assert priced["pricing"]["prompt"] == "0.0000004"
-        assert priced["context_length"] == 2048
-        # the discovery fields follow context_length, not the preset's per-slot window
-        assert priced["max_model_len"] == 2048 and priced["meta"]["n_ctx"] == 2048
-        assert rows["FakeModel1-p2"]["context_length"] == 512
+        assert priced["context_length"] == 512, "the preset's c / np, not [openai]"
+        assert priced["max_model_len"] == 512 and priced["meta"]["n_ctx"] == 512
+        assert "FakeModel0-p2.toml: [openai].context_length = 2048" in proc.tail_log(200)
     finally:
         proc.stop()
 
 
 def test_model_with_no_preset_or_weights_still_gets_a_complete_row(tmp_path: Path) -> None:
-    """A model with an empty [args] (no weights file, no ctx-size) leaves with created and owned_by"""
+    """A model with no weights file and no ctx-size leaves with created and owned_by"""
     def patch(_router_path: Path, models_dir: Path) -> None:
-        tomlw.write(models_dir / "Ghost-p2.toml", {"engine": "llama", "gpus": [0], "args": {}})
+        tomlw.write(models_dir / "Ghost-p2.toml", {"engine": "llama", "gpus": [0], "args": {"np": 1}})
 
     proc = boot_router(tmp_path, fake_cfg(), patch)
     try:

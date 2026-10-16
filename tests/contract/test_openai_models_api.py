@@ -95,7 +95,7 @@ def test_strict_leaves_internal_consumers_intact(strict_router: RouterProcess) -
         show = client.post("/api/show", json={"model": "FakeModel0-p2"})
         dashboard = client.get("/router/models")
     assert show.status_code == 200
-    assert show.json()["model_info"]["llama.context_length"] == 2048  # [openai] wins
+    assert show.json()["model_info"]["llama.context_length"] == 512  # the /v1/models row's, not [openai]'s 2048
     assert dashboard.status_code == 200
     rows = {d["id"]: d for d in dashboard.json()["data"]}
     assert rows["FakeModel0-p2"]["status"]["value"] == "unloaded"

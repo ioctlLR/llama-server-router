@@ -74,6 +74,8 @@ class LLMRouter:
         config = load_config(router_config_path, models_dir)
         print(f"[ROUTER] loaded {router_config_path} and {len(config.models)} model(s) from "
               f"{config.models_dir}: {list(config.models)}", flush=True)
+        for line in config.warnings:
+            print(line, flush=True)
 
         # Each model is pinned to a set of GPU ids, so residency and eviction are per GPU;
         # each engine's Vulkan map is validated here, at startup.
@@ -205,6 +207,8 @@ class LLMRouter:
         diff = diff_configs(self.config, config) # RestartRequired before anything waits
         print(f"[ROUTER] reload: {self._router_config_path} and {len(config.models)} model(s) validated; "
               f"affected {sorted(diff.affected)}", flush=True)
+        for line in config.warnings:
+            print(line, flush=True)
         result = await self.scheduler.reload(config, placement)
         if result.diff.engines_changed and not result.rolled_back:
             await self._log_vulkan_devices(result.diff.engines_changed)
@@ -507,24 +511,6 @@ class LLMRouter:
                 print(f"[ROUTER] engine {name}: Vulkan{vk}: {label}", flush=True)
             for gpu, vk in enumerate(engine.vulkan_devices):
                 print(f"[ROUTER] engine {name}: GPU {gpu} -> Vulkan{vk} ({names.get(vk, 'not listed')})", flush=True)
-
-    def model_context_windows(self) -> dict[str, int]:
-        """
-        Returns the effective per-request context window for each configured model
-
-        The preset's kv-unified-per-slot when set, else llama.cpp's even split
-        of the total KV context "-c" across the "--parallel" slots, read from
-        the engine defaults merged under the model's [args]; models with neither
-        are omitted. The [openai] context_length is the report's, not this.
-
-        Returns:
-            A dict mapping model id to its effective per-slot context in tokens
-        """
-        return {
-            mid: m.facts.context_window
-            for mid, m in self.config.models.items()
-            if m.facts.context_window is not None
-        }
 
     async def models_report(self) -> dict[str, Any]:
         """

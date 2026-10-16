@@ -1,9 +1,15 @@
 """
 The /v1/models report: one row per configured model, built from config and files
 
-No process is asked: the row's llama.cpp-shaped fields (meta, the input
-modalities) come from the weights' GGUF headers (model_meta), the context from
-the model file, and the rest from its [openai] table. Report conventions follow
+No process is asked. What the engine and files decide is derived and wins:
+meta, the input modalities and the tokenizer come from the weights' GGUF
+headers (model_meta), the context from the preset (or Strata's --max-context)
+capped at the training context, max_output_tokens from n-predict, supported_parameters from the engine's request
+keys and what the chat template renders (chat_template). The [openai] table
+fills what cannot be derived (pricing, reasoning effort, a max_output_tokens
+without n-predict) and the derived fields only when nothing
+was derived; config.overlay_warnings logs the ones it sets in vain. Its
+tokenizer and instruct_type stay overrides. Report conventions follow
 OpenRouter's /v1/models shape where the convention exists.
 """
 
@@ -12,6 +18,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
+from chat_template import TemplateCaps
 from config import ModelCfg
 from model_meta import FileMeta
 
@@ -23,6 +30,53 @@ STANDARD_EFFORTS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh"
 # "lowest" -> the lowest available level
 # "qwen" -> chat_template_kwargs.enable_thinking false
 DISABLE_KEYWORDS: tuple[str, ...] = ("none", "lowest", "qwen")
+
+# The request keys each engine honours, in OpenRouter's supported_parameters vocabulary, before the
+# chat template adds tools and reasoning. llama.cpp: tools/server/server-schema.cpp and
+# server-common.cpp (build 2ca15f540); it reads repeat_penalty, never repetition_penalty, so that
+# one is not listed. Strata: serve/server.py, whose sampling dict is the request itself.
+LLAMA_CPP_PARAMETERS: tuple[str, ...] = (
+    "max_tokens", "stop", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty",
+    "seed", "logit_bias", "logprobs", "top_logprobs", "response_format")
+STRATA_PARAMETERS: tuple[str, ...] = (
+    "max_tokens", "stop", "temperature", "top_p", "top_k", "min_p", "repetition_penalty", "frequency_penalty",
+    "presence_penalty", "seed", "response_format")
+
+
+def engine_parameters(cfg: ModelCfg) -> list[str]:
+    """The request keys the model's engine honours whatever its template (LLAMA_CPP_PARAMETERS, STRATA_PARAMETERS)."""
+    return list(STRATA_PARAMETERS if cfg.is_strata else LLAMA_CPP_PARAMETERS)
+
+
+def supported_parameters(cfg: ModelCfg, caps: TemplateCaps | None) -> list[str] | None:
+    """
+    The request keys a model honours: its engine's set plus what its chat template can carry
+
+    tools and tool_choice when the template renders both a tool definition and
+    a tool call; reasoning when it thinks (chat_template.probe); reasoning_effort
+    when it reads the level or has an enable_thinking switch, which both
+    engines drive from reasoning_effort ("none" turns thinking off).
+
+    Args:
+        cfg (ModelCfg)              : The model
+        caps (TemplateCaps | None)  : Its template's caps (None: no template could be rendered)
+
+    Returns:
+        The list, or None when the engine renders a template the router could not (the report's
+        [openai].parameters then stands, else the engine's own keys alone)
+    """
+    params = engine_parameters(cfg)
+    if not cfg.jinja:
+        return params
+    if caps is None:
+        return None
+    if caps.tools and caps.tool_calls:
+        params += ["tools", "tool_choice"]
+    if caps.thinking:
+        params.append("reasoning")
+    if caps.reasoning_effort or caps.thinking_toggle:
+        params.append("reasoning_effort")
+    return params
 
 
 def _warn(model: str, what: str) -> None:
@@ -120,32 +174,28 @@ def _augment_row(row: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
         A new row with the addon fields applied
     """
     row = dict(row)
-    cfg_ctx = cfg.get("context_length")
-    if isinstance(cfg_ctx, int) and cfg_ctx > 0:
-        row["context_length"] = cfg_ctx
-    # max_output_tokens: the preset's n-predict wins, then [openai].
-    cfg_out = cfg.get("max_output_tokens")
-    if "max_output_tokens" not in row and isinstance(cfg_out, int) and cfg_out > 0:
-        row["max_output_tokens"] = cfg_out
-    # Architecture from [openai] (tokenizer, modalities, etc.), over what the files say
+    # Derived first: [openai] fills context_length and max_output_tokens only when the row has none
+    for key in ("context_length", "max_output_tokens"):
+        value = cfg.get(key)
+        if key not in row and isinstance(value, int) and value > 0:
+            row[key] = value
+    # Architecture: the derived modalities stand; [openai] overrides tokenizer and instruct_type
+    # and fills a modality key only when the files gave none
     arch_cfg = cfg.get("architecture")
     if isinstance(arch_cfg, dict) and arch_cfg:
         arch_row = dict(row.get("architecture") or {})
-        arch_row.update(arch_cfg)
+        for key, value in arch_cfg.items():
+            if key in ("tokenizer", "instruct_type") or key not in arch_row:
+                arch_row[key] = value
         row["architecture"] = arch_row
     # Reasoning-effort
     effort = reasoning_effort_report(row.get("id", "?"), cfg)
     if effort is not None:
         row["reasoning_effort"] = effort
-    # Supported parameters: explicit list from [openai] wins, else auto-derive.
+    # Supported parameters: derived in model_row; [openai] only when no template could be rendered
     params_cfg = cfg.get("parameters")
-    if isinstance(params_cfg, list) and params_cfg:
+    if "supported_parameters" not in row and isinstance(params_cfg, list) and params_cfg:
         row["supported_parameters"] = params_cfg
-    else:
-        params: list[str] = ["tools"]
-        if effort is not None:
-            params.append("reasoning")
-        row["supported_parameters"] = params
     pricing = pricing_report(cfg.get("pricing"))
     if pricing is not None:
         row["pricing"] = pricing
@@ -162,7 +212,7 @@ def model_row(cfg: ModelCfg, files: FileMeta | None, created: int) -> dict[str, 
         created (int)           : The "created" stamp (the router's start)
 
     Returns:
-        dict: The row; context_length is the preset's per-slot window when it has one
+        dict: The row; context_length is the engine's per-request window when it is known
     """
     row: dict[str, Any] = {"id": cfg.id, "object": "model", "created": created,
                            "owned_by": "strata" if cfg.is_strata else "llamacpp"}
@@ -173,13 +223,18 @@ def model_row(cfg: ModelCfg, files: FileMeta | None, created: int) -> dict[str, 
             "input_modalities": inputs,
             "output_modalities": ["text"],
         }
+        if files.tokenizer:
+            row["architecture"]["tokenizer"] = files.tokenizer
         if files.meta:
             row["meta"] = dict(files.meta)
-    window = cfg.facts.context_window
+    window = cfg.context_window((files.meta if files is not None else {}).get("n_ctx_train"))
     if window is not None:
         row["context_length"] = window
     if cfg.facts.n_predict is not None and cfg.facts.n_predict > 0:
         row["max_output_tokens"] = cfg.facts.n_predict
+    params = supported_parameters(cfg, files.template if files is not None else None)
+    if params is not None:
+        row["supported_parameters"] = params
     return row
 
 
@@ -215,8 +270,9 @@ def build_models_report(
     """
     Builds the /v1/models report: one row per configured model, one path
 
-    Context resolves [openai].context_length, else the preset's
-    kv-unified-per-slot, else c / np. Every row leaves with the four fields
+    Context resolves the preset's kv-unified-per-slot, else c / np (Strata's
+    --max-context), capped at the weights' n_ctx_train unless rope-scaling is
+    yarn, else [openai].context_length. Every row leaves with the four fields
     OpenAI's Model object requires and the discovery mirrors of its context.
 
     Args:
@@ -231,6 +287,7 @@ def build_models_report(
     for mid, cfg in models.items():
         row = _augment_row(model_row(cfg, files.get(mid), created),
                            cfg.openai.model_dump(exclude_unset=True))
+        row.setdefault("supported_parameters", engine_parameters(cfg))
         data.append(ensure_openai_fields(discovery_fields(row), created))
     return {"object": "list", "data": data}
 

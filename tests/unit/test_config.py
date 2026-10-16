@@ -28,7 +28,7 @@ ROUTER: dict[str, Any] = {
     "engines": {"llama": {"type": "llama.cpp", "binary": "/bin/llama-server"},
                 "strata": {"type": "strata", "venv": "/opt/strata/.venv"}},
 }
-MODEL: dict[str, Any] = {"engine": "llama", "gpus": [0], "args": {"model": "/m.gguf"}}
+MODEL: dict[str, Any] = {"engine": "llama", "gpus": [0], "args": {"model": "/m.gguf", "np": 1}}
 
 
 @pytest.fixture(autouse=True)
@@ -203,16 +203,51 @@ def test_args_merge_over_engine_defaults_and_pass_through(tmp_path: Path) -> Non
                                "m": "/a.gguf", "parallel": 4, "cram": 2048}
     assert a.args == {"m": "/a.gguf", "parallel": 4, "cram": 2048, "temp": 1.0}, "[args] kept as written"
     assert (a.facts.model, a.facts.ctx_size, a.facts.parallel, a.facts.cram) == ("/a.gguf", 8192, 4, 2048)
-    assert a.facts.context_window == 2048
-    assert b.facts.context_window == 500 and "ctx-size" not in b.merged_args()
-    assert c.facts.context_window == 4096 and c.args == {}
+    assert a.facts.context_window() == 2048
+    assert b.facts.context_window() == 500 and "ctx-size" not in b.merged_args()
+    assert c.facts.context_window() == 4096 and c.args == {}
 
 
 def test_kv_unified_per_slot_is_the_context_window(tmp_path: Path) -> None:
     """Under --kv-unified the per-slot key is the window, not c / np"""
     loaded = load_config(write(tmp_path, models={"M": with_(MODEL, "args", {
         "c": 393216, "np": 2, "kv-unified": True, "kv-unified-per-slot": 200000})}))
-    assert loaded.models["M"].facts.context_window == 200000
+    assert loaded.models["M"].facts.context_window() == 200000
+
+
+@pytest.mark.parametrize("args, fix", [
+    ({"c": 8192}, "np is unset"),
+    ({"c": 8192, "np": -1}, "np is unset"),
+    ({"c": 8192, "np": 2, "kvu": True}, "kv-unified shares one KV pool across the 2 slots"),
+])
+def test_a_unified_pool_needs_a_per_slot_window(tmp_path: Path, args: dict[str, Any], fix: str) -> None:
+    """A KV pool shared by several slots leaves no per-request window, so the load refuses it"""
+    with pytest.raises(ConfigError, match=fix):
+        load_config(write(tmp_path, models={"M": with_(MODEL, "args", args)}))
+
+
+def test_a_unified_pool_with_a_window_or_one_slot_loads(tmp_path: Path) -> None:
+    """kv-unified-per-slot, np = 1 or no-kv-unified each settle the window"""
+    loaded = load_config(write(tmp_path, models={
+        "P": with_(MODEL, "args", {"c": 8192, "kv-unified-per-slot": 4096}),
+        "O": with_(MODEL, "args", {"c": 8192, "np": 1, "kv-unified": True}),
+        "N": with_(MODEL, "args", {"c": 8192, "np": 4, "kv-unified": True, "no-kvu": True}),
+    }))
+    assert [loaded.models[m].context_window() for m in "PON"] == [4096, 8192, 2048]
+
+
+def test_overlay_warnings_name_the_ignored_openai_keys(tmp_path: Path) -> None:
+    """context_length and the modality keys are listed; tokenizer is an override; max_output_tokens only under n-predict"""
+    loaded = load_config(write(tmp_path, models={
+        "M": with_(MODEL, "openai", {"context_length": 100, "max_output_tokens": 50,
+                                     "architecture": {"modality": "text->text", "tokenizer": "Qwen3"}}),
+        "N": with_(with_(MODEL, "args.n-predict", 10), "openai", {"max_output_tokens": 50}),
+    }))
+    warned = loaded.warnings
+    assert len(warned) == 3, warned
+    assert "M.toml: [openai].context_length = 100 is ignored" in warned[0]
+    assert "[openai].architecture.modality" in warned[1]
+    assert "N.toml: [openai].max_output_tokens = 50 is ignored" in warned[2] and "n-predict = 10" in warned[2]
 
 
 def test_merge_args_drops_every_default_spelling_the_model_overrides() -> None:
