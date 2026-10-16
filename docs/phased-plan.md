@@ -6,8 +6,14 @@ P3 + P3.5 next (`p3-local-build.md`); P3-0 to P3-3 done, on what is now the
 integration branch (see Sequencing, Branching). Decided 2026-10-16: P2.5 (one model,
 one file) and P2.6 (config hot reload) come before P3-4. P2.5 merged 2026-10-16
 (`40325e7`), not deployed: `/opt` needs its configs converted first. P2.6
-merged 2026-10-16 (`55828f2`), not deployed. P2.7 (model leases,
-external-subagents' contract) is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+merged 2026-10-16 (`55828f2`). **P2.5, P2.6 and P2.6a deployed to `/opt`
+2026-10-16** (`7428712`, backup `~/backups/llama-server-router-opt-2026-10-16.tar.gz`):
+`/opt`'s configs converted by `convert-config.py --check` (all four models OK)
+into `configs/router.toml` + `configs/models/`, the old files left beside them,
+no new dependencies. `soak-exercise.py --card card0` passed 20/20 (the R9700 is
+`card0` since a reboot, no longer `card1`), and a no-change `POST /router/reload`
+answered with nothing affected. P2.7 (model leases, external-subagents'
+contract) is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
