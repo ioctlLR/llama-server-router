@@ -1,9 +1,10 @@
 # The router's settings and its engines. Each model lives in its own file,
 # models/<id>.toml (the id is the file stem), beside this one unless MODELS_DIR
 # says otherwise. An unknown key here or in a model file stops startup, naming
-# the key and the file. POST /router/reload or SIGHUP re-reads both and unloads
-# only the models whose spawn changed; api_port, llm_base_port and NUM_GPUS need
-# a restart.
+# the key and the file. POST /router/reload (or SIGHUP, when the router is not
+# started from a terminal) re-reads both and unloads only the models whose spawn
+# changed, rolling back if one of them fails to load again; api_port,
+# llm_base_port and NUM_GPUS need a restart.
 
 [router]
 api_port = 11434

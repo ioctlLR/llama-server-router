@@ -4,12 +4,20 @@ POST /router/reload and SIGHUP re-read the config and apply it
 Both run the same reload. A valid edit applies (an [openai]-only one with no
 unload, an [args] one by unloading and reloading that model, trigger "reload"
 in /router/loads); an invalid file answers 400 with the loader's message and a
-restart-only [router] key 409, and either way the running config stays. From
-SIGHUP, with no caller to answer, the outcome is logged.
+restart-only [router] key 409, and a resident model failing on the new config
+rolls the whole reload back with a 422; in every refusal the running config
+stays. From SIGHUP, with no caller to answer, the outcome is logged; but only
+when the router's stdin is not a terminal (systemd's ExecReload). Started from
+a terminal, SIGHUP is the terminal closing, and the router shuts down cleanly
+even though the tee its output went through died with the terminal.
 """
 
 import os
+import pty
+import select
 import signal
+import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -89,6 +97,7 @@ def test_sighup_runs_the_same_reload(booted: Any) -> None:
     """SIGHUP applies an edit like the POST does, and a refused one is logged with the running config kept"""
     proc, _router_path, models = booted
     assert proc._proc is not None
+    assert "[main] SIGHUP reloads the config (stdin is not a terminal)" in proc.tail_log(200)
     tomlw.edit(models / f"{M1}.toml", lambda d: d.setdefault("openai", {}).__setitem__("context_length", 5555))
     os.kill(proc._proc.pid, signal.SIGHUP)
     deadline = time.monotonic() + 10.0
@@ -106,3 +115,76 @@ def test_sighup_runs_the_same_reload(booted: Any) -> None:
     assert "instance: unknown key" in proc.tail_log(200)
     assert proc._proc.poll() is None, "SIGHUP stopped the router"
     assert context_length(proc.base_url, M1) == 5555
+
+
+def test_a_failing_model_rolls_the_reload_back(booted: Any) -> None:
+    """A resident model whose new config fails to load: 422 with the worker's line, the previous config back"""
+    proc, _router_path, models = booted
+    assert httpx.post(f"{proc.base_url}/models/load", json={"model": M0}, timeout=60.0).status_code == 200
+    before = context_length(proc.base_url, M1)
+    tomlw.edit(models / f"{M0}.toml", lambda d: d["args"].__setitem__("fake-fail", "invalid device: Vulkan5"))
+    tomlw.edit(models / f"{M1}.toml", lambda d: d.setdefault("openai", {}).__setitem__("context_length", 7777))
+    resp = httpx.post(f"{proc.base_url}/router/reload", timeout=60.0)
+    assert resp.status_code == 422, resp.text
+    body = resp.json()
+    assert body["error"]["code"] == "reload_failed" and body["rolled_back"] is True and body["success"] is False
+    assert "invalid device: Vulkan5" in body["failed"][M0], body
+    assert body["restored"] == [M0] and body["rollback_failed"] == {}
+    assert context_length(proc.base_url, M1) == before, "the rolled-back reload's [openai] edit stayed"
+    assert list(httpx.get(f"{proc.base_url}/router", timeout=10.0).json()["instances"].values()) == [M0]
+    rows = httpx.get(f"{proc.base_url}/router/loads", timeout=10.0).json()
+    assert [(r["trigger"], r["outcome"]) for r in rows[:2]] == [("reload", "ok"), ("reload", "failed")], rows
+
+    os.kill(proc._proc.pid, signal.SIGHUP) # the same failing files: SIGHUP logs the same body
+    deadline = time.monotonic() + 15.0
+    while '"rolled_back": true' not in proc.tail_log(400):
+        assert time.monotonic() < deadline, proc.tail_log()
+        time.sleep(0.1)
+
+
+def test_sighup_from_a_terminal_shuts_down_cleanly(tmp_path: Path) -> None:
+    """
+    Started from a terminal, SIGHUP is a hangup: exit 0 and no child left, though the output pipe died
+
+    Closing the terminal tab that runs `./run.sh | tee` sends SIGHUP to the whole job: tee and the
+    llama-server replicas (same process group) die with the router. The router's stdin is a pty,
+    its stdout a pipe whose reader (the "tee") is gone by the time the signal lands.
+    """
+    master, slave = pty.openpty()
+    read_end, write_end = os.pipe()
+    seen: list[bytes] = []
+    done = threading.Event()
+
+    def tee() -> None:
+        while not done.is_set():
+            if select.select([read_end], [], [], 0.1)[0]:
+                chunk = os.read(read_end, 65536)
+                if not chunk:
+                    return
+                seen.append(chunk)
+
+    reader = threading.Thread(target=tee, daemon=True)
+    reader.start()
+    proc = boot_router(tmp_path, fake_cfg(), stdin=slave, stdout=write_end)
+    os.close(slave)
+    os.close(write_end)
+    try:
+        assert proc._proc is not None
+        assert httpx.post(f"{proc.base_url}/models/load", json={"model": M0}, timeout=60.0).status_code == 200
+        done.set()
+        reader.join(5)
+        os.close(read_end) # tee is gone: every later write to the router's stdout is EPIPE
+        log = b"".join(seen).decode(errors="replace")
+        assert "[main] SIGHUP shuts down (stdin is a terminal: a hangup)" in log, log
+        pgid = os.getpgid(proc._proc.pid)
+        os.killpg(pgid, signal.SIGHUP)
+        try:
+            code = proc._proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pytest.fail("router still running 15 s after a terminal hangup")
+        assert code == 0
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+    finally:
+        os.close(master)
+        proc.stop()

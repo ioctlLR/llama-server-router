@@ -17,6 +17,7 @@ procs.Spawner (FakeWorld.spawn) and its httpx transport (FakeWorld.transport).
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import contextvars
 import json
@@ -254,7 +255,8 @@ class FakeWorld:
             app = create_app(_flag(cmd, "--models-preset"), autoload="--no-models-autoload" not in cmd)
         app.state.load_gates = self.load_gates
         app.state.chat_gates = self.chat_gates
-        app.state.fail_loads = self.fail_loads
+        # The world's injected failures first, then the preset's own fake-fail (what a config edit sets).
+        app.state.fail_loads = collections.ChainMap(self.fail_loads, dict(app.state.fail_loads))
         app.state.on_parked = self._on_parked
         pid = self._next_pid
         self._next_pid += 1

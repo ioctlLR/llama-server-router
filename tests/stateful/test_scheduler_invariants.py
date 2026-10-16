@@ -25,7 +25,8 @@ invariants the scheduler's prose promises:
   [openai] or [args], its gpus or instances, the engine env, a Strata JSON, or
   removes and restores a model file, never leaves a replica running from the
   config it replaced, and a refused reload (a bad file, a restart-only key, a
-  mask key in an engine env) changes nothing.
+  mask key in an engine env) changes nothing; a reload whose new config makes a
+  resident model's load fail rolls back to the config it replaced.
 
 The explicit tests at the bottom pin the sequences the plan calls out: a client
 that cancels while its model is loading, a crash that reloads on the next
@@ -284,6 +285,7 @@ class SchedulerMachine(RuleBasedStateMachine):
         self.reqs: list[Req] = []
         # P3.5-2: the loads rows this sequence records are part of the state the machine checks
         self.recorder = LoadEventChecks(self.ctx.router, self.ctx.world, self.ctx.loop)
+        self.failing: list[tuple[asyncio.Task, str, str]] = [] # (reload, model, its fake-fail token)
 
     @rule(target=requests, model=st.one_of(st.sampled_from(MODEL_IDS), st.none()), stream=st.booleans())
     def send_request(self, model: str | None, stream: bool) -> Req:
@@ -401,6 +403,40 @@ class SchedulerMachine(RuleBasedStateMachine):
         assert isinstance(exc, RestartRequired) == (kind == "restart_only"), exc
         assert ctx.router.config is before, "a refused reload swapped the config"
 
+    @rule(model=st.sampled_from([m for m in MODEL_IDS if MODELS[m].get("engine") != "strata"]))
+    def failing_reload(self, model: str) -> None:
+        """A reload whose new config fails the model's load (the preset's fake-fail); the file is put back after it read it"""
+        ctx = self.ctx
+        path = ctx.model_file(model)
+        if not path.exists():
+            return
+        original = path.read_bytes()
+        token = f"invalid device: Vulkan{len(self.failing) + 9}"
+        ctx.edit_model(model, lambda d: d["args"].__setitem__("fake-fail", token))
+        op = ctx.reload()
+        self.ops.append(op)
+        self.failing.append((op, model, token))
+        ctx.settle()
+        path.write_bytes(original)
+
+    def check_rollbacks(self) -> None:
+        """A rolled-back reload leaves the config it replaced, never the one carrying its failing edit"""
+        for item in list(self.failing):
+            op, model, token = item
+            if not op.done():
+                continue
+            self.failing.remove(item)
+            if op.cancelled() or op.exception() is not None:
+                continue
+            result = op.result()
+            if model in result.unloaded:
+                assert result.rolled_back and model in result.failed, f"{model} failed its reload: {result}"
+                assert token in result.failed[model], result.failed
+            if result.rolled_back:
+                kept = result.config.models.get(model)
+                assert kept is None or kept.args.get("fake-fail") != token, "the rollback kept the failing config"
+                event("reload: rolled back")
+
     @rule()
     def drain(self) -> None:
         """Releases everything and checks nothing is left behind once the router is quiet"""
@@ -423,6 +459,7 @@ class SchedulerMachine(RuleBasedStateMachine):
     def always(self) -> None:
         check_invariants(self.ctx)
         self.recorder.check()
+        self.check_rollbacks()
 
     def teardown(self) -> None:
         spawned = list(self.ctx.world.children.values())
@@ -710,4 +747,71 @@ def test_strata_engine_env_reaches_its_replica(ctx: InprocRouter) -> None:
     assert op.result().diff.affected == {"S"} and op.result().reloaded == ("S",)
     assert _live_pids(ctx, "A") == llama
     assert all(ctx.world.children[p].env["ROUTER_TEST_ENGINE_ENV"] == "strata" for p in _live_pids(ctx, "S"))
+    check_invariants(ctx)
+
+
+def test_reload_rolls_back_when_a_reloaded_model_fails(ctx: InprocRouter) -> None:
+    """A resident model failing on its new config puts the whole previous config back and reloads it"""
+    _loaded(ctx, "A", "C")
+    before, old_c = ctx.router.config, _live_pids(ctx, "C")
+    ctx.edit_model("A", lambda d: d["args"].__setitem__("fake-fail", "invalid device: Vulkan7"))
+    ctx.edit_model("C", lambda d: d.setdefault("openai", {}).__setitem__("context_length", 4242))
+    op = ctx.reload()
+    wait_quiet(ctx, [op], [])
+    result = op.result()
+    assert result.rolled_back and result.failed.keys() == {"A"}
+    assert "invalid device: Vulkan7" in result.failed["A"], result.failed
+    assert result.restored == ("A",) and result.rollback_failed == {}
+    assert ctx.router.config is before and result.config is before, "the previous config is not the one running"
+    for pid in _live_pids(ctx, "A"):
+        child = ctx.world.children[pid]
+        assert "fake-fail" not in Path(child.cmd[child.cmd.index("--models-preset") + 1]).read_text()
+    assert _live_pids(ctx, "C") == old_c, "an unaffected model was touched by the rollback"
+    report = {m["id"]: m for m in ctx.run(ctx.router.models_report())["data"]}
+    assert report["C"]["context_length"] != 4242, "the rolled-back reload's [openai] edit stayed"
+    rows = [(r["model"], r["trigger"], r["outcome"]) for r in reversed(ctx.run(ctx.router.get_loads()))]
+    assert rows[-2:] == [("A", "reload", "failed"), ("A", "reload", "ok")], rows
+    check_invariants(ctx)
+
+
+def test_reload_rollback_keeps_the_previous_config_when_it_fails_too(ctx: InprocRouter) -> None:
+    """A model failing on both configs is reported in rollback_failed, and the previous config still stays"""
+    _loaded(ctx, "A")
+    before = ctx.router.config
+    ctx.edit_model("A", lambda d: d["args"].__setitem__("fake-note", 1))
+    ctx.world.fail_loads["A"] = "invalid device: Vulkan8" # whatever the config, A's worker dies loading
+    op = ctx.reload()
+    wait_quiet(ctx, [op], [])
+    result = op.result()
+    assert result.rolled_back and result.restored == ()
+    assert "Vulkan8" in result.failed["A"] and "Vulkan8" in result.rollback_failed["A"]
+    assert ctx.router.config is before and not _live_pids(ctx, "A")
+    check_invariants(ctx)
+
+
+def test_rollback_stops_an_added_model_a_request_loaded(ctx: InprocRouter) -> None:
+    """A model only the new config has, loaded by a request while the reload's loads run, goes with the rollback"""
+    ctx.model_file("C").unlink()
+    wait_quiet(ctx, [ctx.reload()], [])
+    _loaded(ctx, "A")
+    ctx.restore_model("C")
+    ctx.edit_model("A", lambda d: d["args"].__setitem__("fake-note", 1))
+    ctx.world.hold_load("A") # the reload's load of A parks on the new config
+    parked = ctx.world.parked.get(("load", "A"), 0)
+    op = ctx.reload()
+    ctx.run(ctx.world.loads_parked("A", parked + 1))
+    assert "C" in ctx.router.config.models
+    req = ctx.send("C") # GPU 1, free: it loads under the new config while A's reload is parked
+    for _ in range(1000):
+        ctx.settle(0.002)
+        if req.future.done():
+            break
+    assert req.future.result().status_code == 200 and _live_pids(ctx, "C")
+    for pid in _live_pids(ctx, "A"):
+        ctx.world.children[pid].crash() # A's new-config workers die loading: the reload fails
+    ctx.world.release_load("A")
+    wait_quiet(ctx, [op], [req])
+    result = op.result()
+    assert result.rolled_back and "A" in result.failed and result.restored == ("A",), result
+    assert "C" not in ctx.router.config.models and not _live_pids(ctx, "C"), "the added model outlived the rollback"
     check_invariants(ctx)
