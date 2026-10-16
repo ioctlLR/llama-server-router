@@ -105,9 +105,14 @@ class PatchedRouterProcess(RouterProcess):
     """
 
     def __init__(self, cfg: dict[str, Any], work_dir: Path,
-                 patch: Callable[[Path, Path], None] | None = None) -> None:
+                 patch: Callable[[Path, Path], None] | None = None,
+                 stdin: Any = subprocess.DEVNULL, stdout: Any = None) -> None:
         super().__init__(cfg, work_dir)
         self._patch = patch
+        # stdin decides what SIGHUP means to the router (a tty: hangup, else reload), so it is
+        # /dev/null, as under systemd, unless a test hands it a terminal; stdout None is the log file.
+        self._stdin = stdin
+        self._stdout = stdout
 
     def start(self) -> None:
         """Generates router.toml and the model files, applies the patch, spawns and waits like the parent"""
@@ -126,7 +131,8 @@ class PatchedRouterProcess(RouterProcess):
             [sys.executable, str(REPO_ROOT / "src" / "main.py")],
             cwd=str(REPO_ROOT),
             env=env,
-            stdout=self._log,
+            stdin=self._stdin,
+            stdout=self._log if self._stdout is None else self._stdout,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
@@ -134,7 +140,8 @@ class PatchedRouterProcess(RouterProcess):
 
 
 def boot_router(work_dir: Path, cfg: dict[str, Any],
-                patch: Callable[[Path, Path], None] | None = None) -> RouterProcess:
+                patch: Callable[[Path, Path], None] | None = None,
+                stdin: Any = subprocess.DEVNULL, stdout: Any = None) -> PatchedRouterProcess:
     """
     Boots a router on free ports over the fake llama-server shim
 
@@ -142,6 +149,8 @@ def boot_router(work_dir: Path, cfg: dict[str, Any],
         work_dir (Path)   : scratch directory for configs, logs and the history DB
         cfg (dict)        : cfg from fake_cfg (ports are assigned here)
         patch (Callable)  : called with (router.toml, models directory) before spawn
+        stdin             : the router's stdin (default /dev/null; a pty makes SIGHUP a hangup)
+        stdout            : the router's stdout and stderr (default: the log file)
 
     Returns:
         RouterProcess: the running router; the caller must stop() it
@@ -151,7 +160,7 @@ def boot_router(work_dir: Path, cfg: dict[str, Any],
     cfg["Router"]["llm_base_port"] = free_port()
     if cfg["Router"]["llama_server"] == "fake-llama-server":
         cfg["Router"]["llama_server"] = str(launcher_script(work_dir))
-    proc = PatchedRouterProcess(cfg, work_dir, patch)
+    proc = PatchedRouterProcess(cfg, work_dir, patch, stdin=stdin, stdout=stdout)
     proc.start()
     return proc
 

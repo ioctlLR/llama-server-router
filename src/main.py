@@ -37,6 +37,17 @@ async def _shutdown(router: LLMRouter):
     print("[main] all instances stopped.", flush=True)
 
 
+def _detach_stdio():
+    """Points fds 1 and 2 at /dev/null (their reader is gone), so no later write can fail."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        os.close(devnull)
+    except OSError:
+        pass
+
+
 def _print_status(router: LLMRouter):
     """
     Prints the router's listening port, status, and live instance ports
@@ -153,6 +164,14 @@ async def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _signal_handler)
 
+    # SIGHUP means what the router was started under. From a terminal (stdin a tty: /opt runs
+    # `./run.sh | tee` in a terminal tab) it is the hangup of closing that terminal, which also
+    # kills tee and the replicas in the job's process group: the router shuts down like SIGTERM.
+    # Under a supervisor (systemd: stdin is /dev/null) it is ExecReload=/bin/kill -HUP $MAINPID:
+    # the config reloads. uvicorn captures only SIGINT/SIGTERM (HANDLED_SIGNALS), so it is ours.
+    hangup = sys.stdin is not None and sys.stdin.isatty()
+    print(f"[main] SIGHUP {'shuts down (stdin is a terminal: a hangup)' if hangup else 'reloads the config (stdin is not a terminal)'}",
+          flush=True)
     reloads: set[asyncio.Task[None]] = set() # held until done, so a running reload is not garbage-collected
 
     async def _reload_from_signal():
@@ -163,6 +182,13 @@ async def main():
             print(f"[main] reload refused, running config unchanged:\n{exc}", flush=True)
 
     def _sighup():
+        if hangup:
+            # The terminal, and the tee behind it, are gone: a print would raise BrokenPipeError
+            # (Python ignores SIGPIPE) wherever it lands, so writes go to /dev/null and the
+            # shutdown's kills, Strata's session group included, always complete.
+            _detach_stdio()
+            _signal_handler()
+            return
         if shutdown is not None:
             print("[main] SIGHUP while shutting down, not reloading", flush=True)
             return
@@ -170,8 +196,6 @@ async def main():
         reloads.add(task)
         task.add_done_callback(reloads.discard)
 
-    # uvicorn captures only SIGINT/SIGTERM (HANDLED_SIGNALS), so SIGHUP is the router's:
-    # a systemd unit's ExecReload=/bin/kill -HUP $MAINPID reloads the config.
     loop.add_signal_handler(signal.SIGHUP, _sighup)
 
     try:
