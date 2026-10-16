@@ -24,6 +24,10 @@ The decisions are the ones the README describes, unchanged by this module:
 - Nothing runs but replicas: with no model loaded, no engine process is alive.
   Each llama.cpp replica is handed a preset INI naming its model alone ([*] + its section),
   generated into a temp directory the scheduler removes on stop().
+- A config reload (_reload) is one operation of the owner: it unloads the
+  models whose spawn changed under their GPUs' exclusive lease, swaps the
+  config while still holding it, then reloads those still configured, so no
+  live replica ever runs from a config other than the current one.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ from typing import Any, NotRequired, TypedDict
 
 import httpx
 
-from config import LlamaCppEngine, LoadedConfig, ModelCfg
+from config import ConfigDiff, LlamaCppEngine, LoadedConfig, ModelCfg, diff_configs
 from pathlib import Path
 
 from procs import Exited, Probed, ProcessGroup, Spawner, await_probe, asyncio_spawner
@@ -60,6 +64,25 @@ class Status(Enum):
     SWAPPING = "swapping" # loading or unloading a model (the two are merged)
     STOPPING = "stopping" # during stop()
     ERROR    = "error"    # error
+
+
+class UnknownModel(ValueError):
+    """A request or load names a model the current config does not have (never configured, or removed by a reload)."""
+
+
+@dataclass(frozen=True)
+class ReloadResult:
+    """
+    What one config reload did
+
+    diff is what changed; unloaded the affected models that were resident,
+    reloaded those of them still configured that came back (trigger "reload"),
+    failed the ones whose reload raised, with the reason.
+    """
+    diff: ConfigDiff
+    unloaded: tuple[str, ...]
+    reloaded: tuple[str, ...]
+    failed: dict[str, str]
 
 
 class Envelope(TypedDict):
@@ -187,6 +210,7 @@ class Scheduler:
         self._run_task: asyncio.Task[None] | None = None
         self._tg: asyncio.TaskGroup | None = None
         self._owner_ready = asyncio.Event()
+        self._reload_lock = asyncio.Lock() # one reload at a time, each diffed against the config the last one left
 
     # Plumbing
 
@@ -567,6 +591,10 @@ class Scheduler:
         for _attempt in range(PLAN_RETRIES):
             affected = self._plan_load(model_id).affected
             lease = await self.locks.exclusive(affected)
+            if model_id not in self.config.models:
+                # A reload removed the model while this load waited for its GPUs.
+                await lease.release()
+                raise UnknownModel(f"[LOAD/UNLOAD ERROR] Model [{model_id}] is no longer configured")
             plan = self._plan_load(model_id)
             if set(plan.affected) <= set(lease.gpus):
                 return plan, lease
@@ -588,7 +616,8 @@ class Scheduler:
         Loads model_id and records it (one loads row) through the record callback
 
         trigger is the caller's reason ("explicit" for /models/load, "request" for
-        the queue); a model that was resident and lost every replica to a crash
+        the queue, "reload" for a config reload bringing back a model whose spawn
+        changed); a model that was resident and lost every replica to a crash
         reloads as "reload_after_crash" whatever the caller asked for. A no-op
         load of an already resident model records nothing.
 
@@ -599,7 +628,7 @@ class Scheduler:
         # Guarded here, not only in load_model: the loop's inline load must not plan (and
         # evict) for a model that is not configured, whatever handed add_request the request.
         if model_id not in self.config.models:
-            raise ValueError(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.models)}")
+            raise UnknownModel(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.models)}")
         started = time.time()
         plan: LoadPlan | None = None
         lease: GpuLease | None = None
@@ -690,11 +719,13 @@ class Scheduler:
             # stop() cancelled this load: the row still lands, before stop() returns — unless the ok
             # row already did, so one load never records two rows (a cancel inside the ok write
             # settles that write, then the cancel re-raises into this handler).
-            if not recorded:
+            if not recorded and model_id in self.config.models:
                 await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
                                                                "cancelled", None, evicted_done))
             raise
         except Exception as exc:
+            if plan is None and isinstance(exc, UnknownModel):
+                raise # removed by a reload before it planned anything: no load happened, no row
             await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
                                                            "failed", str(exc), evicted_done))
             raise
@@ -810,6 +841,73 @@ class Scheduler:
             await asyncio.shield(lease.release())
             self._wake.set()
 
+    # Config reload
+
+    async def reload(self, config: LoadedConfig, placement: Placement) -> ReloadResult:
+        """
+        Applies a validated config: unloads what it affects, swaps, reloads (see _reload)
+
+        Raises:
+            RestartRequired: If it changes a restart-only [router] key
+            RuntimeError: If the router is stopping
+        """
+        return await self._submit(self._reload(config, placement))
+
+    async def _reload(self, config: LoadedConfig, placement: Placement) -> ReloadResult:
+        """
+        One reload, as an operation of the owner
+
+        Diffed against the config the previous reload left (reloads queue on
+        _reload_lock). The affected models' GPUs, by the outgoing placement, are
+        taken exclusively, which waits out their in-flight work exactly as an
+        unload does; their replicas are stopped and the config swapped under that
+        lease, so a load queued meanwhile plans against the new config once it
+        gets the GPUs (and a model removed meanwhile fails as unknown there).
+        The affected models that were resident and are still configured are
+        then loaded again, one at a time, with trigger "reload". A queued request
+        can take the GPUs first, in which case its load (trigger "request")
+        brings the model back and the reload's own finds it resident.
+        """
+        async with self._reload_lock:
+            diff = diff_configs(self.config, config)
+            # P2.7: revoke the leases on diff.affected here, before the unload below waits on the GPUs
+            # (a lease renews, so waiting it out could block a reload forever).
+            gpus = sorted({g for mid in diff.affected for g in self.placement.gpus_of(mid)})
+            lease = await self.locks.exclusive(gpus) if gpus else None
+            try:
+                self.reap_dead()
+                unloaded = tuple(sorted(diff.affected & self.state.loaded_models()))
+                ports = [p for p, r in self.state.replicas.items() if r.model in diff.affected]
+                if ports:
+                    print(f"[ROUTER] reload: unloading {list(unloaded)} (gpus {gpus})", flush=True)
+                    async with asyncio.TaskGroup() as tg:
+                        for port in ports:
+                            tg.create_task(self._kill_replica(port))
+                for mid in diff.affected:
+                    self.state.forget(mid)
+                self.config = config
+                self.settings = config.router
+                self.placement = placement
+                self.state.placement = placement
+            finally:
+                if lease is not None:
+                    await asyncio.shield(lease.release())
+                self._wake.set()
+            print(f"[ROUTER] reload applied: affected {sorted(diff.affected)}, removed {sorted(diff.removed)}, "
+                  f"added {sorted(diff.added)}, [openai] only {sorted(diff.openai_only)}", flush=True)
+            reloaded: list[str] = []
+            failed: dict[str, str] = {}
+            for mid in unloaded:
+                if mid not in self.config.models:
+                    continue # removed: stays unloaded
+                try:
+                    await self._load(mid, "reload")
+                    reloaded.append(mid)
+                except Exception as exc:
+                    print(f"[ROUTER] reload: {mid} did not come back: {exc}", flush=True)
+                    failed[mid] = str(exc)
+            return ReloadResult(diff=diff, unloaded=unloaded, reloaded=tuple(reloaded), failed=failed)
+
     # Requests
 
     async def add_request(self, request: Envelope) -> asyncio.Future[ForwardResult]:
@@ -875,11 +973,11 @@ class Scheduler:
         the last resort behind it.
         """
         assert self._tg is not None
-        settings = self.settings
         while self._running:
             await self._wake.wait()
             if not self._running:
                 break
+            settings = self.settings # per pass: a reload swaps the tunables
 
             async with self._request_lock:
                 if not self._queue:
@@ -891,6 +989,13 @@ class Scheduler:
                 loaded = self.state.loaded_models()
                 head = self._queue[0]
                 head_model = head.model
+                if head_model is not None and head_model not in self.config.models:
+                    # Removed by a reload while it queued: it fails as unknown, never deferred on GPU 0.
+                    self._queue.pop(0)
+                    if not head.future.done():
+                        head.future.set_exception(UnknownModel(f"The model `{head_model}` does not exist"))
+                    self._wake.set()
+                    continue
                 head_wait = time.time() - head.request_time
                 blocked = head_model is not None and head_model not in loaded
                 # Once a blocked head has waited its grace it holds the queue, so later requests

@@ -8,7 +8,9 @@ import httpx
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse, Response, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from router import LLMRouter, Envelope, HistoryRow
+from config import ConfigError, RestartRequired
+from router import LLMRouter, Envelope, HistoryRow, ReloadResult
+from scheduler import UnknownModel
 from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
 import ollama_compat
@@ -160,6 +162,46 @@ async def router_restart():
     r = get_router()
     await r.restart()
     return {"success": True, "status": r.status.value}
+
+def reload_body(result: ReloadResult) -> dict:
+    """A reload's outcome as the /router/reload reply (and the SIGHUP log line)"""
+    diff = result.diff
+    return {
+        "success": not result.failed,
+        "affected": sorted(diff.affected),
+        "removed": sorted(diff.removed),
+        "added": sorted(diff.added),
+        "openai_only": sorted(diff.openai_only),
+        "unloaded": list(result.unloaded),
+        "reloaded": list(result.reloaded),
+        "failed": result.failed,
+    }
+
+@app.post("/router/reload")
+async def router_reload():
+    """
+    Re-reads router.toml and every model file and applies them
+
+    The models whose spawn changed are unloaded (waiting out their in-flight
+    requests) and, if still configured and they were loaded, loaded again;
+    the rest stay loaded, and an [openai]-only edit unloads nothing. SIGHUP
+    runs the same reload.
+
+    Returns:
+        200 with what changed, unloaded, reloaded and failed to reload; 400 with
+        the loader's message for an invalid file and 409 for a restart-only
+        [router] key (both leave the running config as it was); 503 while stopping
+    """
+    r = get_router()
+    try:
+        result = await r.reload()
+    except RestartRequired as e:
+        return JSONResponse(status_code=409, content={"success": False, "error": {"message": str(e), "code": "restart_required"}})
+    except ConfigError as e:
+        return JSONResponse(status_code=400, content={"success": False, "error": {"message": str(e), "code": "invalid_config"}})
+    except RuntimeError as e:
+        return JSONResponse(status_code=503, content={"success": False, "error": {"message": str(e), "code": "router_stopping"}})
+    return reload_body(result)
 
 # overwrites /model/load /model/unload
 @app.post("/models/unload")
@@ -657,6 +699,20 @@ async def router_translate(request: Request):
 
 # proxies everything else to the backend
 
+def _model_not_found(model: str | None) -> JSONResponse:
+    """OpenAI's 404 for a model the config does not have"""
+    return JSONResponse(
+        status_code=404,
+        content={
+            "error": {
+                "message": f"The model `{model}` does not exist",
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "model_not_found"
+            }
+        }
+    )
+
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 async def proxy(full_path: str, request: Request):
     """
@@ -714,17 +770,7 @@ async def proxy(full_path: str, request: Request):
     # model doesn't exist
     requested_model = envelope.get("model", None)
     if not(requested_model is None) and not(requested_model in r.config.models):
-        return JSONResponse(
-            status_code=404,
-            content={
-                "error": {
-                    "message": f"The model `{requested_model}` does not exist",
-                    "type": "invalid_request_error",
-                    "param": "model",
-                    "code": "model_not_found"
-                }
-            }
-        )
+        return _model_not_found(requested_model)
 
     is_streaming = envelope.get("is_streaming", False)
 
@@ -735,6 +781,9 @@ async def proxy(full_path: str, request: Request):
     except ClientGone:
         # Nothing will read this reply, so the status is only for the access log
         return Response(status_code=499)
+    except UnknownModel:
+        # A reload removed the model while the request queued: the same answer as asking for it now.
+        return _model_not_found(requested_model)
     except Exception as e:
         return JSONResponse(
             status_code=502,

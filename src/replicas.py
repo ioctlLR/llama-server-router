@@ -132,7 +132,7 @@ class Placement:
     """
     Where every configured model lives, and how that becomes a process's device mask
 
-    Computed once from config (P5 makes it scheduler-owned state); every
+    Computed from config at startup and again on each reload (P5 makes it scheduler-owned state); every
     accounting and masking decision reads it through here.
     """
     num_gpus: int
@@ -187,8 +187,13 @@ class Placement:
         reserves a context and buffers on every visible device, so masking
         keeps that overhead off co-resident models' GPUs and devices renumber
         from 0 inside the process (which is why presets carry no `device` key).
+        The engine's env goes over the router's own environment and under the
+        masks, which always win (the loader refuses a mask key in env).
         """
         env = dict(os.environ)
+        cfg = self.models.get(model_id)
+        if cfg is not None:
+            env.update(cfg.engine_cfg.env)
         mask = self.cuda_mask(self.gpus_of(model_id))
         env["CUDA_VISIBLE_DEVICES"] = mask
         env["HIP_VISIBLE_DEVICES"] = mask

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import signal
 import sys
@@ -151,6 +152,27 @@ async def main():
     # one shutdown task the finally awaits.
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _signal_handler)
+
+    reloads: set[asyncio.Task[None]] = set() # held until done, so a running reload is not garbage-collected
+
+    async def _reload_from_signal():
+        """SIGHUP: the reload POST /router/reload runs; with no caller to answer, the outcome is logged."""
+        try:
+            print(f"[main] reload: {json.dumps(api.reload_body(await router.reload()))}", flush=True)
+        except Exception as exc:
+            print(f"[main] reload refused, running config unchanged:\n{exc}", flush=True)
+
+    def _sighup():
+        if shutdown is not None:
+            print("[main] SIGHUP while shutting down, not reloading", flush=True)
+            return
+        task = asyncio.create_task(_reload_from_signal())
+        reloads.add(task)
+        task.add_done_callback(reloads.discard)
+
+    # uvicorn captures only SIGINT/SIGTERM (HANDLED_SIGNALS), so SIGHUP is the router's:
+    # a systemd unit's ExecReload=/bin/kill -HUP $MAINPID reloads the config.
+    loop.add_signal_handler(signal.SIGHUP, _sighup)
 
     try:
         await server.serve()
