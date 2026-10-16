@@ -285,7 +285,8 @@ class SchedulerMachine(RuleBasedStateMachine):
         self.reqs: list[Req] = []
         # P3.5-2: the loads rows this sequence records are part of the state the machine checks
         self.recorder = LoadEventChecks(self.ctx.router, self.ctx.world, self.ctx.loop)
-        self.failing: list[tuple[asyncio.Task, str, str]] = [] # (reload, model, its fake-fail token)
+        # (reload, model, its fake-fail token, first pid it could spawn, world lines injected for model meanwhile)
+        self.failing: list[tuple[asyncio.Task, str, str, int, set[str]]] = []
 
     @rule(target=requests, model=st.one_of(st.sampled_from(MODEL_IDS), st.none()), stream=st.booleans())
     def send_request(self, model: str | None, stream: bool) -> Req:
@@ -338,6 +339,9 @@ class SchedulerMachine(RuleBasedStateMachine):
     def failing_load(self, model: str, fail: bool) -> None:
         if fail:
             self.ctx.world.fail_loads[model] = "invalid device: Vulkan1"
+            for item in self.failing:
+                if item[1] == model:
+                    item[4].add("invalid device: Vulkan1")
         else:
             self.ctx.world.fail_loads.pop(model, None)
 
@@ -413,16 +417,18 @@ class SchedulerMachine(RuleBasedStateMachine):
         original = path.read_bytes()
         token = f"invalid device: Vulkan{len(self.failing) + 9}"
         ctx.edit_model(model, lambda d: d["args"].__setitem__("fake-fail", token))
+        injected = {ctx.world.fail_loads[model]} if model in ctx.world.fail_loads else set()
+        first_pid = ctx.world._next_pid
         op = ctx.reload()
         self.ops.append(op)
-        self.failing.append((op, model, token))
+        self.failing.append((op, model, token, first_pid, injected))
         ctx.settle()
         path.write_bytes(original)
 
     def check_rollbacks(self) -> None:
         """A rolled-back reload leaves the config it replaced, never the one carrying its failing edit"""
         for item in list(self.failing):
-            op, model, token = item
+            op, model, token, first_pid, injected = item
             if not op.done():
                 continue
             self.failing.remove(item)
@@ -431,7 +437,14 @@ class SchedulerMachine(RuleBasedStateMachine):
             result = op.result()
             if model in result.unloaded:
                 assert result.rolled_back and model in result.failed, f"{model} failed its reload: {result}"
-                assert token in result.failed[model], result.failed
+                reason = result.failed[model]
+                if token not in reason:
+                    # A world failure (failing_load) outranks the preset's fake-fail, so its line is the
+                    # reason; the reload must still have spawned the model from the preset carrying token.
+                    assert any(line in reason for line in injected), result.failed
+                    assert any(c.pid >= first_pid and c.app.state.presets.get(model, {}).get("fail") == token
+                               for c in self.ctx.world.children.values()), \
+                        f"{model}'s reload never spawned it from its new preset"
             if result.rolled_back:
                 kept = result.config.models.get(model)
                 assert kept is None or kept.args.get("fake-fail") != token, "the rollback kept the failing config"
