@@ -1,8 +1,8 @@
 # tests
 
 The parts every case shares: the throwaway router, the fixtures that own it, and
-the measurements taken from its replies. `harness.py` generates a `config.json`
-and a `presets.ini` from `../configs.toml`, runs `src/main.py` as a subprocess in
+the measurements taken from its replies. `harness.py` generates a `router.toml`
+and one `models/<id>.toml` per case model from `../configs.toml`, runs `src/main.py` as a subprocess in
 its own session, and times each streamed token so concurrency can be read back
 without trusting the router's own bookkeeping. `conftest.py` turns that into one
 session scoped router plus the preflight that refuses a busy card.
@@ -10,6 +10,9 @@ session scoped router plus the preflight that refuses a busy card.
 ```
 core/
 ├── harness.py     config generation, RouterProcess, stream timing, the slot probe
+├── tomlw.py       the minimal TOML writer the harnesses write router.toml and
+│                  the model files with (and tests edit them through)
+├── gguf_files.py  tiny model and mmproj GGUFs for the /v1/models metadata tests
 ├── fake_boot.py   the fake-tier boot helpers (boot_router, fake_cfg) — not a
 │                  conftest: the GPU tier and the fake tier collide on
 │                  sys.modules names when collected in one run

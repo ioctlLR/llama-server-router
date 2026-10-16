@@ -6,11 +6,11 @@ Each step drives one path the P2 scheduler rewrite owns, through the public API,
 on real weights:
 
   swaps     every model in turn and back to the first; one model resident at a
-            time and no idle supervisor while one is
+            time, and the router's only engine children are that model's replicas
   drop      a client that disconnects mid-stream frees the GPU and the
             llama.cpp slot
   unload    an unload completes while /instance/{port}/ UI traffic polls (the
-            reader-starvation case)
+            reader-starvation case), and with nothing loaded no engine process runs
   crash     kill -9 a replica's leader; its whole tree dies and the next request
             reloads the model (one llama.cpp model, one Strata model)
   stop      (--stop only) SIGTERM the router: exit 0, no engine process left,
@@ -112,10 +112,12 @@ class Exercise:
     def ports_of(self, s: dict, model: str) -> list[int]:
         return [int(p) for p, m in s["instances"].items() if m == model]
 
-    def idle_supervisor_alive(self, idle_port: int) -> bool:
-        return any(f"--port {idle_port}" in p["args"] for p in engine_procs())
+    def router_children(self) -> list[dict]:
+        """The engine processes the router spawned itself (replica leaders)"""
+        rp = router_pid(self.a.port)
+        return [p for p in engine_procs() if p["ppid"] == rp]
 
-    async def swaps(self, models: list[str], idle_port: int) -> None:
+    async def swaps(self, models: list[str]) -> None:
         say("== swaps ==")
         for m in models + models[:1]:
             code, dt, text = await self.chat(m)
@@ -123,7 +125,9 @@ class Exercise:
             live = sorted(set(s["instances"].values()))
             self.run.check(f"swap -> {m}", code == 200 and live == [m],
                            f"{code} in {dt:.1f}s, instances={live}, vram={vram_mib(self.a.card)} MiB, text={text!r}")
-            self.run.check(f"idle supervisor gone while {m} loaded", not self.idle_supervisor_alive(idle_port))
+            children = self.router_children()
+            self.run.check(f"only {m}'s replicas run while it is loaded", len(children) == len(self.ports_of(s, m)),
+                           f"{len(children)} engine children, ports={self.ports_of(s, m)}")
 
     async def drop(self, model: str) -> None:
         say("== client drops mid-stream ==")
@@ -151,7 +155,7 @@ class Exercise:
         self.run.check("GPU idle after drop", gpu_idle, f"{dt:.2f}s after reading {n} chunks")
         self.run.check("llama.cpp slot freed after drop", not busy, f"processing slots={busy} after {dt:.2f}s")
 
-    async def unload_under_polling(self, model: str, idle_port: int) -> None:
+    async def unload_under_polling(self, model: str) -> None:
         say("== unload while /instance UI traffic polls ==")
         port = self.ports_of(await self.status(), model)[0]
         stop = asyncio.Event()
@@ -178,8 +182,8 @@ class Exercise:
         self.run.check("unload completes under UI polling", r.status_code == 200 and dt < 20 and not s["instances"],
                        f"{r.status_code} in {dt:.1f}s, {hits} polls, instances={s['instances']}")
         await asyncio.sleep(1.0)
-        self.run.check("idle supervisor back with nothing loaded", self.idle_supervisor_alive(idle_port),
-                       f"vram={vram_mib(self.a.card)} MiB")
+        self.run.check("no engine process with nothing loaded", not self.router_children(),
+                       f"children={self.router_children()}, vram={vram_mib(self.a.card)} MiB")
 
     async def crash(self, model: str, leader: str) -> None:
         say(f"== kill -9 the {model} leader ==")
@@ -227,7 +231,6 @@ async def main(a: argparse.Namespace) -> int:
         ex = Exercise(a, c, run)
         s = await ex.status()
         models = sorted(s["model_gpus"])
-        idle_port = a.idle_port
         baseline = vram_mib(a.card)
         if s["instances"]:
             say("router has models loaded; the baseline is taken after unloading them")
@@ -236,14 +239,16 @@ async def main(a: argparse.Namespace) -> int:
             await asyncio.sleep(2.0)
             baseline = vram_mib(a.card)
         say(f"models={models}, baseline={baseline} MiB")
+        run.check("no engine process with nothing loaded at start", not ex.router_children(),
+                  f"children={ex.router_children()}")
         if "swaps" in a.steps:
-            await ex.swaps(models, idle_port)
+            await ex.swaps(models)
         if "drop" in a.steps:
             await ex.drop(a.llama)
         if "unload" in a.steps:
             if not ex.ports_of(await ex.status(), a.llama):
                 await ex.chat(a.llama)
-            await ex.unload_under_polling(a.llama, idle_port)
+            await ex.unload_under_polling(a.llama)
         if "crash" in a.steps:
             await ex.crash(a.llama, r"llama-server")
             if a.strata:
@@ -261,7 +266,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--url", default="http://127.0.0.1:11434")
     p.add_argument("--port", type=int, default=11434, help="router port, to find its pid")
-    p.add_argument("--idle-port", type=int, default=29999, help="LLM-base-port - 1")
     p.add_argument("--card", default="card1", help="DRM card of the GPU the models pin")
     p.add_argument("--llama", required=True, help="a llama.cpp model (drop, unload, crash)")
     p.add_argument("--strata", help="a Strata model to crash; omitted, that step is skipped")

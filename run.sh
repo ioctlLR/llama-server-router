@@ -7,8 +7,11 @@ if [ -z "$ROCR_VISIBLE_DEVICES" ]; then
 fi
 
 cd "$(dirname "$0")"
-export ROUTER_CONFIG_PATH="$PWD/configs/config.json"
-export LLAMA_PRESETS_PATH="$PWD/configs/presets.ini"
+# router.toml, and one file per model in configs/models/ (MODELS_DIR's default:
+# models/ beside router.toml). scripts/convert-config.py converts the old
+# config.json + models.json + presets.ini.
+export ROUTER_CONFIG_PATH="$PWD/configs/router.toml"
+export MODELS_DIR="$PWD/configs/models"
 export HISTORY_DB_PATH="$PWD/webui/history.db"
 export ROUTER_HOST="${ROUTER_HOST:-127.0.0.1}"
 exec .venv/bin/python src/main.py

@@ -815,9 +815,8 @@ def test_the_published_sampler_global_declares_a_type_that_resolves():
     first time anything resolves the module's annotations (``typing.get_type_hints``,
     ``inspect``, pydantic/FastAPI models); on a Python before 3.14, where a
     module-level annotation is evaluated as the module runs, the same line
-    raises at import and the router never starts. The deployments do not pin
-    3.14: docker installs the distro's ``python3`` (docker/Dockerfile) and the
-    Nix package uses ``python3`` (package.nix)."""
+    raises at import and the router never starts. The deployment does not pin
+    3.14: run.sh runs whatever python the checkout's .venv was made from."""
     import typing
 
     import api

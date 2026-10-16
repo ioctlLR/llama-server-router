@@ -29,8 +29,8 @@ tests/
 └── fake/                       the fake llama.cpp server and its own tests
 ```
 
-Run everything with `./run_tests.sh` from the repo root, which enters the nix dev
-shell and runs the `gpu` marked tests with output unbuffered. A bare `pytest`
+Run everything with `./run_tests.sh` from the repo root, which uses the repo
+`.venv` and runs the `gpu` marked tests with output unbuffered. A bare `pytest`
 collects them and filters them out, so nothing touches the GPU by accident. Single
 cases take the usual selectors, for example
 `python -m pytest tests -m gpu -s -k u4-p2`.
@@ -44,7 +44,8 @@ with its children and their HTTP faked (`core/inproc.py`: each spawn becomes an
 in-process copy of the fake server, reachable through an httpx transport keyed
 by port, crashable, with held loads and generations and injected load failures)
 and lets Hypothesis order loads, evictions, crashes and cancels while checking
-the lock, lease, swap and idle-supervisor invariants after every step.
+the lock, lease, swap and no-orphan invariants after every step (and that
+nothing runs while nothing is loaded).
 
 The tests want the whole card to themselves: they refuse to start when GPU 0 has
 less free memory than `min_free_vram_mib`, and a model the deployed router loads

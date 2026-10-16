@@ -251,7 +251,7 @@ def test_readers_of_a_utf8_name_do_not_depend_on_the_locale_codec(measure, tmp_p
     """A name in ordinary UTF-8 (a binary called "café-llama") reads too, under a
     POSIX LC_CTYPE where the codec `read_text()` defaults to is ASCII. The readers
     must not lean on the locale: the deployment sets no locale of its own (no
-    LANG or LC_* line in docker/, module.nix, package.nix or flake.nix).
+    LANG or LC_* line in run.sh).
 
     The premise, shown on this box:
       $ env -i LC_CTYPE=C PYTHONUTF8=0 PYTHONCOERCECLOCALE=0 .venv/bin/python -c \

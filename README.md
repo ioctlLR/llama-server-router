@@ -1,10 +1,10 @@
 # LLaMa router
 
-A router that sits in front of your `llama.cpp`'s server that handles seamless model switching of many small GPUs for homelabs of a few users. It spawns and supervises `llama-server` processes on demand, routes an OpenAI-compaible traffic to the right one, and hot swaps model per GPU with VRAM constraint. Pure python, no build or compilation. Ships as a Nix flake, a NixOS module, and a Docker image.
+A router that sits in front of your `llama.cpp`'s server that handles seamless model switching of many small GPUs for homelabs of a few users. It spawns and supervises `llama-server` processes on demand, routes an OpenAI-compaible traffic to the right one, and hot swaps model per GPU with VRAM constraint. Pure python, no build or compilation: it runs from a git checkout with `run.sh`.
 
 ## What it does
 
-- **It schedules your requests so nothing starves:** Overload it and requests queue and drain, **never a 429 error**. The scheduler batches queued requests by resident model to swap as little as possible, spreads a hot model across `num_instance` replicas by least-busy routing, and force-loads any request that has waited too long so nothing gets starved out.
+- **It schedules your requests so nothing starves:** Overload it and requests queue and drain, **never a 429 error**. The scheduler batches queued requests by resident model to swap as little as possible, spreads a hot model across its `instances` replicas by least-busy routing, and force-loads any request that has waited too long so nothing gets starved out.
 - **It rarely, if ever, crashes silently:** Dead replicas are reaped and reload on their next request, and a load that runs out of VRAM fails fast with a reason instead of wedging the GPU in a half-dead state.
 - **Explicit, declarative GPU placement:** give each model a list of GPU ids, then the router manages eviction and device masking. No `CUDA_VISIBLE_DEVICES` needed to be set by hand. Models on disjoint GPUs stay resident and serve at the same time.
 - **Ships a beautiful dashboard:** `/dash` (per-GPU util/VRAM timeline, request history), `/chat` (embedded llama.cpp UI per replica for tok/s testing), `/translate`.
@@ -20,7 +20,7 @@ A router that sits in front of your `llama.cpp`'s server that handles seamless m
 | GPU placement           | manual `CUDA_VISIBLE_DEVICES`    | automatic masking from `gpus`                  |
 | VRAM / GPU accounting   | none (you avoid oversubscribing) | tracked per GPU, targeted eviction             |
 | Scheduling granularity  | whole-server                     | per GPU (a swap on GPU 0 does not block GPU 1) |
-| Replicas per model      | 1                                | `num_instance`, least-busy routing             |
+| Replicas per model      | 1                                | `instances`, least-busy routing                |
 
 `llama-router` only speaks `llama.cpp`, which is intentional. `vLLM` does not play well with hot-swapping on odd numbers of gpu deployments and uses a messier environment, and we've decided against using it in a few-user homelab situation. If you want vLLM, whisper, and a single Go binary, use `llama-swap`. If you own a pile of small GPUs and want one endpoint that figure out where requests go without needing to manually manage VRAM states and never drops a request, use `llama-server`. Proven by months of stable use as "just an OpenAI compatible provider" you don't need to worry again. Perfectly compatible with LiteLLM, Librechat, OpenCode, or any local LLM tool.
 
@@ -45,18 +45,18 @@ Two more scripts are not benchmarks and need `httpx` (the router's own venv has 
 - **`test_canceled_order.py`** fills both slots with long requests, drops one client mid-stream, then sends two trivial requests behind it and requires them to finish before the survivor. A disconnect ends the request, so the slot has to come back immediately rather than when the abandoned generation would have ended.
 - **`test_concurrent_request.py`** fires N users at one model with `parallel = P` slots and requires `min(N, P)` of them to generate at the same instant, at a combined token rate well above a single stream. It reads the replica's own `/slots` alongside, which tells a stalled router apart from a replica that only came up with one slot.
 
-Every request sends the same ~14k token essay from `tests/prompt.txt` and asks for a 2000 word continuation, differing only in its closing line, so the shared prefix and the long generation both behave the way a fleet of agents does. Ports, the llama-server binary, both model directories and the size of every case live in `tests/configs.toml`. Run them with `./run_tests.sh`, which enters the nix dev shell first. They are marked `gpu`, so a bare `pytest` collects them and filters them out.
+Every request sends the same ~14k token essay from `tests/prompt.txt` and asks for a 2000 word continuation, differing only in its closing line, so the shared prefix and the long generation both behave the way a fleet of agents does. Ports, the llama-server binary, both model directories and the size of every case live in `tests/configs.toml`. Run them with `./run_tests.sh`, which uses the repo `.venv`. They are marked `gpu`, so a bare `pytest` collects them and filters them out.
 
 ### Contract and unit tests (no GPU)
 
-The rest of `tests/` pins wire shapes with no GPU, no weights and no llama.cpp build, by booting the real router against a **fake `llama-server`** (`tests/fake/llama_server.py` — a small FastAPI stub that answers `/health`, `/v1/models`, `/props`, `/slots` and loads models instantly). `tests/pytest.ini` defaults to `-m "not gpu"`, so a bare `pytest tests` runs exactly this tier; `pytest tests -m gpu` runs only the GPU cases. Test-only deps are in `tests/requirements.txt` (`pip install -r docker/requirements.txt -r tests/requirements.txt`).
+The rest of `tests/` pins wire shapes with no GPU, no weights and no llama.cpp build, by booting the real router against a **fake `llama-server`** (`tests/fake/llama_server.py` — a small FastAPI stub that answers `/health`, `/v1/models`, `/props`, `/slots` and loads models instantly). `tests/pytest.ini` defaults to `-m "not gpu"`, so a bare `pytest tests` runs exactly this tier; `pytest tests -m gpu` runs only the GPU cases. Test-only deps are in `tests/requirements.txt` (`.venv/bin/pip install -r requirements.txt -r tests/requirements.txt`).
 
 - **`tests/unit/test_openai_spec.py`** checks the Pydantic mirrors in `src/openai_spec.py` against the vendored OpenAI spec (`specs/openai-models.yaml`) — required fields, types, nullability, route response models — so the mirrors cannot drift from the spec.
 - **`tests/unit/test_pricing_report.py`** pins the pricing strings on the wire.
-- **`tests/unit/test_config.py`** checks the typed loader: `examples/` round-trips, an unknown key in `config.json`/`models.json` is an error naming the key and file, bad values fail, and preset keys the router doesn't read pass through.
+- **`tests/unit/test_config.py`** checks the typed loader: `examples/` loads, an unknown key in `router.toml` or a model file is an error naming the key and file, bad values fail (including preset values llama.cpp's INI cannot carry), `[args]` merge over the engine defaults with unknown keys passed through, and a Strata model's JSON must serve its id. **`test_convert_config.py`** runs `scripts/convert-config.py --check` on the pre-P2.5 examples (`tests/fixtures/old-config`). **`test_model_meta.py`** pins the `/v1/models` fields read from GGUF headers.
 - **`tests/unit/test_rwlock.py`, `test_procs.py`, `test_replicas.py`** cover the scheduler's parts: lease tokens (release once, a writer waits for every reader, a cancelled multi-GPU acquire leaks nothing), `ProcessGroup` (a session-group child goes down with the engine it spawned, SIGKILL after the grace, the worker's error line off its stderr), placement and the one state value.
-- **`tests/contract/`** boots the router over the fake binary: `test_models_report_paths.py` (all three `/v1/models` report paths — `models.json` addon overlay, upstream filter, config synthesis — every row complete with OpenAI's four required fields), `test_openai_models_api.py` (`GET /v1/models/{model}`, its OpenAI-shaped 404, `STRICT_OPENAI_MODELS` projection, internal consumers intact), `test_gpu_env_mask.py` (replicas get `CUDA`/`HIP_VISIBLE_DEVICES` = the pinned list and `GGML_VK_VISIBLE_DEVICES` translated through `VULKAN_DEVICES`, or inherited without it; the idle supervisor gets all three empty; a map missing a pinned GPU fails startup), `test_router_contracts.py` (a chat completion loads its model on demand, streams through intact, and a repeat skips the swap), `test_config_startup.py` (a misspelled `ROUTER` key stops the router with the key in its log), `test_load_failure_reason.py` (a worker that dies loading fails the load with its own stderr line in the 502, and the GPU is idle afterwards), `test_shutdown.py` (SIGTERM or SIGINT with a replica loaded exits 0 after exactly one stop, with no traceback and no child left; mid-generation, the models stop at the signal instead of after the stream drains).
-- **`tests/stateful/`** runs the real `LLMRouter` in one process with its children and their HTTP faked (`tests/core/inproc.py`) and lets Hypothesis order requests, cancels, loads, unloads, crashes, held loads and generations and failed loads, checking after every step that a GPU reads `swapping` exactly while a load or unload holds its lock, that no reader lease exists without a request in flight, that a replica with ports but no model only exists under a load's lock, that the idle supervisor is never a replica, that no child is orphaned, and that a drain and a stop leave nothing behind. `test_scheduler_ops.py` pins the error line, the cancel-while-waiting-for-the-lock case and a stop during a load.
+- **`tests/contract/`** boots the router over the fake binary: `test_models_report_paths.py` (the one `/v1/models` path: rich `meta` and modalities from tiny GGUFs with nothing loaded, the same listing loaded or not, `[openai]` pricing and context, every row complete with OpenAI's four required fields), `test_openai_models_api.py` (`GET /v1/models/{model}`, its OpenAI-shaped 404, `STRICT_OPENAI_MODELS` projection, internal consumers intact), `test_gpu_env_mask.py` (nothing is spawned until a model is asked for; replicas get `CUDA`/`HIP_VISIBLE_DEVICES` = the pinned list and `GGML_VK_VISIBLE_DEVICES` translated through the engine's `vulkan_devices`, or inherited without it; a map missing a pinned GPU fails startup), `test_router_contracts.py` (a chat completion loads its model on demand, streams through intact, and a repeat skips the swap), `test_config_startup.py` (a misspelled `[router]` key or model-file key stops the router with the key and file in its log), `test_load_failure_reason.py` (a worker that dies loading fails the load with its own stderr line in the 502, and the GPU is idle afterwards), `test_shutdown.py` (SIGTERM or SIGINT with a replica loaded exits 0 after exactly one stop, with no traceback and no child left; mid-generation, the models stop at the signal instead of after the stream drains).
+- **`tests/stateful/`** runs the real `LLMRouter` in one process with its children and their HTTP faked (`tests/core/inproc.py`) and lets Hypothesis order requests, cancels, loads, unloads, crashes, held loads and generations and failed loads, checking after every step that a GPU reads `swapping` exactly while a load or unload holds its lock, that no reader lease exists without a request in flight, that a replica with ports but no model only exists under a load's lock, that no child is orphaned and each llama.cpp child was handed a preset naming only its model, that nothing runs while nothing is loaded, and that a drain and a stop leave nothing behind. `test_scheduler_ops.py` pins the error line, the cancel-while-waiting-for-the-lock case and a stop during a load.
 - **`tests/fake/test_fake_llama_server.py`** pins the fake's own behavior, so the stub can't silently drift from llama.cpp's API.
 
 Boot helpers for this tier live in `tests/core/fake_boot.py` — deliberately not a conftest: the GPU tier and the fake tier would collide on `sys.modules` names when collected in one run. Run the whole no-GPU set with `python -m pytest tests -m "not gpu"` (about 30 s).
@@ -87,7 +87,7 @@ The spread comes from attention geometry, which is readable from the GGUF header
 
 Sizing follows from the table: `cram` (MiB) is the cap on conversations that are not in a slot right now, per llama-server process, so it holds roughly `cram / (cost of one conversation at the length you actually run)`. It is a cap and not an allocation. Past it llama.cpp drops the least recently used conversation, and a round robin over more conversations than fit degrades to no reuse at all rather than to partial reuse. At 16 GiB that is 18 Gemma conversations at 131k, but only 1 Qwen conversation at 262k.
 
-One global `cram` therefore either starves the heavy model or overprovisions the light one. Give the heavy model its own cap with `promptCache.ramMiBPerModel`, which writes `cram` into that model's own preset section. Because the cap is per llama-server process, a large value there costs nothing while another model is loaded: with `maxModelsPerGpu = 1` only one cap is ever live.
+One global `cram` therefore either starves the heavy model or overprovisions the light one. Set the common cap in the engine's `defaults` and give the heavy model its own `cram` in its `[args]`, which wins. Because the cap is per llama-server process, a large value there costs nothing while another model is loaded: with `MAX_MODELS_PER_GPU = 1` only one cap is ever live.
 
 There is no time-based expiry anywhere in llama.cpp: size and LRU are the only controls. If you want conversations to stop occupying memory after some idle period, the lever is unloading the model, not the cache.
 
@@ -97,7 +97,7 @@ Per request, the reuse is visible as `timings.cache_n` in the reply; per process
 
 ## Scheduling model
 
-**One llama-server process per loaded model replica.** Loading a model spawns `num_instance` llama-server processes (each hosting exactly that model, pinned to its GPUs); evicting kills them, which frees VRAM unconditionally. The router owns all placement decisions — llama-server's own `models-max` is irrelevant in this design and can be omitted.
+**One llama-server process per loaded model replica.** Loading a model spawns its `instances` llama-server processes, each pinned to its GPUs and handed a generated preset that names that model and no other (the engine's `defaults` merged under the model's `[args]`); evicting kills them, which frees VRAM unconditionally. With nothing loaded, nothing runs. The router owns all placement decisions — llama-server's own `models-max` is irrelevant in this design and can be omitted.
 
 Each model is pinned to a set of GPU ids. The router keeps at most `MAX_MODELS_PER_GPU` models resident **per GPU** (not globally): models pinned to disjoint GPUs stay in memory together, and loading a model only evicts residents on the GPUs it actually needs.
 
@@ -108,144 +108,102 @@ Example with `MAX_MODELS_PER_GPU = 1`: models A and B pinned to GPUs `[0, 1]`, C
 - **Eviction policy**: `lru` (default, evicts the model whose last request is oldest) or `fifo` (evicts the earliest-loaded model). Either way, residents with requests still waiting in the queue are only evicted when there is no other candidate on that GPU.
 - **Anti-starvation**: a head-of-queue request whose model isn't loaded holds the queue once it has waited `QUEUE_HEAD_GRACE` (default 0 s), so later requests for the resident model stop being served ahead of it and the swap happens as soon as the in-flight work drains. At 0 arrival order is absolute and two models in alternation pay a swap each time; raising it buys cache hits back at the cost of that ordering. `QUEUE_FORCE_LOAD_TIMEOUT` (default 300 s) stays as the last resort behind it.
 - **Crash recovery**: dead replicas are reaped automatically; the model simply reloads on its next request.
-- **`num_instance > 1`** spawns that many replica processes of the model (requests balance across them by in-flight count). Each replica is a full copy of the weights — VRAM scales linearly.
-- GPU count is autodetected via NVML; override with `ROUTER.NUM_GPUS` (falls back to highest pinned id + 1 when NVML is unavailable).
+- **`instances > 1`** spawns that many replica processes of the model (requests balance across them by in-flight count). Each replica is a full copy of the weights — VRAM scales linearly.
+- GPU count is autodetected via NVML; override with `NUM_GPUS` in `[router]` (falls back to highest pinned id + 1 when NVML is unavailable).
 - Small overhead note: co-resident models are separate processes, so each pays its own CUDA context (~a few hundred MB per process per GPU it touches).
 
 ## GPU pinning
 
-The `gpus` field on the model's entry (`config.json` `LLM` section, or the `gpus` attribute in the NixOS module) is the **single source of truth** for both halves of pinning:
+The `gpus` field in the model's file (`models/<id>.toml`) is the **single source of truth** for both halves of pinning:
 
 1. **Scheduler accounting** — residency/eviction are tracked per GPU in `gpus`.
-2. **Physical placement** — the router spawns each llama-server with `CUDA_VISIBLE_DEVICES` set to that model's `gpus`, so the process only ever touches those devices.
+2. **Physical placement** — the router spawns each llama-server with `CUDA_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES` set to that model's `gpus`, so the process only ever touches those devices.
 
-You do **not** set a `device` key in presets.ini. Masking with `CUDA_VISIBLE_DEVICES` (rather than llama.cpp's `--device`) is deliberate: ggml initializes a CUDA context and reserves buffers on _every visible_ device, so a model pinned via `--device` alone still holds hundreds of MB / a couple GB on the GPUs it isn't computing on — enough to OOM a co-resident model on a tight box. Masking keeps that overhead off other models' GPUs. Because the visible devices are renumbered from 0 inside each process, an absolute `device = CUDA2` would not even resolve; omit it. Unpinned models default to GPU 0 (masked to GPU 0), so on multi-GPU hosts they no longer silently shard across all GPUs.
+You do **not** set a `device` key in `[args]`. Masking with `CUDA_VISIBLE_DEVICES` (rather than llama.cpp's `--device`) is deliberate: ggml initializes a CUDA context and reserves buffers on _every visible_ device, so a model pinned via `--device` alone still holds hundreds of MB / a couple GB on the GPUs it isn't computing on — enough to OOM a co-resident model on a tight box. Masking keeps that overhead off other models' GPUs. Because the visible devices are renumbered from 0 inside each process, an absolute `device = CUDA2` would not even resolve; omit it. Unpinned models default to GPU 0 (masked to GPU 0), so on multi-GPU hosts they no longer silently shard across all GPUs.
 
-**Vulkan builds.** A Vulkan `llama-server` ignores `CUDA_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES` and selects devices by `GGML_VK_VISIBLE_DEVICES` instead — with its own numbering, which counts an iGPU (on a Ryzen box, `Vulkan0` is the iGPU and the discrete card is `Vulkan1`). So the router sets `GGML_VK_VISIBLE_DEVICES` only through an explicit map, `ROUTER.VULKAN_DEVICES`: entry *i* is the Vulkan index of router GPU *i* (`[1]` for "GPU 0 is Vulkan1"). Without the map the variable is left as inherited and llama.cpp picks its own device (it skips an iGPU when a discrete GPU exists). A map with no entry for a pinned GPU is a startup error. When the map is set, the router logs `llama-server --list-devices` and where each GPU lands at startup, so a wrong index is visible. The idle metadata supervisor always gets an empty Vulkan mask.
+**Vulkan builds.** A Vulkan `llama-server` ignores `CUDA_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES` and selects devices by `GGML_VK_VISIBLE_DEVICES` instead — with its own numbering, which counts an iGPU (on a Ryzen box, `Vulkan0` is the iGPU and the discrete card is `Vulkan1`). So the router sets `GGML_VK_VISIBLE_DEVICES` only through an explicit map on the engine, `vulkan_devices`: entry *i* is the Vulkan index of router GPU *i* (`[1]` for "GPU 0 is Vulkan1"). The map belongs to the build: a ROCm engine on the same box has none, and its models inherit the variable. Without the map llama.cpp picks its own device (it skips an iGPU when a discrete GPU exists). A map with no entry for a GPU one of the engine's models is pinned to is a startup error. When a map is set, the router logs that engine's `llama-server --list-devices` and where each GPU lands at startup, so a wrong index is visible.
 
-## Usage as a NixOS module
+## Configuration
 
-Add the flake input (it follows your nixpkgs):
+Everything about a model lives in one file. `router.toml` holds the router's settings and its engines; each model is `models/<id>.toml` beside it (the id is the file stem). `examples/` has a full set.
 
-```nix
-{
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    llama-router = {
-      url = "git+https://git.kuroma.dev/kkuroma/llama-router";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-  };
-}
+```toml
+# router.toml
+[router]
+api_port = 11434
+llm_base_port = 30000      # replicas take ports from here up
+MAX_MODELS_PER_GPU = 1     # the scheduler tunables, see below
+NUM_GPUS = 2
+
+[engines.vulkan]           # a llama-server build
+type = "llama.cpp"
+binary = "/opt/llama/vulkan/bin/llama-server"
+vulkan_devices = [1]       # router GPU 0 is Vulkan1 (see GPU pinning)
+
+[engines.vulkan.defaults]  # preset keys every model on this engine gets (what presets.ini's [*] was)
+jinja = true
+
+[engines.strata]           # a Strata install: serve/server.py under the venv's python
+type = "strata"
+venv = "/opt/strata/.venv"
+# server = "/opt/strata/serve/server.py"   # the default
 ```
 
-Import `llama-router.nixosModules.default` into your host and configure:
+```toml
+# models/Qwen3.8-27B.toml
+engine = "vulkan"
+gpus = [0]                 # omit = GPU 0; "all" or -1 = every GPU
+instances = 1
 
-```nix
-{
-  services.llama-router = {
-    enable = true;
-    port = 11434;
+[args]                     # llama.cpp preset keys, handed to llama-server as written
+model = "/srv/models/Qwen3.8-27B-Q5_K_M.gguf"
+mmproj = "/srv/models/mmproj-Qwen3.8-27B-F16.gguf"
+c = 100000
+np = 2
+fa = "on"
+# tuning notes stay beside the values they explain
 
-    # scheduler
-    maxModelsPerGpu = 1;          # residency cap PER GPU
-    evictionPolicy = "lru";       # or "fifo"
-    queueForceLoadTimeout = 300;  # seconds before a starved request forces a load
-    # gpuCount = 4;               # optional; autodetected via NVML otherwise
-
-    # prompt cache, written into the "[*]" section (see Prompt caching above)
-    promptCache = {
-      ramMiB = 16384;    # host cap for idle conversations, per llama-server process
-      ramMiBPerModel = { "Wordslop-Qwen3.6-27B" = 32768; };  # heavier model, own cap
-      # reuseChunk = 0;  # KV shifting, ignored by sliding-window models
-    };
-
-    # llama.cpp settings applied to every preset (the "[*]" section)
-    # these win over the promptCache keys, and a key on a model wins over everything
-    presetGlobals = {
-      jinja = true;
-      fa = true;
-      ngl = 99;
-      ctk = "q4_0";
-      ctv = "q4_0";
-    };
-
-    # each model becomes a presets.ini section; num_instance, gpus,
-    # reasoning_effort, and cost are router-only (gpus masks the process via
-    # CUDA_VISIBLE_DEVICES; no device key)
-    models = {
-      "Qwen3-4B" = {
-        num_instance = 1;
-        gpus = [ 0 1 ];  # omit = GPU 0; "all" or -1 = every GPU
-        reasoning_effort = { options = [ "low" "medium" "xhigh" ]; default = "xhigh" };  # advertised via /v1/models; disable = "none" allows thinking-off
-        cost = { input = 0.4; cached_input = 0.15; output = 2.5; };  # $/1M tokens, advertised as pricing
-        model = "/data/llm-models/Qwen3-4B-Q8_0.gguf";
-        c = 65536;
-        b = 4096;
-        parallel = 4;
-      };
-    };
-  };
-}
+[openai]                   # the /v1/models overlay
+context_length = 100000
+max_output_tokens = 65536
+reasoning_effort = { options = ["low", "medium", "xhigh"], default = "xhigh", disable = "none" }
+pricing = { input = 0.038, cached_input = 0.004, output = 0.68 }   # $/1M tokens
 ```
 
-The router binds `127.0.0.1` by default (`services.llama-router.host`) — put a reverse proxy in front of it or scope your firewall accordingly before exposing it wider; spawned `llama-server` instances have no auth.
+A Strata model names its engine's own JSON instead of carrying `[args]`: `engine = "strata"` and `config = "/opt/strata/strata-swift-iq3_s.json"`. The router passes the file as it is (its `--host`, `--port` and `--gpu` override the JSON's `port` and `gpu`), and since Strata has no flag for the model name, the JSON's `model_name` must equal the model id.
 
-Use `services.llama-router.llamaCpp` to supply a CUDA/ROCm build of llama.cpp, e.g. `pkgs.llama-cpp.override { cudaSupport = true; }`. GPU masking sets both `CUDA_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES`, so CUDA and ROCm both work with no extra configuration.
+`[args]` is llama.cpp's passthrough: any key llama-server accepts in a preset, as a string, number or bool. The router reads only `model`, `c`/`ctx-size`, `np`/`parallel`, `cram`/`cache-ram`, `ctk`/`ctv`, `mmproj`, `kv-unified-per-slot` and `n-predict`, after the engine's `defaults` merge under the model's keys. Each replica gets a generated preset INI with one section, its model's, in a temp directory removed when the router stops.
 
-## Usage with Docker
+**Config is validated at startup (breaking change).** An unknown or misspelled key anywhere but `[args]`, a value of the wrong type, an unknown `EVICTION_POLICY`, a model naming an engine that does not exist, a Strata JSON serving another `model_name`, or an `[args]` value llama.cpp's INI cannot carry (a `#`, `;` or newline) stops the router with a message naming the file and every bad key, and exit code 2.
 
-The image layers the router on top of `ghcr.io/ggml-org/llama.cpp:server-cuda` (which provides `llama-server` at `/app/llama-server`).
+**Converting the old format.** `config.json` + `models.json` + `presets.ini` are no longer read. Convert once:
 
-`docker-compose.yml` is a **host-agnostic base**: it defines how to build/run the router (port 11434, env, healthcheck, reserves all GPUs) but declares **no mounts** — where the weights/configs live is the deployer's decision. The router reads three paths inside the container: `/models` (ggufs, ro), `/configs` (`config.json` + `presets.ini`, ro) and `/webui` (request-history SQLite, rw). Supply them one of two ways:
-
-**Standalone** — one router on one host:
-
-```
-cp docker-compose.override.yml.example docker-compose.override.yml
-mkdir -p models configs webui
-cp examples/config.json examples/presets.ini configs/
-# drop your .gguf files into models/, edit the configs to match
-docker compose up -d --build
+```bash
+scripts/convert-config.py --config configs/config.json --presets configs/presets.ini --out configs-new --check
 ```
 
-`docker compose` auto-merges the override, which adds `./models`, `./configs`, `./webui`. The override is gitignored, so `git pull` stays clean.
+It writes `router.toml` and `models/*.toml` (one engine per llama-server binary, `[*]` copied into each one's `defaults`, `VULKAN_DEVICES` onto the engine whose path says Vulkan, Strata models by reference), carries the INI's comments across, and with `--check` reloads the result and diffs every model's generated preset against its old section over `[*]`.
 
-**Orchestrated** — this router as one service in a larger stack. A parent compose `include:`s this file and patches in the host mounts (and can point them at shared directories outside this repo, e.g. a central weights dir):
+## Running
 
-```yaml
-# ../docker-compose.yml   (run `docker compose up` from the parent dir)
-include:
-  - llama-router/docker-compose.yml
-services:
-  llama-router:
-    volumes:
-      - ../clanker-weights:/models:ro
-      - ./config/llama-router:/configs:ro
-      - ./webui:/webui:rw
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
-`include` resolves this file's `build:` context relative to `llama-router/`, while the parent's added `volumes:` resolve relative to the parent — so upstream `git pull`s here never touch the host wiring.
-
-To expose only some GPUs, override the device reservation (`count: 2` or `device_ids: ["0","1"]`) from the deployer file — GPU ids inside the container renumber from 0, and each model's `gpus` pin refers to those container-local ids.
-
-## Running directly
-
-```
-nix run git+https://git.kuroma.dev/kkuroma/llama-router
+```bash
+./run.sh
 ```
 
-Configuration is passed via environment variables:
+`run.sh` reads `configs/router.toml` and `configs/models/` from the checkout. It needs a `llama-server` build per engine (and Strata's venv for a Strata engine). Configuration is passed via environment variables:
 
-| Variable             | Default                     | Purpose                                          |
-| -------------------- | --------------------------- | ------------------------------------------------ |
-| `ROUTER_CONFIG_PATH` | `/configs/config.json`      | Router config (models, scheduler timings, ports) |
-| `LLAMA_PRESETS_PATH` | `/configs/presets.ini`      | llama.cpp presets INI                            |
-| `ROUTER_HOST`        | `0.0.0.0`                   | API bind address                                 |
-| `HISTORY_DB_PATH`    | `/webui/monitor/history.db` | SQLite request history                           |
-| `MODELS_CONFIG_PATH` | `models.json` beside the router config | Optional `/v1/models` addon layer (pricing, reasoning effort, context length) |
+| Variable             | Default                              | Purpose                                          |
+| -------------------- | ------------------------------------ | ------------------------------------------------ |
+| `ROUTER_CONFIG_PATH` | `configs/router.toml` in the checkout | Router settings and engines                     |
+| `MODELS_DIR`         | `models/` beside `router.toml`       | One `<id>.toml` per model                        |
+| `ROUTER_HOST`        | `0.0.0.0` (`run.sh`: `127.0.0.1`)    | API bind address                                 |
+| `HISTORY_DB_PATH`    | `/webui/monitor/history.db`          | SQLite request history                           |
 
-**Config is validated at startup (breaking change).** `config.json` and `models.json` are loaded by one typed loader (`src/config.py`). An unknown or misspelled key, a value of the wrong type, an unknown `EVICTION_POLICY`, or an `engine: "strata"` model with no `strata-config` stops the router with a message naming the file and every bad key, and exit code 2. Before, these were ignored silently or logged and dropped, so a deployment with stray keys that used to start will now refuse to. Fix the named keys. The presets INI is still llama.cpp's format: the router reads only `model`, `c`/`ctx-size`, `np`/`parallel` and `cram`, and llama-server gets every other key unchanged.
+The router binds `0.0.0.0` unless told otherwise, and spawned `llama-server` instances have no auth: put a reverse proxy in front of it or scope your firewall before exposing it.
 
 ### Ollama-compatible discovery
 
@@ -254,19 +212,19 @@ Agents that detect a local server through Ollama's API (Cline's Ollama provider,
 | Endpoint            | Returns                                                                                          |
 | ------------------- | ------------------------------------------------------------------------------------------------ |
 | `GET /api/version`  | `{"version": ...}`                                                                               |
-| `GET /api/tags`     | One entry per model in `config.json`'s `LLM` section, `parameter_size` from `param_tags` or the id |
+| `GET /api/tags`     | One entry per configured model, `parameter_size` from `[openai]` `param_tags` or the id          |
 | `POST /api/show`    | `model_info.<arch>.context_length` (same value as `/v1/models`) and `capabilities` (`tools`, plus `thinking`/`vision` when known) |
 
 ### OpenAI model listing
 
 | Endpoint                 | Returns                                                                                                                                                          |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /v1/models`         | Every configured model: OpenAI's required `id`/`object`/`created`/`owned_by`, llama.cpp's native `meta` when a supervisor is reachable, our per-slot `context_length` (`ctx-size / parallel`) mirrored into `max_model_len` (vLLM-style clients: Continue, LiteLLM, pi-local-models) and `meta.n_ctx` (llama.cpp-style clients: Hermes, Crush, Zed, Goose; overwritten, since llama.cpp's own is the whole context across slots), and `pricing` from `models.json` when present |
+| `GET /v1/models`         | Every configured model, loaded or not, built from its file and its weights (no process is asked): OpenAI's required `id`/`object`/`created`/`owned_by`, llama.cpp's `meta` (`vocab_type`, `n_vocab`, `n_ctx_train`, `n_embd`, `n_params`, `size`, `ftype`) from the GGUF header (a Strata model's `--native` file), input modalities from the `mmproj` file's header (or Strata's `vision` key), the per-slot `context_length` (`[openai]`, else `kv-unified-per-slot`, else `ctx-size / parallel`) mirrored into `max_model_len` (vLLM-style clients: Continue, LiteLLM, pi-local-models) and `meta.n_ctx` (llama.cpp-style clients: Hermes, Crush, Zed, Goose), and `pricing` from `[openai]` |
 | `GET /v1/models/{model}` | The single row, field-for-field with the listing; an unknown id gets OpenAI's 404 body (`error.code = "model_not_found"`)                                        |
 
-`STRICT_OPENAI_MODELS` (in the `ROUTER` section of `config.json`, default off) projects the public listing and the single-model route down to OpenAI's declared fields — `meta`, `pricing`, `context_length`, `max_model_len` drop out — for clients that validate strictly. Internal consumers (`/api/show`, `/router/models`, `/dash`) always see the full row.
+`STRICT_OPENAI_MODELS` (in `[router]`, default off) projects the public listing and the single-model route down to OpenAI's declared fields — `meta`, `pricing`, `context_length`, `max_model_len` drop out — for clients that validate strictly. Internal consumers (`/api/show`, `/router/models`, `/dash`) always see the full row.
 
-Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), `VULKAN_DEVICES` (optional router GPU → Vulkan index list, see GPU pinning), `EVICTION_COOLDOWN` (seconds, default 0 = off; declared now, read by budget eviction later), plus the health-check/load/unload timings shown in `examples/config.json`.
+Scheduler settings live in `router.toml`'s `[router]` table beside `api_port` (default 8000) and `llm_base_port` (required): `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), `EVICTION_COOLDOWN` (seconds, default 0 = off; declared now, read by budget eviction later), plus the health-check/load/unload timings shown in `examples/router.toml`.
 
 ## Design docs
 
@@ -274,6 +232,6 @@ Scheduler settings live in the `ROUTER` section of `config.json`: `MAX_MODELS_PE
 | --- | --- | --- |
 | `docs/ollama-compat.md` | Ollama discovery endpoints (phase 1) and the native chat translation (phase 2) | phase 1 implemented |
 | `docs/scheduler-budgets.md` | replacing the `MAX_MODELS_PER_GPU` count cap with VRAM/RAM budgets: memory tiers, how each engine claims VRAM, load ordering, reload cost, eviction policy | design agreed |
-| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0, P1 done; P2 (state collapse) next |
+| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0-P2, P2.5 done; P2.6 (config hot reload) next |
 | `specs/openai-models.yaml` | the vendored OpenAI models API schema; `src/openai_spec.py` mirrors it and `tests/unit/test_openai_spec.py` fails on drift | active |
 
