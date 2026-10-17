@@ -12,8 +12,8 @@ merged 2026-10-16 (`55828f2`). **P2.5, P2.6 and P2.6a deployed to `/opt`
 into `configs/router.toml` + `configs/models/`, the old files left beside them,
 no new dependencies. `soak-exercise.py --card card0` passed 20/20 (the R9700 is
 `card0` since a reboot, no longer `card1`), and a no-change `POST /router/reload`
-answered with nothing affected. P2.7 (model leases, external-subagents'
-contract) is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+answered with nothing affected. **P2.7 (model leases) merged 2026-10-16**
+(`899182e`), not deployed; P3-4 is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
@@ -633,6 +633,15 @@ no unload.
   OpenAI shape is per request; a client that wants an effort sends it.
 
 ## P2.7 — Model leases (placed 2026-10-16)
+
+**Merged 2026-10-16** (`899182e`, branch `claude/p2-7-model-leases-a51dee`,
+deleted). Reviewed with `/code-review high`: 9 findings, all fixed on the
+branch (long-poll and in-flight renewal, a grant during its model's eviction,
+stale lease loads, the sweeper's lost poke, an abandoned poll's renew,
+read-only status views, the eviction and loading marks moved into
+`SchedulerState`, one 409 builder). Trial merge: 490 passed, 2 skipped (tmpfs).
+Not deployed. One full run during the build, with only the clock seam in,
+had a single failure that was never identified; every run since was clean.
 
 The contract is external-subagents' `docs/router-lease-api.md`
 (`~/src/external-subagents`); its v0.1 is built and waits on this. A lease on M
