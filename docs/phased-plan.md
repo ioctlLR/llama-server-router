@@ -865,6 +865,11 @@ the route table now 404s get router equivalents:
   model whose row lists image input. History stays in the browser.
 - **Not carried over** from Strata's dashboard: its settings and config editing
   (the router owns the config) and its MCP panel.
+- **Borrowed, not written from scratch** (decided 2026-10-17): the chat and the
+  monitor start from Strata's `serve/web/app.js` (MIT, vanilla JS, no build step,
+  so it fits this repo), keeping its notice, restyled to `/webui` and pointed at
+  the router's API and stats. llama.cpp's UI was passed over: a Svelte/Vite
+  build, and written against llama-server's own endpoints.
 
 Exit: `/chat` and `/dash` make no `/instance` request; the stats adapters are
 pinned against recorded llama.cpp and Strata replies; contract tests for
