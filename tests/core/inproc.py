@@ -478,8 +478,9 @@ class LoadEventChecks:
     the state calls that consume the crash mark — and enforces, per row:
 
       accounting  one row per load that planned work; none for an already-resident
-                  no-op, for a refused submit, for a load of an unconfigured model or
-                  for one a lease refused (ModelLeased, before any work)
+                  no-op, for a refused submit, for a load of an unconfigured model, for
+                  one a lease refused (ModelLeased, before any work) or for a lease's
+                  load whose lease ended while it waited (LeaseEnded, before any plan)
       trigger     "reload_after_crash" only for a model whose last ready replica died
                   a death the router did not signal (a crash), unconsumed since: a
                   settled reload, an eviction, an unload and a stop all consume it
@@ -538,8 +539,8 @@ class LoadEventChecks:
 
         orig_lock = sched._lock_for_load
 
-        async def lock(model_id: str) -> Any:
-            plan, lease = await orig_lock(model_id)
+        async def lock(model_id: str, *args: Any, **kwargs: Any) -> Any:
+            plan, lease = await orig_lock(model_id, *args, **kwargs)
             facts = _current_load.get()
             if facts is not None and facts.plan is None:
                 facts.plan = plan

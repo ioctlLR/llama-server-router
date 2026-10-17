@@ -27,9 +27,10 @@ invariants the scheduler's prose promises:
   config it replaced, and a refused reload (a bad file, a restart-only key, a
   mask key in an engine env) changes nothing; a reload whose new config makes a
   resident model's load fail rolls back to the config it replaced;
-- model leases (P2.7), acquired, renewed, released, queued and expired with the
-  clock moved by hand (core.inproc.FakeClock), and forced past by explicit loads
-  and unloads: no leased model is evicted (a ready replica of a model a lease
+- model leases (P2.7), acquired, renewed, released, queued, used by requests
+  carrying their header (which keep them alive while in flight) and expired with
+  the clock moved by hand (core.inproc.FakeClock), and forced past by explicit
+  loads and unloads: no leased model is evicted (a ready replica of a model a lease
   pinned across the step is never killed by the router, and every kill of a ready
   replica passed the eviction gate); no two granted leases conflict; an expired
   lease is not honored (the pinned set is the live granted leases, by the clock);
@@ -294,7 +295,7 @@ def check_lease_invariants(ctx: InprocRouter) -> None:
     granted = [l for l in leases if l["state"] == "granted" and l["live"]]
     # An expired lease is not honored: the pinned set is exactly the live granted leases, read on the clock.
     assert set(view["pinned"]) == {l["model"] for l in granted}, (view["pinned"], leases)
-    assert all(l["expires_at"] > now for l in granted)
+    assert all(l["expires_at"] > now or l["active"] for l in granted), "a lease past its TTL is honored"
     # No two granted leases conflict: none of their models would be evicted by loading another.
     held = {l["model"] for l in granted}
     for lease in granted:
@@ -327,6 +328,7 @@ class SchedulerMachine(RuleBasedStateMachine):
         # P2.7: lease id -> the pids of its model's ready replicas at the last check
         self.leased_pids: dict[str, set[int]] = {}
         self.holders = 0
+        self.open_lease_requests: list[tuple[str, bool]] = [] # (lease id, counted): requests carrying its header
         self.gate_violations: list[str] = []
         self._watch_evictions()
 
@@ -344,7 +346,7 @@ class SchedulerMachine(RuleBasedStateMachine):
         async def kill(port: int) -> bool:
             replica = sched.state.replicas.get(port)
             if (replica is not None and replica.ready and sched.status is not Status.STOPPING
-                    and replica.model not in sched._evicting):
+                    and replica.model not in sched.state.evicting):
                 self.gate_violations.append(f"ready replica of {replica.model} on {port} killed without the gate")
             return await orig_kill(port)
 
@@ -395,6 +397,20 @@ class SchedulerMachine(RuleBasedStateMachine):
     @rule(lease=leases, used=st.booleans())
     def renew_lease(self, lease: str, used: bool) -> None:
         self.ctx.router.renew_lease(lease, used=used)
+        self.ctx.settle()
+
+    @rule(lease=leases)
+    def lease_request_starts(self, lease: str) -> None:
+        """A request carrying the lease's X-Router-Lease header arrives (the middleware's half)"""
+        self.open_lease_requests.append((lease, self.ctx.router.lease_request_started(lease)))
+        self.ctx.settle()
+
+    @rule(data=st.data())
+    def lease_request_ends(self, data: st.DataObject) -> None:
+        if not self.open_lease_requests:
+            return
+        lease, counted = self.open_lease_requests.pop(data.draw(st.integers(0, len(self.open_lease_requests) - 1)))
+        self.ctx.router.lease_request_ended(lease, counted)
         self.ctx.settle()
 
     @rule(lease=consumes(leases))
@@ -1169,3 +1185,128 @@ def test_reload_brings_its_model_back_before_the_lease_queue_moves(ctx: InprocRo
     assert "B" in ctx.run(ctx.router.get_loaded_models())
     check_invariants(ctx)
     check_lease_invariants(ctx)
+
+
+# P2.7 review: each fix pinned by the sequence that broke it
+
+def test_open_poll_keeps_its_lease_alive(ctx: InprocRouter) -> None:
+    """A long-poll longer than the TTL renews while it waits: the lease is still granted when it returns"""
+    lease = _lease(ctx, "A", "esa:poller", ttl=0.2).lease
+    started = ctx.loop.time()
+    result = ctx.run(ctx.router.wait_lease(lease.id, 0.6))
+    assert ctx.loop.time() - started >= 0.55, "the poll returned early: the lease changed state under it"
+    assert result is lease and _lease_state(ctx, lease) == "granted"
+
+
+def test_cancelled_poll_renews_nothing(ctx: InprocRouter) -> None:
+    """A poll whose client left (cancelled) stops renewing, so its lease expires on time"""
+    lease = _lease(ctx, "A", "esa:gone", ttl=0.3).lease
+    poll = ctx.loop.create_task(ctx.router.wait_lease(lease.id, 5.0))
+    ctx.settle(0.05)
+    poll.cancel()
+    ctx.settle(0.5)
+    assert _lease_state(ctx, lease) == "expired"
+
+
+def test_lease_granted_while_its_model_is_evicted_loads_it_back() -> None:
+    """A load: true lease on a model past the eviction gate (still has replicas) loads it once the eviction ends"""
+    ctx = InprocRouter(settings_overrides={"GRACEFUL_KILL_TIMEOUT": 1.0})
+    try:
+        _loaded(ctx, "A")
+        for pid in _live_pids(ctx, "A"):
+            ctx.world.children[pid].slow_term = 0.2 # its kill takes a while: A sits in state.evicting
+        op = ctx.loop.create_task(ctx.router.load_model("B"))
+        for _ in range(500):
+            ctx.settle(0.002)
+            if "A" in ctx.router.scheduler.state.evicting:
+                break
+        assert "A" in ctx.router.scheduler.state.evicting and "A" in ctx.router.scheduler.state.loaded_models()
+        lease = _lease(ctx, "A", "esa:back", load=True).lease
+        assert ctx.router.lease_view(lease)["model_state"] == "loading"
+        wait_quiet(ctx, [op], [])
+        assert ctx.run(ctx.router.get_loaded_models()) == {"A"}, "the lease's model never loaded back"
+        rows = [(r["model"], r["trigger"], r["outcome"]) for r in ctx.run(ctx.router.get_loads())]
+        assert rows[0] == ("A", "lease", "ok"), rows
+        check_invariants(ctx)
+        check_lease_invariants(ctx)
+    finally:
+        ctx.close()
+
+
+class _PokeOnClear:
+    """The sweeper's poke event, with one clock jump and poke landing at its next clear() (the race)"""
+
+    def __init__(self, ctx: InprocRouter, event: asyncio.Event, jump: float) -> None:
+        self.ctx, self.event, self.jump = ctx, event, jump
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.event, name)
+
+    def clear(self) -> None:
+        if self.jump:
+            self.ctx.clock.advance(self.jump)
+            self.jump = 0.0
+            self.event.set() # the poke that lands while the sweeper is between sweep and nap
+        self.event.clear()
+
+
+def test_sweeper_does_not_lose_a_poke(ctx: InprocRouter) -> None:
+    """A poke that lands around the sweep still has the next sweep run at once, not a whole nap later"""
+    lease = _lease(ctx, "A", "esa:expiring", ttl=60.0).lease
+    sched = ctx.router.scheduler
+    ctx.settle(0.05) # the sweeper is napping
+    sched._lease_poke = _PokeOnClear(ctx, sched._lease_poke, 61.0)
+    sched._lease_poke.event.set() # wake it: its next clear() jumps the clock past the TTL
+    ctx.settle(0.2) # well under LEASE_SWEEP_S
+    assert lease.state.value == "expired", "the sweep after the poke waited out a whole nap"
+
+
+def test_request_in_flight_keeps_its_lease_alive(ctx: InprocRouter) -> None:
+    """A request carrying the header holds its lease past the TTL; the TTL counts again from its end"""
+    lease = _lease(ctx, "A", "esa:streaming", ttl=60.0).lease
+    counted = ctx.router.lease_request_started(lease.id)
+    assert counted
+    ctx.clock.advance(120.0) # a generation twice the TTL
+    ctx.router.scheduler.poke_leases()
+    ctx.settle()
+    assert _lease_state(ctx, lease) == "granted" and "A" in ctx.router.inspect()["pinned"]
+    ctx.router.lease_request_ended(lease.id, counted)
+    ctx.clock.advance(30.0)
+    ctx.settle()
+    assert _lease_state(ctx, lease) == "granted", "the TTL did not restart at the request's end"
+    ctx.clock.advance(31.0)
+    ctx.router.scheduler.poke_leases()
+    ctx.settle()
+    assert _lease_state(ctx, lease) == "expired"
+    check_lease_invariants(ctx)
+
+
+def test_lease_load_drops_once_its_lease_ended(ctx: InprocRouter) -> None:
+    """A lease's load that waited for the GPUs past its lease plans nothing, evicts nothing, records nothing"""
+    _loaded(ctx, "A")
+    ctx.world.hold_chat("A")
+    busy = ctx.send("A")
+    ctx.run(ctx.world.chats_parked("A"))
+    lease = _lease(ctx, "B", "esa:gone", load=True).lease # granted: A is not leased; its load waits for GPU 0
+    assert _lease_state(ctx, lease) == "granted"
+    ctx.router.release_lease(lease.id)
+    ctx.world.release_chat("A")
+    wait_quiet(ctx, [], [busy])
+    assert ctx.run(ctx.router.get_loaded_models()) == {"A"}, "the load ran for a lease that had ended"
+    assert not ctx.run(ctx.router.get_loads(model="B")), "a dropped lease load recorded a row"
+    check_invariants(ctx)
+
+
+def test_views_are_read_only(ctx: InprocRouter) -> None:
+    """GET /router's snapshot and the listing read the clock; neither grants nor marks"""
+    first = _lease(ctx, "A", "esa:1", ttl=60.0).lease
+    queued = _lease(ctx, "B", "esa:2", ttl=600.0, queue=True).lease
+    ctx.clock.advance(61.0) # first is past its TTL; the sweeper has not run yet
+    snap = ctx.router.model_snapshot()
+    listing = {l["holder"]: l["state"] for l in ctx.router.lease_listing()}
+    assert listing == {"esa:1": "expired", "esa:2": "queued"}
+    assert [q["holder"] for q in snap["lease_queue"]] == ["esa:2"] and "A" not in snap["models"]
+    assert first.state.value == "granted" and queued.state.value == "queued", "a read swept the leases"
+    ctx.router.scheduler.poke_leases()
+    ctx.settle()
+    assert first.state.value == "expired" and queued.state.value == "granted"

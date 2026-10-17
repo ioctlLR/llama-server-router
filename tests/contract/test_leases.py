@@ -178,7 +178,9 @@ def test_force_load_and_unload_revoke(fake_router: RouterProcess, leases: Leases
     until(lambda: M0 in resident(fake_router))
     resp = httpx.post(f"{fake_router.base_url}/models/load", json={"model": M1}, timeout=60.0)
     assert resp.status_code == 409 and resp.json()["error"]["code"] == "model_leased", resp.text
-    assert resp.json()["error"]["conflicts"][0]["holder"] == "esa:forced@test"
+    err = resp.json()["error"]
+    assert (err["type"], err["param"]) == ("invalid_request_error", "model") and resp.json()["success"] is False
+    assert err["conflicts"][0]["holder"] == "esa:forced@test"
     resp = httpx.post(f"{fake_router.base_url}/models/load", json={"model": M1, "force": True}, timeout=60.0)
     assert resp.status_code == 200, resp.text
     assert resident(fake_router) == {M1}
@@ -229,3 +231,22 @@ def test_bad_lease_requests(leases: Leases) -> None:
     assert leases.acquire("NoSuchModel", "esa:x@test").json()["error"]["code"] == "model_not_found"
     assert leases.acquire(M0, "").status_code == 422
     assert leases.acquire(M0, "esa:x@test", ttl_s=0).status_code == 422
+
+
+def test_long_poll_past_the_ttl_keeps_the_lease(leases: Leases) -> None:
+    """A poll longer than the lease's TTL renews while it waits, so the lease is still granted when it returns"""
+    lease_id = leases.acquire(M0, "esa:poller@test", ttl_s=1).json()["lease"]["id"]
+    started = time.monotonic()
+    resp = leases.get(lease_id, wait=2.5)
+    assert time.monotonic() - started >= 2.3, "the poll returned on a change: its lease expired under it"
+    assert resp.json()["lease"]["state"] == "granted"
+
+
+def test_abandoned_poll_stops_renewing(leases: Leases) -> None:
+    """A client that hangs up on its long-poll leaves its lease to expire on its TTL"""
+    lease_id = leases.acquire(M0, "esa:abandoned@test", ttl_s=1).json()["lease"]["id"]
+    with pytest.raises(httpx.ReadTimeout):
+        httpx.get(leases.url(f"/{lease_id}"), params={"wait": 60}, timeout=0.5)
+    time.sleep(2.5)  # the router notices the hang-up within its disconnect poll, then the TTL runs out
+    listed = httpx.get(leases.url(), timeout=30.0).json()["leases"]
+    assert [l["state"] for l in listed if l["holder"] == "esa:abandoned@test"] == ["expired"]
