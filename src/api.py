@@ -576,7 +576,19 @@ _INSTANCE_SHIM = """<script>
 })();
 </script>"""
 
-@app.api_route("/instance/{port}/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+# What /instance/{port}/ forwards besides GET and HEAD: the chat of the embedded UIs (llama.cpp's
+# and Strata's dashboard: a completion, its stop control, llama.cpp's resumable-stream lookup and
+# drop). The rest would change a replica behind the scheduler (llama.cpp's own /models/load and
+# /models/unload, slot save/restore/erase, POST /props, /lora-adapters, /tools; Strata's /config,
+# /settings, /load, /unload), and the proxy carries the router's key.
+INSTANCE_WRITES = frozenset({
+    ("POST", "/v1/chat/completions"),
+    ("POST", "/v1/chat/completions/control"),
+    ("POST", "/v1/streams/lookup"),
+    ("DELETE", "/v1/stream"),
+})
+
+@app.api_route("/instance/{port}/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"])
 async def instance_proxy(port: int, path: str, request: Request):
     """
     Same-origin pass-through proxy to a single llama-server replica
@@ -594,12 +606,21 @@ async def instance_proxy(port: int, path: str, request: Request):
         path (str)          : The remaining path to forward to that replica
         request (Request)   : The incoming request to forward
 
+    Only reads and the embedded UIs' chat pass (INSTANCE_WRITES): the
+    proxy holds the router's key, so anything else would change the replica
+    behind the scheduler.
+
     Raises:
-        HTTPException: 404 if no live instance owns that port, 502 if it is unreachable
+        HTTPException: 404 if no live instance owns that port, 403 for a write
+            INSTANCE_WRITES does not list, 502 if the instance is unreachable
     """
     r = get_router()
     if port not in r.ports():
         raise HTTPException(status_code=404, detail=f"No live instance on port {port}")
+    target = "/" + path.rstrip("/")
+    if request.method not in ("GET", "HEAD") and (request.method, target) not in INSTANCE_WRITES:
+        raise HTTPException(status_code=403, detail=f"{request.method} {target} would change instance {port} "
+                                                    f"behind the router; /instance/ forwards reads and chat only")
 
     url = f"http://127.0.0.1:{port}/{path}"
     if request.url.query:

@@ -51,3 +51,24 @@ def test_a_client_chosen_slot_is_stripped(tmp_path: Path) -> None:
         assert chat.json()["fake_received"]["id_slot"] is False
     finally:
         proc.stop()
+
+
+def test_instance_proxy_forwards_reads_and_chat_only(tmp_path: Path) -> None:
+    """/instance/{port}/ carries the key, so it refuses what would change the replica behind the router"""
+    proc = boot_router(tmp_path, fake_cfg())
+    try:
+        assert httpx.post(f"{proc.base_url}/v1/chat/completions", json=CHAT, timeout=60.0).status_code == 200
+        port = next(iter(httpx.get(f"{proc.base_url}/router", timeout=10.0).json()["instances"]))
+        base = f"{proc.base_url}/instance/{port}"
+        for method, path, body in (("POST", "/models/unload", {"model": "FakeModel0-p2"}),
+                                   ("POST", "/models/load", {"model": "FakeModel1-p2"}),
+                                   ("POST", "/slots/0?action=erase", {}),
+                                   ("POST", "/props", {}),
+                                   ("DELETE", "/models", None)):
+            resp = httpx.request(method, f"{base}{path}", json=body, timeout=10.0)
+            assert resp.status_code == 403, (method, path, resp.text)
+        assert httpx.post(f"{base}/v1/chat/completions", json=CHAT, timeout=30.0).status_code == 200
+        assert httpx.get(f"{base}/props", params={"model": "FakeModel0-p2"}, timeout=10.0).status_code == 200
+        assert set(httpx.get(f"{proc.base_url}/router", timeout=10.0).json()["instances"].values()) == {"FakeModel0-p2"}
+    finally:
+        proc.stop()
