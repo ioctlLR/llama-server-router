@@ -293,6 +293,8 @@ def check_lease_invariants(ctx: InprocRouter) -> None:
     leases = view["leases"]
     now = ctx.clock()
     granted = [l for l in leases if l["state"] == "granted" and l["live"]]
+    # A revoke, and only a revoke, says what did it (the holder switches on revoked_by).
+    assert all((l["state"] == "revoked") == (l["revoked_by"] is not None) for l in leases), leases
     # An expired lease is not honored: the pinned set is exactly the live granted leases, read on the clock.
     assert set(view["pinned"]) == {l["model"] for l in granted}, (view["pinned"], leases)
     assert all(l["expires_at"] > now or l["active"] for l in granted), "a lease past its TTL is honored"
@@ -1051,11 +1053,12 @@ def test_explicit_load_and_unload_answer_409_and_force_revokes(ctx: InprocRouter
     assert not ctx.run(ctx.router.get_loads(model="B")), "a refused explicit load recorded a row"
     assert ctx.run(ctx.router.load_model("B", force=True)) is True
     view = ctx.router.lease_view(lease)
-    assert view["state"] == "revoked" and "forced load of B" in view["reason"]
+    assert view["state"] == "revoked" and "forced load of B" in view["reason"] and view["revoked_by"] == "force"
     assert ctx.run(ctx.router.get_loaded_models()) == {"B"}
     second = _lease(ctx, "B", "esa:other").lease
     ctx.run(ctx.router.unload_model("B", force=True))
     assert _lease_state(ctx, second) == "revoked" and not ctx.run(ctx.router.get_loaded_models())
+    assert ctx.router.lease_view(second)["revoked_by"] == "force"
     check_invariants(ctx)
     check_lease_invariants(ctx)
 
@@ -1130,6 +1133,7 @@ def test_reload_revokes_leases_on_affected_models_only(ctx: InprocRouter) -> Non
     wait_quiet(ctx, [op], [])
     assert op.result().reloaded == ("A",)
     assert _lease_state(ctx, on_a) == "revoked" and "config reload" in ctx.router.lease_view(on_a)["reason"]
+    assert ctx.router.lease_view(on_a)["revoked_by"] == "reload"
     assert _lease_state(ctx, on_c) == "granted"
     again = _lease(ctx, "A", "esa:a2").lease
     ctx.edit_model("A", lambda d: d["args"].__setitem__("fake-fail", "invalid device: Vulkan5"))
@@ -1137,6 +1141,7 @@ def test_reload_revokes_leases_on_affected_models_only(ctx: InprocRouter) -> Non
     wait_quiet(ctx, [op], [])
     assert op.result().rolled_back
     assert _lease_state(ctx, again) == "revoked", "a rolled-back reload leaves its revocations"
+    assert ctx.router.lease_view(again)["revoked_by"] == "reload"
     check_invariants(ctx)
     check_lease_invariants(ctx)
 
@@ -1147,8 +1152,26 @@ def test_stop_revokes_every_lease(ctx: InprocRouter) -> None:
     wait_quiet(ctx, [], [])
     ctx.run(ctx.router.stop())
     assert [_lease_state(ctx, l) for l in (lease, queued)] == ["revoked", "revoked"]
+    assert [ctx.router.lease_view(l)["revoked_by"] for l in (lease, queued)] == ["stop", "stop"]
     assert not ctx.world.alive()
     ctx.run(ctx.router.start())
+
+
+def test_router_edit_revokes_the_later_of_two_conflicting_grants() -> None:
+    """A [router] edit that makes two granted leases conflict revokes the later one, saying so"""
+    ctx = InprocRouter(settings_overrides={"MAX_MODELS_PER_GPU": 2})
+    try:
+        first = _lease(ctx, "A", "esa:a").lease
+        later = _lease(ctx, "B", "esa:b").lease # GPU 0 too: fine at two per GPU
+        assert [_lease_state(ctx, l) for l in (first, later)] == ["granted", "granted"]
+        ctx.edit_router(lambda d: d["router"].__setitem__("MAX_MODELS_PER_GPU", 1))
+        op = ctx.reload()
+        wait_quiet(ctx, [op], [])
+        assert [_lease_state(ctx, l) for l in (first, later)] == ["granted", "revoked"]
+        assert ctx.router.lease_view(later)["revoked_by"] == "conflict"
+        check_lease_invariants(ctx)
+    finally:
+        ctx.close()
 
 
 def test_router_snapshot_reports_models_and_the_lease_queue(ctx: InprocRouter) -> None:

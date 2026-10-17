@@ -749,6 +749,12 @@ above left a choice open:
   `ReloadResult.leased` (in the reply as `leased`), stays unloaded and causes
   no rollback. A `[router]` edit that makes two granted leases conflict (a
   lowered `MAX_MODELS_PER_GPU`) revokes the later one.
+- **A revoke says what did it** (added 2026-10-16, after merge): beside the
+  prose `reason`, a revoked lease carries `revoked_by` = `force` | `reload` |
+  `stop` | `conflict`, so a holder can back off after an operator's force but
+  take its lease straight back after a reload (external-subagents first keyed
+  a 300 s back-off on `revoked` alone, which also delayed it after a reload).
+  Not in the contract doc yet; that is external-subagents' file to update.
 - **Evictions pass one gate.** `_clear_to_evict` runs synchronously before
   any eviction's kills (a load's, an unload's, a reload's). A lease granted
   on a model while its eviction is already under way reserves its place, and

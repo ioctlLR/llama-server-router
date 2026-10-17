@@ -255,7 +255,14 @@ A lease keeps a model resident for a client that will come back to it (an agent 
 - **Who gets a 409.** A request whose model's load would evict a leased model fails with 409 `model_leased` (OpenAI's error shape plus `conflicts`; not 429 or 503, which the SDKs retry) when the scheduler would plan that load, so it never holds the queue. `QUEUE_FORCE_LOAD_TIMEOUT` never overrides a lease. `/models/load` of a conflicting model and `/models/unload` of a leased one answer 409 too; with `"force": true` in the body they revoke the leases in the way. A refused load records no `/router/loads` row.
 - **TTL.** A lease expires unless renewed: `POST …/renew`, an open poll (renewed as it starts, at least every half TTL while it waits, and as it returns; a poll whose client hangs up stops there), or any request carrying `X-Router-Lease: <id>`, which keeps the lease alive for as long as it is in flight, a stream longer than the TTL included, and restarts the TTL when its reply ends (the header is not forwarded to the replica). An expired lease stops protecting its model at once; nothing in flight is killed. A queued lease that is neither polled nor renewed within its TTL expires too.
 - **The lease queue** is FIFO: a queued lease is granted once nothing granted and nothing queued ahead of it conflicts with it (a lease on other GPUs passes a blocked one). Grants happen only in the lease operations and the scheduler's sweeper, never on a read (`GET /router`, the listing, a renew). With `load: true` a grant loads the model as the scheduler's own load, trigger `lease` in `/router/loads`; the reply does not wait for it, and a load whose lease has ended by the time it gets the GPUs does nothing and records no row.
-- **Revocation.** A forced load or unload, a config reload of the model, and `/router/stop` revoke (state `revoked`, with a `reason` the holder reads on its next poll or renew).
+- **Revocation.** A forced load or unload, a config reload of the model, `/router/stop`, and a `[router]` edit that makes two granted leases conflict revoke (state `revoked`, which the holder reads on its next poll or renew). The lease then carries a `reason` in prose and a `revoked_by` code to act on:
+
+  | `revoked_by` | Cause | What the holder should do |
+  | --- | --- | --- |
+  | `force` | an operator's forced `/models/load` or `/models/unload` | back off: the operator wanted the GPU |
+  | `reload` | a config reload of its model, or its model removed | acquire again at once |
+  | `stop` | `/router/stop` or a shutdown | acquire again, as after a restart's 404 |
+  | `conflict` | a `[router]` edit (e.g. a lower `MAX_MODELS_PER_GPU`) made it conflict with an earlier grant | queue again |
 - **The id is a bearer secret**: only it renews, polls or releases a lease, and the listing shows `"id": "redacted"`. Leases live in memory: after a restart every id answers 404 and the client acquires again. An ended lease answers for 5 minutes, then its id is forgotten.
 
 | Endpoint | Does |

@@ -185,14 +185,15 @@ def test_force_load_and_unload_revoke(fake_router: RouterProcess, leases: Leases
     assert resp.status_code == 200, resp.text
     assert resident(fake_router) == {M1}
     lease = leases.get(lease_id).json()["lease"]
-    assert lease["state"] == "revoked" and "forced load" in lease["reason"]
+    assert lease["state"] == "revoked" and "forced load" in lease["reason"] and lease["revoked_by"] == "force"
 
     lease_id = leases.acquire(M1, "esa:forced2@test").json()["lease"]["id"]
     resp = httpx.post(f"{fake_router.base_url}/models/unload", json={"model": M1}, timeout=60.0)
     assert resp.status_code == 409, resp.text
     resp = httpx.post(f"{fake_router.base_url}/models/unload", json={"model": M1, "force": True}, timeout=60.0)
     assert resp.status_code == 200 and not resident(fake_router)
-    assert leases.get(lease_id).json()["lease"]["state"] == "revoked"
+    lease = leases.get(lease_id).json()["lease"]
+    assert (lease["state"], lease["revoked_by"]) == ("revoked", "force")
 
 
 def test_listing_redacts_ids(leases: Leases) -> None:

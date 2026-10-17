@@ -55,7 +55,7 @@ from typing import Any, NotRequired, TypedDict
 import httpx
 
 from config import ConfigDiff, LlamaCppEngine, LoadedConfig, ModelCfg, diff_configs
-from leases import LIVE, Lease, LeaseState, LeaseTable
+from leases import LIVE, Lease, LeaseState, LeaseTable, RevokedBy
 from pathlib import Path
 
 from procs import Exited, Probed, ProcessGroup, Spawner, await_probe, asyncio_spawner
@@ -393,7 +393,7 @@ class Scheduler:
         self._running = False
         self._wake.set()
         # Stopping kills every replica, so it revokes every lease first (like force): the holders' polls see why.
-        self.revoke_leases({l.model for l in self.leases.live(self._clock())}, "the router stopped")
+        self.revoke_leases({l.model for l in self.leases.live(self._clock())}, "the router stopped", RevokedBy.STOP)
         self._lease_poke.set()
         if self._run_task is not None and not self._run_task.done():
             self._run_task.cancel()
@@ -774,7 +774,7 @@ class Scheduler:
                         self.state.forget(mid)
                         evicted_done.append(mid)
 
-                    self._clear_to_evict(plan.evict, force=force, why=f"a forced load of {model_id}")
+                    self._clear_to_evict(plan.evict, force=force, why=f"a forced load of {model_id}", by=RevokedBy.FORCE)
                     try:
                         async with asyncio.TaskGroup() as tg:
                             for mid in plan.evict:
@@ -859,9 +859,9 @@ class Scheduler:
             return
         if not force:
             raise self._model_leased(f"loading {model_id} would evict", hit)
-        self.revoke_leases(hit, f"a forced load of {model_id}")
+        self.revoke_leases(hit, f"a forced load of {model_id}", RevokedBy.FORCE)
 
-    def _clear_to_evict(self, models: Iterable[str], *, force: bool, why: str) -> None:
+    def _clear_to_evict(self, models: Iterable[str], *, force: bool, why: str, by: RevokedBy) -> None:
         """
         The gate every eviction of a model passes, synchronously before its replicas are killed
 
@@ -880,7 +880,7 @@ class Scheduler:
         if hit:
             if not force:
                 raise self._model_leased("unloading would evict", hit)
-            self.revoke_leases(hit, why)
+            self.revoke_leases(hit, why, by)
         self.state.evicting |= models
 
     # Load-event recording (the loads table lives in the router's history DB)
@@ -986,7 +986,7 @@ class Scheduler:
         print(f"[ROUTER] initiate unloading of model: {model_id} (gpus {list(gpus)})...", flush=True)
         try:
             ports = self.state.model_ports(model_id)
-            self._clear_to_evict({model_id}, force=force, why=f"a forced unload of {model_id}")
+            self._clear_to_evict({model_id}, force=force, why=f"a forced unload of {model_id}", by=RevokedBy.FORCE)
             try:
                 if ports:
                     async with asyncio.TaskGroup() as tg:
@@ -1044,7 +1044,7 @@ class Scheduler:
             # would take the place the reload is reloading into.
             self._reload_holds = frozenset(diff.affected & self.state.loaded_models())
             try:
-                self.revoke_leases(diff.affected, "a config reload of its model")
+                self.revoke_leases(diff.affected, "a config reload of its model", RevokedBy.RELOAD)
                 unloaded = await self._swap_config(diff.affected, config, placement)
                 self._reload_holds = frozenset(unloaded)
                 print(f"[ROUTER] reload applied: affected {sorted(diff.affected)}, removed {sorted(diff.removed)}, "
@@ -1093,8 +1093,8 @@ class Scheduler:
             # Any lease taken on them while the reload waited for the GPUs goes too (a rollback's included),
             # and the queue keeps off what is resident now, which the reload brings back.
             self._reload_holds |= frozenset(resident)
-            self.revoke_leases(models, "a config reload of its model")
-            self._clear_to_evict(models, force=True, why="a config reload of its model")
+            self.revoke_leases(models, "a config reload of its model", RevokedBy.RELOAD)
+            self._clear_to_evict(models, force=True, why="a config reload of its model", by=RevokedBy.RELOAD)
             try:
                 if ports:
                     print(f"[ROUTER] reload: unloading {list(resident)} (gpus {gpus})", flush=True)
@@ -1191,7 +1191,7 @@ class Scheduler:
         held = set(self.leases.pinned(now)) | self._reload_holds
         for queued in self.leases.queued(now):
             if queued.model not in self.config.models:
-                self.leases.end(queued, LeaseState.REVOKED, now, "its model is no longer configured")
+                self.leases.end(queued, LeaseState.REVOKED, now, "its model is no longer configured", RevokedBy.RELOAD)
                 continue
             hit = self.lease_conflicts(queued.model, set(), held)
             if hit:
@@ -1234,12 +1234,12 @@ class Scheduler:
         finally:
             lease.load_pending = False
 
-    def revoke_leases(self, models: Iterable[str], why: str) -> list[Lease]:
-        """Revokes every live lease on models (an operator's force, a reload, a stop); the ones it ended."""
+    def revoke_leases(self, models: Iterable[str], why: str, by: RevokedBy) -> list[Lease]:
+        """Revokes every live lease on models (an operator's force, a reload, a stop), saying which; the ones it ended."""
         now = self._clock()
         gone = self.leases.on(models, now)
         for lease in gone:
-            self.leases.end(lease, LeaseState.REVOKED, now, why)
+            self.leases.end(lease, LeaseState.REVOKED, now, why, by)
             print(f"[ROUTER] lease revoked: {lease.holder} on {lease.model} ({why})", flush=True)
         if gone:
             self.sweep_leases()
@@ -1251,7 +1251,7 @@ class Scheduler:
         held: set[str] = set()
         for lease in self.leases.granted(now):
             if lease.model not in self.config.models or self.lease_conflicts(lease.model, set(), held):
-                self.leases.end(lease, LeaseState.REVOKED, now, "a config reload made it conflict")
+                self.leases.end(lease, LeaseState.REVOKED, now, "a config reload made it conflict", RevokedBy.CONFLICT)
                 print(f"[ROUTER] lease revoked: {lease.holder} on {lease.model} (conflicts after a reload)", flush=True)
             else:
                 held.add(lease.model)
@@ -1377,7 +1377,7 @@ class Scheduler:
         One lease as its holder sees it (the id included: the holder has it)
 
         granted adds model_state; queued adds position (1 = next) and ahead
-        (the leases it waits for); revoked adds reason. Read-only, on the clock.
+        (the leases it waits for); revoked adds reason and revoked_by. Read-only, on the clock.
         """
         now = self._clock()
         state = lease.view_state(now)
@@ -1392,6 +1392,8 @@ class Scheduler:
                              for l in self.leases.live(now) if l.seq < lease.seq and l.model in lease.blocked_by]
         if lease.reason is not None:
             view["reason"] = lease.reason
+        if lease.revoked_by is not None:
+            view["revoked_by"] = lease.revoked_by.value
         return view
 
     def wanted_by(self, lease: Lease) -> list[dict[str, Any]]:
@@ -1407,7 +1409,8 @@ class Scheduler:
         now = self._clock()
         return [{"id": "redacted", "holder": l.holder, "model": l.model, "state": l.view_state(now).value,
                  "age_s": round(l.age_s(now), 3), "idle_s": round(now - l.last_used, 3),
-                 "expires_at": l.expires_at, **({"reason": l.reason} if l.reason else {})}
+                 "expires_at": l.expires_at, **({"reason": l.reason} if l.reason else {}),
+                 **({"revoked_by": l.revoked_by.value} if l.revoked_by else {})}
                 for l in sorted(self.leases.by_id.values(), key=lambda l: l.seq)]
 
     def _slots(self, model_id: str) -> int | None:
@@ -1780,7 +1783,7 @@ class Scheduler:
             # P2.7: every lease (ids included: the tests' view, not a listing), the pinned set, evictions under way
             "leases": [{"id": l.id, "model": l.model, "holder": l.holder, "state": l.state.value, "seq": l.seq,
                         "live": l.live(self._clock()), "expires_at": l.expires_at, "granted_at": l.granted_at,
-                        "active": l.active,
+                        "active": l.active, "revoked_by": l.revoked_by.value if l.revoked_by else None,
                         "blocked_by": sorted(l.blocked_by)}
                        for l in sorted(self.leases.by_id.values(), key=lambda l: l.seq)],
             "pinned": sorted(self._pinned()),
