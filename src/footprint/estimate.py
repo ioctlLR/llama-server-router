@@ -100,6 +100,7 @@ JSON's args and its ``--native`` GGUF (a model with none is a ValueError).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Mapping
 
@@ -203,7 +204,11 @@ class Estimate:
 
 def cache_type_bytes(name: str | None) -> float:
     """Bytes per element of a KV cache type (None: f16); ValueError for a type not in CACHE_TYPE_BYTES."""
-    raise NotImplementedError
+    key = "f16" if name is None else name.lower()
+    try:
+        return CACHE_TYPE_BYTES[key]
+    except KeyError:
+        raise ValueError(f"unknown KV cache type {name!r} (known: {', '.join(sorted(CACHE_TYPE_BYTES))})") from None
 
 
 def pad(n: int, to: int = KV_PAD) -> int:
@@ -234,8 +239,223 @@ def estimate(model_id: str, config: LoadedConfig, *, read: Reader = read_gguf_me
     return _estimate_llama(cfg, read)
 
 
+_BLOCK = re.compile(r"blk\.(\d+)\.")
+_EMBD = ("token_embd.weight", "per_layer_token_embd.weight")
+
+
+def _block_index(name: str) -> int | None:
+    """The block a tensor belongs to (its blk.N), None for a tensor outside the blocks."""
+    m = _BLOCK.match(name)
+    return int(m.group(1)) if m else None
+
+
+def _n_head_kv(meta: GGUFMeta, i: int) -> int:
+    """The KV head count of layer i (an int, or the list's entry)."""
+    kv = meta.n_head_kv
+    if kv is None:
+        return 1
+    if isinstance(kv, list):
+        return kv[i] if i < len(kv) else kv[-1]
+    return kv
+
+
+def _layer_kv_bytes(meta: GGUFMeta, i: int, k: float, v: float) -> float:
+    """The KV bytes of one attention layer per cell: n_head_kv x (key_length x k + value_length x v)."""
+    return _n_head_kv(meta, i) * (meta.key_length * k + meta.value_length * v)
+
+
+def _ssm_state_bytes(meta: GGUFMeta) -> int | None:
+    """(n_embd_r + n_embd_s) x 4, the f32 recurrent state of one layer per slot; None without the ssm sizes."""
+    if None in (meta.ssm_conv_kernel, meta.ssm_inner_size, meta.ssm_state_size):
+        return None
+    n_embd_r = (meta.ssm_conv_kernel - 1) * (meta.ssm_inner_size + 2 * (meta.ssm_group_count or 0) * meta.ssm_state_size)
+    n_embd_s = meta.ssm_state_size * meta.ssm_inner_size
+    return (n_embd_r + n_embd_s) * 4
+
+
 def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
-    raise NotImplementedError
+    """The llama.cpp projection (the module docstring's llama.cpp list), one (name, tier) term each, zeros included."""
+    facts = cfg.facts
+    if not facts.model:
+        raise ValueError(f"{cfg.id}: the preset names no weights file (model)")
+    meta = read(facts.model)
+    host_tier: Tier = "mapped" if facts.load_mode in (None, "auto", "mmap", "mmap+mlock") else "host"
+    notes: list[str] = []
+
+    # -- weights: tensor bytes, by block and kind
+    nextn = meta.nextn_predict_layers
+    n_layer = meta.n_layer if meta.n_layer is not None else len(meta.layer_kinds)
+    mtp_start = n_layer - nextn # the first MTP block (n_layer when there is none)
+    draft_mtp = "draft-mtp" in (facts.spec_type or "")
+    dense_vram = dense_host = experts_vram = experts_host = mtp_vram = 0.0
+    for name, size in meta.tensor_bytes.items():
+        if name in _EMBD:
+            dense_host += size
+        elif (block := _block_index(name)) is not None and block >= mtp_start:
+            if draft_mtp:  # the MTP blocks load only as the draft context
+                mtp_vram += size
+        elif "_exps" in name:
+            if facts.cpu_moe or (facts.n_cpu_moe and block is not None and block < facts.n_cpu_moe):
+                experts_host += size
+            else:
+                experts_vram += size
+        else:
+            dense_vram += size
+    draft_meta: GGUFMeta | None = None
+    mtp_host = 0.0
+    if facts.model_draft:
+        draft_meta = read(facts.model_draft)
+        for name, size in draft_meta.tensor_bytes.items():
+            if name in _EMBD:
+                mtp_host += size
+            else:
+                mtp_vram += size
+
+    # -- mmproj
+    mmproj_tier: Tier = "host" if (facts.mmproj_offload is False or facts.no_mmproj_offload) else "vram"
+    mmproj_bytes = sum(read(facts.mmproj).tensor_bytes.values()) if facts.mmproj else 0
+
+    # -- cells: the context over the slots
+    np = AUTO_PARALLEL if facts.auto_slots else (facts.parallel or 1)
+    unified = facts.unified
+    if facts.ctx_size and facts.ctx_size > 0:
+        n_ctx = facts.ctx_size
+    elif facts.kv_unified_per_slot:
+        n_ctx = np * facts.kv_unified_per_slot
+    elif meta.context_length:
+        n_ctx = meta.context_length
+    else:
+        raise ValueError(f"{cfg.id}: no context size (c unset, no kv-unified-per-slot, no training context in the file)")
+    n_ctx = pad(n_ctx)
+    if unified:
+        stream = cells = n_ctx
+        streams = 1
+    else:
+        stream = pad(n_ctx // np)
+        streams = np
+        cells = stream * np
+    n_batch = min(n_ctx, facts.batch_size or DEFAULT_N_BATCH)
+    n_ubatch = min(n_batch, facts.ubatch_size or DEFAULT_N_UBATCH)
+
+    # -- the main model's layers, by attention kind (blocks outside the MTP ones)
+    full_layers: list[int] = []
+    swa_layers: list[int] = []
+    rec_layers: list[int] = []
+    window = meta.sliding_window
+    pattern = meta.sliding_window_pattern
+    for i in range(mtp_start):
+        kind = meta.layer_kinds[i] if i < len(meta.layer_kinds) else "attention"
+        if kind == "recurrent":
+            rec_layers.append(i)
+        elif window and _is_swa(i, pattern):
+            swa_layers.append(i)
+        else:
+            full_layers.append(i)
+    if window and pattern is None:
+        notes.append("a sliding window is set without a per-arch pattern, so its layers count as full attention (an overestimate)")
+
+    # -- KV
+    k = cache_type_bytes(facts.ctk)
+    v = cache_type_bytes(facts.ctv)
+    kv_full = sum(_layer_kv_bytes(meta, i, k, v) for i in full_layers) * cells / MiB
+    swa_cells = 0
+    kv_swa = 0.0
+    if swa_layers:
+        if facts.swa_full:
+            swa_cells = cells
+        else:
+            cap = pad(min(stream, window * (np if unified else 1) + n_ubatch))
+            swa_cells = streams * cap
+        kv_swa = sum(_layer_kv_bytes(meta, i, k, v) for i in swa_layers) * swa_cells / MiB
+    state_bytes = None
+    kv_rec: float | None = 0.0
+    if rec_layers:
+        state_bytes = _ssm_state_bytes(meta)
+        if state_bytes is None:
+            notes.append("recurrent layers but no ssm sizes in the header, so kv_recurrent is not estimated")
+        else:
+            kv_rec = len(rec_layers) * np * state_bytes / MiB
+
+    # -- the draft context's KV: the MTP blocks' attention, or a draft model's layers
+    kd = cache_type_bytes(facts.ctkd)
+    vd = cache_type_bytes(facts.ctvd)
+    draft_layers: list[int] = []
+    kv_draft = 0.0
+    if draft_meta is not None:
+        draft_layers = [i for i, kind in enumerate(draft_meta.layer_kinds) if kind == "attention"]
+        kv_draft = sum(_layer_kv_bytes(draft_meta, i, kd, vd) for i in draft_layers) * cells / MiB
+        draft_rec = [i for i, kind in enumerate(draft_meta.layer_kinds) if kind == "recurrent"]
+        if draft_rec:
+            d_state = _ssm_state_bytes(draft_meta)
+            if d_state is None:
+                notes.append("the draft model has recurrent layers without ssm sizes, so its state is not counted in kv_draft")
+            else:
+                kv_draft += len(draft_rec) * np * d_state / MiB
+    elif draft_mtp:
+        draft_layers = [i for i in range(mtp_start, len(meta.layer_kinds)) if i < len(meta.layer_kinds) and meta.layer_kinds[i] == "attention"]
+        kv_draft = sum(_layer_kv_bytes(meta, i, kd, vd) for i in draft_layers) * cells / MiB
+
+    # -- compute
+    if meta.n_tokens is None:
+        compute_vram: float | None = None
+    else:
+        compute_vram = n_ubatch * meta.n_tokens * 4 / MiB
+
+    host_side = "mmap'd (page cache, reclaimable)" if host_tier == "mapped" else "read in (anonymous)"
+    terms = (
+        Term("dense_weights", "vram", dense_vram / MiB,
+             f"the non-expert tensors outside the MTP blocks, {dense_vram} B of tensor bytes, fully offloaded", "gguf",
+             {"bytes": dense_vram}),
+        Term("dense_weights", host_tier, dense_host / MiB,
+             f"the token embeddings stay on the host ({host_side} under load-mode {facts.load_mode!r}), {dense_host} B", "gguf",
+             {"bytes": dense_host, "load_mode": facts.load_mode}),
+        Term("experts", "vram", experts_vram / MiB,
+             f"the routed-expert tensors of the blocks >= n-cpu-moe ({facts.n_cpu_moe}), {experts_vram} B", "gguf",
+             {"bytes": experts_vram, "n_cpu_moe": facts.n_cpu_moe, "cpu_moe": facts.cpu_moe}),
+        Term("experts", host_tier, experts_host / MiB,
+             f"the routed-expert tensors of the blocks < n-cpu-moe ({facts.n_cpu_moe}; every block under cpu-moe), {host_side}, {experts_host} B", "gguf",
+             {"bytes": experts_host, "n_cpu_moe": facts.n_cpu_moe, "cpu_moe": facts.cpu_moe}),
+        Term("mtp", "vram", mtp_vram / MiB,
+             (f"the MTP blocks' tensors, {mtp_vram} B, loaded as the draft context (spec-type names draft-mtp)"
+              if draft_mtp else "the MTP blocks are not loaded (spec-type does not name draft-mtp)"), "gguf",
+             {"bytes": mtp_vram, "spec_type": facts.spec_type}),
+        Term("mtp", host_tier, mtp_host / MiB,
+             f"the draft model's token embeddings stay on the host ({host_side}), {mtp_host} B", "gguf",
+             {"bytes": mtp_host, "model_draft": facts.model_draft}),
+        Term("mmproj", mmproj_tier, mmproj_bytes / MiB,
+             (f"the mmproj file's {mmproj_bytes} B of tensor bytes, on the {mmproj_tier}"
+              + (" (offload is off)" if mmproj_tier == "host" else "")), "gguf", {"bytes": mmproj_bytes}),
+        Term("kv_full", "vram", kv_full,
+             f"{len(full_layers)} full-attention layers x n_head_kv x (key {k} B + value {v} B per head) x {cells} cells", "rule",
+             {"layers": full_layers, "cells": cells, "ctk": facts.ctk, "ctv": facts.ctv}),
+        Term("kv_swa", "vram", kv_swa,
+             (f"{len(swa_layers)} sliding-window layers x n_head_kv x ({k} + {v} B per head) x {swa_cells} cells"
+              + (" (swa-full: the full context)" if facts.swa_full else f" (each stream capped at the {window}-token window + a ubatch)")), "rule",
+             {"layers": swa_layers, "cells": swa_cells, "sliding_window": window, "swa_full": facts.swa_full}),
+        Term("kv_recurrent", "vram", kv_rec,
+             f"{len(rec_layers)} recurrent layers x {np} slots x {state_bytes} B of f32 state, independent of the context", "rule",
+             {"layers": rec_layers, "parallel": np, "state_bytes": state_bytes}),
+        Term("kv_draft", "vram", kv_draft,
+             (f"the draft context's KV, {len(draft_layers)} attention layers x n_head_kv x ({kd} + {vd} B per head) x {cells} cells"
+              + (" + its recurrent state" if draft_meta is not None else "")
+              if draft_layers else "no draft context (neither draft-mtp nor a draft model)"), "rule",
+             {"layers": draft_layers, "cells": cells, "ctkd": facts.ctkd, "ctvd": facts.ctvd}),
+        Term("compute", "vram", compute_vram,
+             f"crude rule: the f32 logits of one ubatch, {n_ubatch} x {meta.n_tokens} x 4 B", "rule",
+             {"n_ubatch": n_ubatch, "n_vocab": meta.n_tokens}),
+        Term("compute", "host", None, "the host compute buffer is not estimated: llama.cpp sizes it from the graph", "rule", {}),
+        Term("misc", "vram", None, "the runtime context and allocator slack: measured, not derived", "measured", {}),
+    )
+    return Estimate(model=cfg.id, engine="llama.cpp", terms=terms, notes=tuple(notes))
+
+
+def _is_swa(i: int, pattern: int | list[bool] | None) -> bool:
+    """Whether layer i is a sliding-window layer (a bool list: True = SWA; an int n: i % n < n - 1)."""
+    if pattern is None:
+        return False
+    if isinstance(pattern, list):
+        return bool(pattern[i]) if i < len(pattern) else False
+    return i % pattern < pattern - 1
 
 
 def _estimate_strata(cfg: ModelCfg, read: Reader) -> Estimate:

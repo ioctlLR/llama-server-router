@@ -228,7 +228,7 @@ def test_kv_by_term(tmp_path: Path, weights: dict[str, Path]) -> None:
     Hand-computed. cells: pad256(400000) = 400128, three streams of 133376; 393216 is already a multiple.
     27B: 16 x 4 x (256 + 256) x 34/32 B x 400128 = 13285.5 MiB; 48 x 3 x 817152 x 4 B = 448.875 MiB
          (n_embd_r = 3 x (6144 + 2 x 16 x 128) = 30720, n_embd_s = 128 x 6144 = 786432)
-    35B: 10 x 2 x 512 x 34/32 x 400128 = 4151.73; 30 x 3 x 548864 x 4 = 188.4375
+    35B: 10 x 2 x 512 x 34/32 x 400128 = 4151.72; 30 x 3 x 548864 x 4 = 188.4375
          (n_embd_r = 3 x (4096 + 4096) = 24576, n_embd_s = 524288)
     Coder-Next: 12 x 2 x 512 x 2 B (f16) x 393216 = 9216.0; 36 x 2 x 548864 x 4 = 150.75
     """
@@ -245,7 +245,7 @@ def test_kv_by_term(tmp_path: Path, weights: dict[str, Path]) -> None:
     assert len(rec["layers"]) == 48 and rec["parallel"] == 3 and rec["state_bytes"] == 817152 * 4
 
     e35 = fit_estimate(tmp_path / "35", weights, "35b")
-    assert e35.term("kv_full", "vram").mib == pytest.approx(4151.73, abs=0.01)
+    assert e35.term("kv_full", "vram").mib == pytest.approx(4151.72, abs=0.01)
     assert e35.term("kv_recurrent", "vram").mib == pytest.approx(188.4375)
     assert 40 not in e35.term("kv_full", "vram").inputs["layers"]
 
@@ -497,7 +497,7 @@ def test_engine_defaults_reach_the_estimate(tmp_path: Path, weights: dict[str, P
     config = configure(tmp_path, {"m": llama(weights["35b"], c=400000, np=3)},
                        defaults={"ctk": "q8_0", "ctv": "q8_0", "ub": 2048})
     e = estimate("m", config)
-    assert e.term("kv_full", "vram").mib == pytest.approx(4151.73, abs=0.01)
+    assert e.term("kv_full", "vram").mib == pytest.approx(4151.72, abs=0.01)
     assert e.term("compute", "vram").inputs["n_ubatch"] == 2048
 
 
