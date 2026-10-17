@@ -714,8 +714,12 @@ above left a choice open:
   not loaded, `model_state` is `unloaded` (the contract lists `ready` and
   `loading` only).
 - **Renewal.** A poll renews (granted and queued alike: it is a sign of
-  life). The header renews as the request arrives and again when its reply
-  ends, and is not forwarded to the replica. `idle_s` counts from the last
+  life) as it starts, at least every half TTL while it is open, and as it
+  returns; a poll whose client hangs up is cancelled and renews nothing more.
+  A request carrying the header keeps its lease alive while it is in flight
+  (a per-lease count `live()` respects, so a stream longer than the TTL does
+  not outlive its lease) and restarts the TTL when its reply ends; the header
+  is not forwarded to the replica. `idle_s` counts from the last
   request that carried the header (renewing is not using); `age_s` from the
   grant, or from the request while queued.
 - **Ended leases** answer for 5 minutes: a renew or poll returns 200 with the
@@ -739,7 +743,21 @@ above left a choice open:
 - **Evictions pass one gate.** `_clear_to_evict` runs synchronously before
   any eviction's kills (a load's, an unload's, a reload's). A lease granted
   on a model while its eviction is already under way reserves its place, and
-  the model loads back on the holder's next request (or at once with `load`).
+  the model loads back on the holder's next request (or at once with `load`:
+  a model in `state.evicting` is not ready). A grant's load re-checks under
+  the GPUs' lease that a live granted lease still pins its model; one whose
+  lease ended while it waited plans nothing and records no row.
+- **Reads are read-only.** `GET /router`, the listing, a lease's view and
+  every renewal read the leases on the clock; only acquire, release, revoke
+  and the sweeper grant or mark.
+- **Where the marks live.** The eviction and loading marks are
+  `SchedulerState.evicting` and `.loading`, cleared with the rest of the
+  state. Not on the replica: a loading model has no replica until it spawns,
+  and a kill that fails would leave a mark on a replica nothing clears. Not on
+  `ModelTimes`, which tracks residents only. A grant's pending load is a flag
+  on its `Lease`. `_reload_holds` stays on the scheduler beside
+  `_reload_lock`: it is the running reload's own state (set and cleared by
+  `_reload`, in a `finally`), not a fact about a model or a replica.
 - **`slots`** is `np` (or the Strata JSON's `parallel`) times `instances`,
   and null when the engine picks the count (`facts.auto_slots`). The router
   does not read `total_slots` from the replica's `/props`.
