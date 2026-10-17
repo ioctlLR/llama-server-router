@@ -875,6 +875,42 @@ Exit: `/chat` and `/dash` make no `/instance` request; the stats adapters are
 pinned against recorded llama.cpp and Strata replies; contract tests for
 `/status` and `/metrics` with nothing loaded and with a replica up.
 
+*P2.8-1 status (2026-10-17): built on `amd-monitoring-param-tags`'s side
+branch, the default suite green, not merged, not deployed.*
+
+- `src/engine_stats.py`: the two adapters, the Prometheus parse / relabel /
+  merge / render, and `StatsReader` (over `Scheduler.client`, only
+  `ready_replicas()`, a 1 s cache). Field names read from llama.cpp
+  27c7a769d (`server-task.cpp` `to_metrics`, `server-context.cpp`
+  `server_slot::to_json`) and Strata 0.1.41 (`serve/server.py`
+  `Service.metrics`, `/slots`; `serve/prometheus.py`).
+- Decisions made building it: the stats are cached for a second because
+  llama.cpp's throughput gauges average over the window between two scrapes
+  and every scrape starts a new one (so `/status`, `/metrics` and each open
+  dashboard share one read). llama.cpp has no KV-usage metric at that commit,
+  so "KV usage" is each slot's context fill (`n_prompt_tokens`, which the
+  generated tokens join, over `n_ctx`). Prompt totals are net of the cache on
+  both engines, the history's meaning. Strata's `/metrics` hardware block is
+  dropped (the router's GPU monitor has it); its Prometheus families come from
+  its own `?format=prometheus`, relabelled, not re-derived from the JSON.
+- `GET /status` (`LLMRouter.status_report`) and `GET /metrics`
+  (`metrics_text`: `llama_router_*`, counters from the loads and history
+  tables, then the replicas' families labelled `model` and `port`).
+- `/chat` is Strata's chat view (`src/chat/assets/`, `NOTICE.md` names the
+  copy); `/dash` gains a `v-pre` card of per-replica panels from Strata's
+  Monitor (`src/dash/assets/js/replicas.js`). Sampling kept, sending nothing
+  the user did not set, so the model's defaults and the router's default
+  effort apply.
+- Fixtures: `tests/fixtures/engine_stats/`, written from each serializer
+  (not live captures: production was down and a capture takes the GPU;
+  Strata's Prometheus text is its own `render()` over the JSON fixture).
+  Before P2.8-2 leans on them, re-record one reply per engine from the
+  deployed replicas and diff.
+- Not verified: the pages in a browser against real engines (checked only
+  over the fakes: both panels, a stream, Stop cancelling upstream, the 409
+  text, light and dark); image input (no fake model lists an image modality);
+  the panels' layout with several replicas on a small screen.
+
 **P2.8-2 — `/instance` retired.** Only the test tooling still uses it
 (`soak-exercise.py` and the GPU harness read `/slots` through it). Move both to
 the P2.8-1 stats, then delete `instance_proxy`, its injected shim and

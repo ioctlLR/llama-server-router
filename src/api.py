@@ -18,6 +18,7 @@ import ollama_compat
 import openai_spec
 import request_defaults
 import routes
+from engine_stats import PROMETHEUS_CONTENT_TYPE
 from footprint.sampler import FootprintSampler
 
 app = FastAPI()
@@ -26,6 +27,8 @@ app = FastAPI()
 app.mount("/webui", StaticFiles(directory=Path(__file__).parent / "webui"), name="webui")
 # Dashboard page assets (its own CSS/JS), same reason.
 app.mount("/dash/assets", StaticFiles(directory=Path(__file__).parent / "dash" / "assets"), name="dash-assets")
+# The chat page's assets (borrowed from Strata's web app, see src/chat/assets/NOTICE.md), same reason.
+app.mount("/chat/assets", StaticFiles(directory=Path(__file__).parent / "chat" / "assets"), name="chat-assets")
 router: LLMRouter | None = None
 gpu_monitor: GPUMonitor | None = None  # set by main.py
 status_timeline: StatusTimeline | None = None  # set by main.py
@@ -515,20 +518,17 @@ async def dashboard():
         raise HTTPException(status_code=404, detail="Dashboard not found")
     return HTMLResponse(html_path.read_text())
 
-# Chat (themed shell + embedded llama.cpp UIs)
+# Chat (the router's own chat UI)
 
 @app.get("/chat")
 async def chat_page():
     """
     Serves the chat single-page app
 
-    The shell (navbar + Aa popover + one tab per instance) is ours; each tab
-    embeds a live llama-server replica's own web UI via /instance/{port}/, a
-    same-origin pass-through proxy that forwards straight to that replica and
-    bypasses the scheduler/RWLock. Same-origin (not the raw instance port) is
-    what makes it work over Tailscale and behind a reverse proxy; bypassing the
-    lock is what keeps the embedded UI's polling from starving the write-lock
-    unload_model needs (which would leave the router stuck "serving").
+    The router's own chat (P2.8-1, borrowed from Strata's web app): any
+    configured model, streamed through POST /v1/chat/completions, so it goes
+    through the queue and the leases like any client and works the same on
+    both engines. It makes no /instance request.
 
     Raises:
         HTTPException: 404 if the chat HTML is missing
@@ -537,6 +537,25 @@ async def chat_page():
     if not html_path.exists():
         raise HTTPException(status_code=404, detail="Chat app not found")
     return HTMLResponse(html_path.read_text())
+
+# The router's own read endpoints (P2.8-1): the engines' /status, /metrics and /slots are not served
+
+@app.get("/status")
+async def status():
+    """
+    The router-wide view: per GPU status, per model state and load, the queues, each ready replica's live stats
+
+    Replaces the engines' own read endpoints, which the route table does not
+    serve. The stats are read from ready replicas only, with the router's key,
+    off the queue and the GPU locks, so polling this never loads a model or
+    holds up a swap.
+    """
+    return await get_router().status_report()
+
+@app.get("/metrics")
+async def metrics():
+    """Prometheus text: the router's llama_router_* metrics, then its ready replicas' own, labelled with model and port."""
+    return Response(content=await get_router().metrics_text(), media_type=PROMETHEUS_CONTENT_TYPE)
 
 # Rewrites the proxied llama.cpp UI's absolute API paths to /instance/{port}/* so they
 # stay pinned to this replica. __PORT__ is substituted per request.

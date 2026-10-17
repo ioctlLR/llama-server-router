@@ -268,8 +268,8 @@ class FakeWorld:
         if _flag(cmd, "--engine") == "strata":
             kind = "strata"
             model = Path(_flag(cmd, "--config") or "").stem
-            app = create_app(None, api_key=env.get("STRATA_API_KEY"))
-            app.state.presets = {model: {"c": 1024, "model": f"/models/{model}.gguf", "fail": None}}
+            app = create_app(None, api_key=env.get("STRATA_API_KEY"), engine="strata")
+            app.state.presets = {model: {"c": 1024, "model": f"/models/{model}.gguf", "fail": None, "np": 1}}
             app.state.loaded.add(model)
         else:
             kind = "llama"

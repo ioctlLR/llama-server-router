@@ -66,7 +66,7 @@ def test_unlisted_paths_and_missing_models_are_refused_before_any_load(tmp_path:
     try:
         body = {"model": "FakeModel0-p2", "messages": [{"role": "user", "content": "ping"}]}
         for method, path in (("POST", "/chat/completions"), ("POST", "/v1/tokenize"), ("POST", "/slots/0"),
-                             ("POST", "/props"), ("GET", "/v1/chat/completions"), ("GET", "/metrics")):
+                             ("POST", "/props"), ("GET", "/v1/chat/completions"), ("GET", "/slots")):
             resp = httpx.request(method, f"{proc.base_url}{path}", json=body if method == "POST" else None,
                                  timeout=30.0)
             assert resp.status_code == 404, (method, path, resp.text)

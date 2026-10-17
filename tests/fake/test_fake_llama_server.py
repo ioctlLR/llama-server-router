@@ -90,11 +90,19 @@ def test_chat_completion_streams_sse(fake_server: str) -> None:
 
 
 def test_props_and_metrics(fake_server: str) -> None:
-    """/props and /metrics answer with llama.cpp's shapes"""
+    """/props, /metrics and /slots answer with llama.cpp's shapes; the last two want a loaded ?model=, as in router mode"""
     props = httpx.get(f"{fake_server}/props").json()
     assert props["capabilities"]["model"] is True
     assert props["n_ctx"] in (1024, 2048)
 
-    metrics = httpx.get(f"{fake_server}/metrics")
+    assert httpx.get(f"{fake_server}/metrics").status_code == 400
+    httpx.post(f"{fake_server}/models/unload", json={"model": "FakeModel1"})
+    assert httpx.get(f"{fake_server}/slots", params={"model": "FakeModel1"}).status_code == 400
+    httpx.post(f"{fake_server}/models/load", json={"model": "FakeModel1"})
+    httpx.post(f"{fake_server}/v1/chat/completions", json={"model": "FakeModel1", "messages": []})
+    metrics = httpx.get(f"{fake_server}/metrics", params={"model": "FakeModel1"})
     assert metrics.status_code == 200
-    assert "llama_metrics_predicted_tokens_total" in metrics.text
+    assert "# TYPE llamacpp:tokens_predicted_total counter" in metrics.text
+    assert "llamacpp:requests_processing 0" in metrics.text
+    slots = httpx.get(f"{fake_server}/slots", params={"model": "FakeModel1"}).json()
+    assert slots[0]["is_processing"] is False and slots[0]["next_token"][0]["n_decoded"] == 5
