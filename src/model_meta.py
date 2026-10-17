@@ -58,10 +58,11 @@ class FileMeta:
     input_modalities: tuple[str, ...] = ("text",)
     tokenizer: str | None = None # tokenizer.ggml.pre as the header writes it ("qwen35", "llama-bpe", ...)
     template: TemplateCaps | None = None # None: no template the router could render
+    template_text: str | None = None # that template's source, for /props
 
 
-def _weights_meta(path: str) -> tuple[dict[str, Any], str | None, TemplateCaps | None]:
-    """llama.cpp's meta keys, the tokenizer name and the embedded chat template's caps from one GGUF header."""
+def _weights_meta(path: str) -> tuple[dict[str, Any], str | None, TemplateCaps | None, str | None]:
+    """llama.cpp's meta keys, the tokenizer name and the embedded chat template's caps and source from one GGUF header."""
     m = read_gguf_meta(path)
     meta: dict[str, Any] = {}
     if m.tokenizer_model is not None and m.tokenizer_model in VOCAB_TYPES:
@@ -77,13 +78,14 @@ def _weights_meta(path: str) -> tuple[dict[str, Any], str | None, TemplateCaps |
     meta["size"] = sum(m.tensor_bytes.values())
     if m.file_type is not None:
         meta["ftype"] = FTYPE_NAMES.get(m.file_type, f"unknown ({m.file_type})")
-    return meta, m.tokenizer_pre, probe(m.chat_template) if m.chat_template else None
+    return meta, m.tokenizer_pre, probe(m.chat_template) if m.chat_template else None, m.chat_template or None
 
 
-def _template_file_caps(path: str) -> TemplateCaps | None:
-    """The caps of a chat template kept in its own file."""
+def _template_file(path: str) -> tuple[TemplateCaps, str]:
+    """The caps and source of a chat template kept in its own file."""
     with open(path, encoding="utf-8") as f:
-        return probe(f.read())
+        text = f.read()
+    return probe(text), text
 
 
 def _mmproj_modalities(path: str) -> tuple[str, ...]:
@@ -146,13 +148,14 @@ class MetaCache:
             extra = ()
             if cfg.facts.mmproj:
                 extra = self._cached("mmproj", cfg.facts.mmproj, _mmproj_modalities) or ()
-        meta, tokenizer, header_caps = (self._cached("weights", weights, _weights_meta) if weights else None) or (
-            {}, None, None)
+        meta, tokenizer, header_caps, header_text = (
+            self._cached("weights", weights, _weights_meta) if weights else None) or ({}, None, None, None)
         source = cfg.template_source()
         if source is None:
-            caps = None
+            caps, text = None, None
         elif source[0] == "file":
-            caps = self._cached("template", source[1], _template_file_caps)
+            caps, text = self._cached("template", source[1], _template_file) or (None, None)
         else:
-            caps = header_caps
-        return FileMeta(meta=dict(meta), input_modalities=("text", *extra), tokenizer=tokenizer, template=caps)
+            caps, text = header_caps, header_text
+        return FileMeta(meta=dict(meta), input_modalities=("text", *extra), tokenizer=tokenizer, template=caps,
+                        template_text=text)

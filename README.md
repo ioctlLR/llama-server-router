@@ -49,7 +49,7 @@ Every request sends the same ~14k token essay from `tests/prompt.txt` and asks f
 
 ### Contract and unit tests (no GPU)
 
-The rest of `tests/` pins wire shapes with no GPU, no weights and no llama.cpp build, by booting the real router against a **fake `llama-server`** (`tests/fake/llama_server.py` — a small FastAPI stub that answers `/health`, `/v1/models`, `/props`, `/slots` and loads models instantly). `tests/pytest.ini` defaults to `-m "not gpu"`, so a bare `pytest tests` runs exactly this tier; `pytest tests -m gpu` runs only the GPU cases. Test-only deps are in `tests/requirements.txt` (`.venv/bin/pip install -r requirements.txt -r tests/requirements.txt`).
+The rest of `tests/` pins wire shapes with no GPU, no weights and no llama.cpp build, by booting the real router against a **fake `llama-server`** (`tests/fake/llama_server.py` — a small FastAPI stub that answers `/health`, `/v1/models`, `/props`, `/models` and loads models instantly). `tests/pytest.ini` defaults to `-m "not gpu"`, so a bare `pytest tests` runs exactly this tier; `pytest tests -m gpu` runs only the GPU cases. Test-only deps are in `tests/requirements.txt` (`.venv/bin/pip install -r requirements.txt -r tests/requirements.txt`).
 
 - **`tests/unit/test_openai_spec.py`** checks the Pydantic mirrors in `src/openai_spec.py` against the vendored OpenAI spec (`specs/openai-models.yaml`) — required fields, types, nullability, route response models — so the mirrors cannot drift from the spec.
 - **`tests/unit/test_pricing_report.py`** pins the pricing strings on the wire.
@@ -227,6 +227,25 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | `HISTORY_DB_PATH`    | `/webui/monitor/history.db`          | SQLite request history                           |
 
 The router binds `0.0.0.0` unless told otherwise, and spawned `llama-server` instances have no auth: put a reverse proxy in front of it or scope your firewall before exposing it.
+
+### Engine endpoints
+
+The router serves a fixed list of engine endpoints (`src/routes.py`), all `POST`, all queued through the scheduler, each naming its model in the JSON body:
+
+| Endpoint | Engines |
+| --- | --- |
+| `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens` | llama.cpp and Strata (both implement Anthropic's Messages API natively; nothing is translated) |
+| `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/chat/completions/input_tokens`, `/v1/responses/input_tokens`, `/completion`, `/infill`, `/tokenize`, `/detokenize`, `/apply-template` | llama.cpp |
+
+Every other path gets OpenAI's 404 (`Invalid URL (POST /x)`, `error.code = "unknown_url"`) before the scheduler sees it, so it loads nothing. That covers llama.cpp's aliases without `/v1` (`/chat/completions`, `/embeddings`, ...) and its admin routes (`/slots/{id}` save/restore/erase, `POST /props`, `/lora-adapters`, `/models`), which would change replicas the router owns. A listed request naming no model is a 400 (`model_required`), since any replica would answer as whatever model is resident; an unknown model is OpenAI's 404 (`model_not_found`); a model whose engine does not serve the path is a 400 (`unsupported_endpoint`), all before any load. For raw access to one replica, the dashboard's `/instance/{port}/` proxy remains.
+
+The router answers llama.cpp's discovery routes itself, from its config and the weights' headers, never loading a model:
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /health`, `GET /v1/health` | `{"status": "ok"}`, 503 while the router is inactive or down |
+| `GET /props?model=<id>` | llama-server's props for that model, loaded or not: `default_generation_settings.n_ctx` (the same per-request window as `/v1/models`), `total_slots` (one replica's `np`, absent when llama-server picks it), `modalities`, `chat_template` (the one the engine renders), `model_path`, `model_ftype`, and `is_sleeping` while no replica holds the model |
+| `GET /props` | llama-server's router-mode answer (`role = "router"`, the stub keys its web UI reads) plus `models`, the configured ids |
 
 ### Ollama-compatible discovery
 

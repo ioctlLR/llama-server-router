@@ -17,6 +17,7 @@ from translate.translate import TranslationService
 import ollama_compat
 import openai_spec
 import request_defaults
+import routes
 from footprint.sampler import FootprintSampler
 
 app = FastAPI()
@@ -891,7 +892,51 @@ async def router_translate(request: Request):
         response = cast(httpx.Response, result)
         return JSONResponse(content=response.json(), status_code=response.status_code)
 
-# proxies everything else to the backend
+# llama.cpp's own discovery routes, answered by the router (no replica, nothing loads)
+
+@app.get("/health")
+@app.get("/v1/health")
+async def health():
+    """llama-server's liveness probe, for the router: 200 {"status": "ok"} unless it is inactive or down."""
+    if get_router().status.value in ["inactive", "error"]:
+        return JSONResponse(status_code=503, content={"status": "error",
+                                                      "error": {"message": "The server is currently inactive or down.",
+                                                                "code": "service_unavailable"}})
+    return {"status": "ok"}
+
+@app.get("/props")
+async def props(model: str | None = None):
+    """
+    llama.cpp's GET /props: one model's properties with ?model=X, else the router's
+
+    With ?model=X it is built from X's files like its /v1/models row, so a
+    probe for a model's n_ctx (Hermes, Zed) never loads it. Without one it is
+    what llama-server answers in router mode (role "router", the stub keys its
+    web UI reads), plus the configured ids: /props describes one model, and
+    which one is the client's to name.
+
+    Args:
+        model (str | None): The model id from the query
+
+    Returns:
+        The props object, or the catch-all's model_not_found 404 for an unknown id
+    """
+    r = get_router()
+    if model is None:
+        return {
+            "role": "router",
+            "models_autoload": True, # a request naming a model loads it
+            "model_alias": "llama-server",
+            "model_path": "none",
+            "default_generation_settings": {"params": {}, "n_ctx": 0},
+            "models": list(r.config.models),
+            "message": "GET /props?model=<id> describes one model; GET /v1/models lists them",
+        }
+    if model not in r.config.models:
+        return _model_not_found(model)
+    return await r.model_props(model)
+
+# serves the engine endpoints in routes.INFERENCE, 404 for the rest
 
 def _model_not_found(model: str | None) -> JSONResponse:
     """OpenAI's 404 for a model the config does not have"""
@@ -907,13 +952,21 @@ def _model_not_found(model: str | None) -> JSONResponse:
         }
     )
 
+def _invalid_request(status: int, message: str, code: str | None, param: str | None = None) -> JSONResponse:
+    """OpenAI's error shape for a request the router refuses before queuing it"""
+    return JSONResponse(status_code=status, content={
+        "error": {"message": message, "type": "invalid_request_error", "param": param, "code": code}})
+
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 async def proxy(full_path: str, request: Request):
     """
-    Proxies all remaining requests through the router
+    Serves the engine endpoints routes.INFERENCE lists, through the scheduler
 
-    Wraps the request into an envelope, detects streaming from the body's
-    "stream" field, and streams back with SSE or passes the JSON through
+    Anything else is OpenAI's 404 for an unknown URL, answered before the
+    scheduler sees it, so it loads nothing. A listed request must name a
+    configured model whose engine serves the path (400 otherwise, still before
+    any load). It is wrapped into an envelope, streaming detected from the
+    body's "stream" field, and streamed back with SSE or passed through as JSON.
 
     Args:
         full_path (str)     : The path segment captured by the catch-all route
@@ -922,6 +975,10 @@ async def proxy(full_path: str, request: Request):
     Returns:
         A streaming, JSON, or raw response mirroring the upstream reply
     """
+    path = f"/{full_path}"
+    if request.method != "POST" or path not in routes.INFERENCE:
+        return _invalid_request(404, f"Invalid URL ({request.method} {path})", "unknown_url")
+
     r = get_router()
     if r.status.value in ["inactive", "error"]:
         return JSONResponse(
@@ -936,7 +993,7 @@ async def proxy(full_path: str, request: Request):
 
     raw_body = await request.body()
     query_string = request.url.query
-    path_with_query = f"/{full_path}"
+    path_with_query = path
     if query_string:
         path_with_query += f"?{query_string}"
     envelope: Envelope = {
@@ -948,35 +1005,32 @@ async def proxy(full_path: str, request: Request):
         "is_streaming": False,
     }
 
-    # detect streaming: try to parse JSON and check "stream" field
-    parsed_body: Any = None
+    # the JSON body names the model (required) and whether to stream
     try:
-        parsed = cast(ProxyBody, json.loads(raw_body))
-        parsed_body = parsed
-        envelope["is_streaming"] = parsed.get("stream", False)
-        # include parsed model in envelope so the router can check it
-        if "model" in parsed:
-            envelope["model"] = parsed["model"]
+        parsed_body: Any = json.loads(raw_body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        pass
-    # a bodiless request names its model in the query (llama.cpp's GET /props?model=X),
-    # and must reach X's replica: another replica would answer for the wrong model
-    if "model" not in envelope and request.query_params.get("model"):
-        envelope["model"] = request.query_params["model"]
-
-    # model doesn't exist
-    requested_model = envelope.get("model", None)
-    if not(requested_model is None) and not(requested_model in r.config.models):
+        parsed_body = None
+    parsed = cast(ProxyBody, parsed_body if isinstance(parsed_body, dict) else {})
+    requested_model = parsed.get("model")
+    if not isinstance(requested_model, str) or not requested_model:
+        # Never any replica: whichever model is resident would answer as if it were the one meant.
+        return _invalid_request(400, "`model` is required: name a configured model in the JSON body "
+                                     "(GET /v1/models lists them)", "model_required", "model")
+    if requested_model not in r.config.models:
         return _model_not_found(requested_model)
+    cfg = r.config.models[requested_model]
+    if not routes.serves(path, cfg):
+        return _invalid_request(400, f"`{requested_model}` runs on {routes.engine_type(cfg)}, which does not "
+                                     f"serve POST {path}", "unsupported_endpoint", "model")
+    envelope["model"] = requested_model
+    envelope["is_streaming"] = bool(parsed.get("stream", False))
 
     # the model's default effort, unless the request names its own (read per request: a reload applies it)
-    if requested_model is not None:
-        filled = request_defaults.fill_reasoning_effort(f"/{full_path}", parsed_body,
-                                                        r.models_config.get(requested_model))
-        if filled is not None:
-            envelope["body"] = json.dumps(filled).encode()
-            # the client's Content-Length sized the old body; httpx sizes the new one
-            envelope["headers"] = {k: v for k, v in envelope["headers"].items() if k.lower() != "content-length"}
+    filled = request_defaults.fill_reasoning_effort(path, parsed_body, r.models_config.get(requested_model))
+    if filled is not None:
+        envelope["body"] = json.dumps(filled).encode()
+        # the client's Content-Length sized the old body; httpx sizes the new one
+        envelope["headers"] = {k: v for k, v in envelope["headers"].items() if k.lower() != "content-length"}
 
     is_streaming = envelope.get("is_streaming", False)
 

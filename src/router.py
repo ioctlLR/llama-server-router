@@ -23,7 +23,7 @@ from typing import Any, TypedDict, cast
 import aiosqlite
 import httpx
 
-from api_addon import build_models_report
+from api_addon import build_models_report, props_report
 from config import LlamaCppEngine, LoadedConfig, diff_configs, load_config
 from model_meta import MetaCache
 from pagecache import model_files, resident_bytes
@@ -579,3 +579,17 @@ class LLMRouter:
         """
         files = await asyncio.to_thread(lambda: {mid: self._meta.read(m) for mid, m in self.config.models.items()})
         return build_models_report(self.config.models, files, int(self.started_at))
+
+    async def model_props(self, model_id: str) -> dict[str, Any]:
+        """
+        llama.cpp's GET /props for one configured model, from its files like models_report
+
+        Args:
+            model_id (str): A configured model id
+
+        Returns:
+            The props object; no replica is asked, so nothing loads
+        """
+        cfg = self.config.models[model_id]
+        files = await asyncio.to_thread(self._meta.read, cfg)
+        return props_report(cfg, files, model_id in self.scheduler.state.loaded_models())

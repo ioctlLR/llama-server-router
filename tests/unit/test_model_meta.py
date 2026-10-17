@@ -218,3 +218,43 @@ def test_api_show_capabilities_follow_the_row(tmp_path: Path) -> None:
         cfg.models, {mid: cache.read(m) for mid, m in cfg.models.items()}, 1)["data"]}
     assert show_report("Q", cfg.models_dict(), rows["Q"])["capabilities"] == ["completion", "tools", "thinking"]
     assert show_report("P", cfg.models_dict(), rows["P"])["capabilities"] == ["completion"]
+
+
+def test_props_come_from_the_files_like_the_row(tmp_path: Path) -> None:
+    """
+    GET /props?model=X is built from X's files, loaded or not: the row's window, its modalities, the template source
+
+    total_slots is one replica's np (absent when llama-server picks it), is_sleeping
+    says whether a replica holds the model, and a chat-template-file's source
+    stands over the header's.
+    """
+    from api_addon import props_report
+    weights = write_model(tmp_path / "m.gguf", chat_template=PLAIN)
+    proj = write_mmproj(tmp_path / "mmproj.gguf", vision=True, audio=False)
+    (tmp_path / "tmpl.jinja").write_text(QWEN_LIKE)
+    strata_json = tmp_path / "s.json"
+    strata_json.write_text(json.dumps({"model_name": "S", "vision": True, "parallel": 4,
+                                       "args": ["--native", str(weights), "--max-context", "32768"]}))
+    cfg = configure(tmp_path, {
+        "V": {"engine": "vk", "args": {"model": str(weights), "mmproj": str(proj), "c": 8192, "n-predict": 512}},
+        "F": {"engine": "vk", "args": {"model": str(weights), "np": -1, "kv-unified-per-slot": 2048,
+                                       "chat-template-file": str(tmp_path / "tmpl.jinja")}},
+        "S": {"engine": "strata", "config": str(strata_json)},
+    })
+    cache = MetaCache()
+    v = props_report(cfg.models["V"], cache.read(cfg.models["V"]), loaded=False)
+    assert v["default_generation_settings"] == {"n_ctx": 4096, "params": {"n_predict": 512}}, "c / np, like the row"
+    assert (v["model_alias"], v["model_path"], v["total_slots"]) == ("V", str(weights), 2)
+    assert v["modalities"] == {"vision": True, "video": False, "audio": False}
+    assert v["chat_template"] == PLAIN and v["is_sleeping"] is True
+    assert v["model_ftype"] == "Q5_K - Medium"
+
+    f = props_report(cfg.models["F"], cache.read(cfg.models["F"]), loaded=True)
+    assert f["chat_template"] == QWEN_LIKE, "the template the engine renders"
+    assert f["default_generation_settings"]["n_ctx"] == 2048, "kv-unified-per-slot"
+    assert "total_slots" not in f, "np -1: llama-server picks the count"
+    assert f["is_sleeping"] is False
+
+    s = props_report(cfg.models["S"], cache.read(cfg.models["S"]), loaded=False)
+    assert s["default_generation_settings"]["n_ctx"] == 32768 and s["total_slots"] == 4
+    assert s["modalities"]["vision"] is True and s["model_path"] == str(weights)

@@ -292,6 +292,47 @@ def build_models_report(
     return {"object": "list", "data": data}
 
 
+def props_report(cfg: ModelCfg, files: FileMeta | None, loaded: bool) -> dict[str, Any]:
+    """
+    llama.cpp's GET /props?model=X, built from the model's files like its /v1/models row
+
+    Loaded or not, no process is asked, so a probe never loads the model. The
+    keys are llama-server's (get_res_props) where the router knows the value:
+    n_ctx is the row's per-request window, total_slots one replica's slots
+    (absent when llama-server picks the count), is_sleeping true while no
+    replica holds the model (llama.cpp's word for a model it will load on the
+    next request).
+
+    Args:
+        cfg (ModelCfg)          : The configured model
+        files (FileMeta | None) : What its files' headers say (None: not read)
+        loaded (bool)           : Whether a replica holds the model now
+
+    Returns:
+        dict: The props object
+    """
+    row = discovery_fields(_augment_row(model_row(cfg, files, 0), cfg.openai.model_dump(exclude_unset=True)))
+    inputs = (row.get("architecture") or {}).get("input_modalities") or ["text"]
+    params: dict[str, Any] = {}
+    if cfg.facts.n_predict is not None:
+        params["n_predict"] = cfg.facts.n_predict
+    props: dict[str, Any] = {
+        "default_generation_settings": {"n_ctx": row.get("context_length") or 0, "params": params},
+        "model_alias": cfg.id,
+        "model_path": (cfg.strata.native if cfg.strata is not None else cfg.facts.model) or "",
+        "modalities": {"vision": "image" in inputs, "video": False, "audio": "audio" in inputs},
+        "chat_template": (files.template_text if files is not None else None) or "",
+        "is_sleeping": not loaded,
+    }
+    slots = cfg.strata.slots if cfg.strata is not None else (None if cfg.facts.auto_slots else cfg.facts.parallel)
+    if slots:
+        props["total_slots"] = slots
+    ftype = (row.get("meta") or {}).get("ftype")
+    if ftype:
+        props["model_ftype"] = ftype
+    return props
+
+
 def discovery_fields(row: dict[str, Any]) -> dict[str, Any]:
     """
     Mirrors a row's context_length into the fields clients actually discover it by
