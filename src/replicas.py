@@ -238,8 +238,9 @@ def llama_command(exe: str, port: int, preset_path: str) -> list[str]:
     It autoloads nothing: the router loads the one model through POST /models/load.
     The preset holds that model alone, so a request naming another (a client's
     `GET /props?model=X` probe) cannot make it load X on this replica's GPUs.
+    It listens on loopback only, and wants the router's key (Scheduler.replica_env).
     """
-    return [exe, "--host", "0.0.0.0", "--port", str(port), "--models-preset", preset_path,
+    return [exe, "--host", "127.0.0.1", "--port", str(port), "--models-preset", preset_path,
             "--no-models-autoload", "--metrics"]
 
 
@@ -296,7 +297,7 @@ class LlamaCppReplica:
         Returns:
             None once loaded, else the LoadFailure
         """
-        base = f"http://0.0.0.0:{self.port}"
+        base = f"http://127.0.0.1:{self.port}"
         try:
             async with client() as http:
                 resp = await http.post(f"{base}/models/load", json={"model": self.model}, timeout=timeout)
@@ -343,7 +344,7 @@ async def fetch_model_reports(client: ClientFactory, port: int) -> dict[str, dic
         {model_id: status} with the "value" / "failed" / "exit_code" fields the load poll reads
     """
     async with client() as http:
-        resp = await http.get(f"http://0.0.0.0:{port}/models", timeout=5.0)
+        resp = await http.get(f"http://127.0.0.1:{port}/models", timeout=5.0)
         resp.raise_for_status()
         data = resp.json()
         return {m.get("id"): (m.get("status") or {}) for m in data.get("data", [])}

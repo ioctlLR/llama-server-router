@@ -524,16 +524,19 @@ def _busy(slot: dict[str, Any]) -> bool:
 
 
 async def slots_snapshot(
-    client: httpx.AsyncClient, port: int, model: str
+    client: httpx.AsyncClient, base_url: str, port: int, model: str
 ) -> list[dict[str, Any]] | None:
     """
     Reads one replica's slot array, which is keyed by model on this llama.cpp build
 
     The spawned process is llama.cpp's own router, so /slots without a model name
     is a 400 and the reply describes the child that actually holds the weights.
+    It goes through the router's /instance/{port}/ proxy: a replica refuses a
+    request without the router's key, which only the router holds.
 
     Args:
         client: The client used for the probe.
+        base_url: The router's API root.
         port: The replica's port.
         model: The model id whose slots to read.
 
@@ -541,7 +544,7 @@ async def slots_snapshot(
         The slot entries, or None when the endpoint does not answer.
     """
     try:
-        resp = await client.get(f"http://127.0.0.1:{port}/slots", params={"model": model})
+        resp = await client.get(f"{base_url}/instance/{port}/slots", params={"model": model})
     except httpx.HTTPError:
         return None
     if resp.status_code != 200:
@@ -553,11 +556,12 @@ async def slots_snapshot(
     return slots if isinstance(slots, list) and slots else None
 
 
-async def slot_count(port: int, model: str) -> int | None:
+async def slot_count(base_url: str, port: int, model: str) -> int | None:
     """
     Reads how many server slots one replica actually came up with
 
     Args:
+        base_url: The router's API root.
         port: The replica's port.
         model: The model id whose slots to count.
 
@@ -565,7 +569,7 @@ async def slot_count(port: int, model: str) -> int | None:
         The slot count, or None when the replica does not report them.
     """
     async with httpx.AsyncClient(timeout=5.0) as client:
-        slots = await slots_snapshot(client, port, model)
+        slots = await slots_snapshot(client, base_url, port, model)
     return len(slots) if slots is not None else None
 
 
@@ -577,7 +581,8 @@ class SlotMonitor:
     this separates a stalled queue from a replica that only has one slot.
     """
 
-    def __init__(self, port: int | None, model: str, interval: float = 0.1) -> None:
+    def __init__(self, base_url: str, port: int | None, model: str, interval: float = 0.1) -> None:
+        self.base_url = base_url
         self.port = port
         self.model = model
         self.interval = interval
@@ -594,7 +599,7 @@ class SlotMonitor:
             return
         async with httpx.AsyncClient() as client:
             while True:
-                slots = await slots_snapshot(client, self.port, self.model)
+                slots = await slots_snapshot(client, self.base_url, self.port, self.model)
                 if slots is not None:
                     busy = sum(1 for slot in slots if _busy(slot))
                     self.available = True

@@ -49,7 +49,7 @@ async def _run_cancel(router: RouterProcess) -> dict[str, Any]:
     model = model_id(CFG, 0, slots)
     await load_model(base_url, model, float(CFG["Router"]["load_timeout"]))
     port = await replica_port(base_url, model)
-    reported_slots = await slot_count(port, model) if port is not None else None
+    reported_slots = await slot_count(base_url, port, model) if port is not None else None
 
     dropped_at: list[float] = []
 
@@ -74,7 +74,7 @@ async def _run_cancel(router: RouterProcess) -> dict[str, Any]:
             base_url, model, variant_prompt(CFG, PROMPT, 2), int(CANCEL["max_tokens"]), index=2,
         )
 
-    async with SlotMonitor(port, model) as monitor:
+    async with SlotMonitor(base_url, port, model) as monitor:
         dropped_group, second = await asyncio.gather(cancel_then_short(), survivor())
 
     first, third, fourth = dropped_group

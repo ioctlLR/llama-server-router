@@ -282,8 +282,11 @@ def check_invariants(ctx: InprocRouter) -> None:
             assert Path(preset).read_text() == preset_ini(cfg), f"pid {child.pid} runs a preset the config replaced"
         else:
             assert child.cmd == strata_command(cfg, child.port, mask), f"pid {child.pid} {child.cmd}"
-        assert child.env == router.placement.replica_env(model), f"pid {child.pid} env is not its model's now"
+        assert child.env == router.scheduler.replica_env(model), f"pid {child.pid} env is not its model's now"
         assert child.env["CUDA_VISIBLE_DEVICES"] == mask and child.env["HIP_VISIBLE_DEVICES"] == mask
+    # Every child wants the router's key and every call the router makes carries it.
+    for child in ctx.world.children.values():
+        assert not child.app.state.unauthorized, f"pid {child.pid} refused {child.app.state.unauthorized} for want of the key"
 
 
 def check_lease_invariants(ctx: InprocRouter) -> None:

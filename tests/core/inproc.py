@@ -268,12 +268,13 @@ class FakeWorld:
         if _flag(cmd, "--engine") == "strata":
             kind = "strata"
             model = Path(_flag(cmd, "--config") or "").stem
-            app = create_app(None)
+            app = create_app(None, api_key=env.get("STRATA_API_KEY"))
             app.state.presets = {model: {"c": 1024, "model": f"/models/{model}.gguf", "fail": None}}
             app.state.loaded.add(model)
         else:
             kind = "llama"
-            app = create_app(_flag(cmd, "--models-preset"), autoload="--no-models-autoload" not in cmd)
+            app = create_app(_flag(cmd, "--models-preset"), autoload="--no-models-autoload" not in cmd,
+                             api_key=env.get("LLAMA_API_KEY"))
         app.state.load_gates = self.load_gates
         app.state.chat_gates = self.chat_gates
         # The world's injected failures first, then the preset's own fake-fail (what a config edit sets).

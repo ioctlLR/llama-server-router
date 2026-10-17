@@ -149,6 +149,10 @@ class LLMRouter:
         """True while any replica is tracked (whatever the lifecycle status)."""
         return bool(self.scheduler.state.replicas)
 
+    def replica_auth(self) -> dict[str, str]:
+        """The header that reaches a replica: the engines' key, which only the router holds."""
+        return {"Authorization": f"Bearer {self.scheduler.api_key}"}
+
     def model_ports(self, model_id: str) -> list[int]:
         """The sorted live ports currently serving model_id."""
         return self.scheduler.state.model_ports(model_id)

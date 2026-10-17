@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import signal
 import tempfile
 import time
@@ -54,7 +55,7 @@ from typing import Any, NotRequired, TypedDict
 
 import httpx
 
-from config import ConfigDiff, LlamaCppEngine, LoadedConfig, ModelCfg, diff_configs
+from config import API_KEY_VARS, ConfigDiff, LlamaCppEngine, LoadedConfig, ModelCfg, diff_configs
 from leases import LIVE, Lease, LeaseState, LeaseTable, RevokedBy
 from pathlib import Path
 
@@ -149,6 +150,9 @@ class Envelope(TypedDict):
 # Streaming futures resolve with a queue of chunks then a None sentinel, non-streaming with a Response.
 StreamQueue = asyncio.Queue[bytes | Exception | None]
 ForwardResult = httpx.Response | StreamQueue
+
+# A client's credentials for the router, never forwarded: the engines take the router's key only.
+CLIENT_AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
 HistorySink = Callable[[str, float, float, int, int, int], Awaitable[None]]
 RecordLoadSink = Callable[[dict[str, Any]], Awaitable[None]]
 CacheBytesProvider = Callable[[str], tuple[int, int]]
@@ -267,14 +271,25 @@ class Scheduler:
         self.leases = LeaseTable() # P2.7: in memory only
         self._lease_poke = asyncio.Event() # wakes the sweeper (a release, a stop, a test moving the clock)
         self._reload_holds: frozenset[str] = frozenset() # models a reload brings back: the lease queue waits for them
+        # The engines' API key, drawn per start and never written anywhere: every replica is spawned
+        # wanting it (replica_env) and only this scheduler's clients send it, so nothing else on the
+        # host can reach a replica past the route table, the leases and the queue.
+        self.api_key = secrets.token_urlsafe(32)
 
     # Plumbing
 
     def client(self, **kwargs: Any) -> httpx.AsyncClient:
-        """An httpx client over the configured transport (the test seam)."""
+        """An httpx client over the configured transport (the test seam), sending the engines' key."""
         if self._transport is not None:
             kwargs.setdefault("transport", self._transport)
+        kwargs.setdefault("headers", {"Authorization": f"Bearer {self.api_key}"})
         return httpx.AsyncClient(**kwargs)
+
+    def replica_env(self, model_id: str) -> dict[str, str]:
+        """A replica's environment: its placement's (masked to its GPUs) plus the engines' key."""
+        env = self.placement.replica_env(model_id)
+        env.update({var: self.api_key for var in API_KEY_VARS})
+        return env
 
     def _model_cfg(self, model_id: str) -> ModelCfg:
         return self.config.models[model_id]
@@ -481,7 +496,7 @@ class Scheduler:
         print(f"[ROUTER] starting instance for {model_id} at port {port}...", flush=True)
         cfg = self._model_cfg(model_id)
         gpus = self.placement.gpus_of(model_id)
-        env = self.placement.replica_env(model_id)
+        env = self.replica_env(model_id)
         if cfg.is_strata:
             cmd = strata_command(cfg, port, Placement.cuda_mask(gpus))
             mode = StrataReplica.signal_mode
@@ -504,7 +519,7 @@ class Scheduler:
         async def healthy() -> bool | None:
             try:
                 async with self.client() as http:
-                    resp = await http.get(f"http://0.0.0.0:{port}/health", timeout=2.0)
+                    resp = await http.get(f"http://127.0.0.1:{port}/health", timeout=2.0)
                 return True if resp.status_code == 200 and resp.json().get("status") == "ok" else None
             except (httpx.HTTPError, ValueError):
                 return None
@@ -1694,8 +1709,10 @@ class Scheduler:
         req = entry.request
         body = req.get("body")
         content = body if isinstance(body, (bytes, str)) else json.dumps(body) if body else None
-        return (req.get("method", "POST").upper(), f"http://0.0.0.0:{entry.port}{req.get('path', '/v1/chat/completions')}",
-                content, req.get("headers", {}))
+        # The client's own key, if it sent one, is not the engines': the client's default header carries that.
+        headers = {k: v for k, v in req.get("headers", {}).items() if k.lower() not in CLIENT_AUTH_HEADERS}
+        return (req.get("method", "POST").upper(), f"http://127.0.0.1:{entry.port}{req.get('path', '/v1/chat/completions')}",
+                content, headers)
 
     async def _forward(self, entry: Pending) -> None:
         """

@@ -109,7 +109,7 @@ def test_vulkan_map_must_cover_its_models(tmp_path: Path) -> None:
 
 
 def test_commands(tmp_path: Path) -> None:
-    assert llama_command("/bin/ls", 30000, "/p.ini") == ["/bin/ls", "--host", "0.0.0.0", "--port", "30000",
+    assert llama_command("/bin/ls", 30000, "/p.ini") == ["/bin/ls", "--host", "127.0.0.1", "--port", "30000",
                                                         "--models-preset", "/p.ini",
                                                         "--no-models-autoload", "--metrics"]
     cfg = config(tmp_path, S={"engine": "strata"})

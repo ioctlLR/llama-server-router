@@ -55,7 +55,7 @@ async def _run_stage(router: RouterProcess, users: int, slots: int) -> dict[str,
     model = model_id(CFG, 0, slots)
     await load_model(base_url, model, float(CFG["Router"]["load_timeout"]))
     port = await replica_port(base_url, model)
-    reported_slots = await slot_count(port, model) if port is not None else None
+    reported_slots = await slot_count(base_url, port, model) if port is not None else None
 
     max_tokens = int(CONCURRENCY["max_tokens"])
     baseline = await stream_chat(
@@ -68,7 +68,7 @@ async def _run_stage(router: RouterProcess, users: int, slots: int) -> dict[str,
             base_url, model, variant_prompt(CFG, PROMPT, index), max_tokens, index=index
         )
 
-    async with SlotMonitor(port, model) as monitor:
+    async with SlotMonitor(base_url, port, model) as monitor:
         records = list(await asyncio.gather(*[user(i) for i in range(users)]))
 
     return {

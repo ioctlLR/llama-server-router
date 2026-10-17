@@ -18,6 +18,8 @@ Shapes follow what src/router.py reads, verified against it:
 - GET /props         -> llama.cpp props; ?model=X answers for X
                         (default_generation_settings.n_ctx), 400 if X is not loaded
 - GET /metrics       -> Prometheus text
+- with an API key (LLAMA_API_KEY, as llama-server reads it) every route but
+  /health answers 401 without `Authorization: Bearer <key>` or `X-Api-Key`
 
 Failure and timing injection, for the router's load-failure and cancel paths:
 - a `fake-fail = <message>` key in a model's preset section makes /models/load
@@ -39,6 +41,7 @@ import argparse
 import asyncio
 import configparser
 import json
+import os
 import sys
 import uuid
 from typing import Any
@@ -77,7 +80,7 @@ def parse_preset(path: str | None) -> dict[str, dict[str, Any]]:
     return models
 
 
-def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
+def create_app(preset_path: str | None, autoload: bool = True, api_key: str | None = None) -> FastAPI:
     """
     Builds the FastAPI app for one fake llama-server instance
 
@@ -85,6 +88,7 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
         preset_path (str | None): INI naming the models this instance serves
         autoload (bool)         : False under --no-models-autoload; True makes a
                                   GET /props?model=X load X, as llama.cpp does
+        api_key (str | None)    : the key every route but /health wants (None: open)
 
     Returns:
         FastAPI: the app, with model load state kept on app.state
@@ -104,6 +108,17 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
     app.state.chat_gates: dict[str, asyncio.Event] = {}
     app.state.on_parked = lambda gate, model: None # told ("load" | "chat", model) when work waits on a gate
     app.state.log = lambda line: print(line, file=sys.stderr, flush=True)
+    app.state.unauthorized: list[str] = [] # paths refused for want of the key
+
+    @app.middleware("http")
+    async def require_key(request: Request, call_next):
+        if api_key and request.url.path not in ("/health", "/v1/health"):
+            given = request.headers.get("authorization", "").removeprefix("Bearer ") or request.headers.get("x-api-key")
+            if given != api_key:
+                app.state.unauthorized.append(request.url.path)
+                return JSONResponse(status_code=401, content={"error": {"message": "Invalid API Key",
+                                                                        "type": "authentication_error"}})
+        return await call_next(request)
 
     def status_row(mid: str) -> dict[str, Any]:
         if mid in app.state.failed:
@@ -240,7 +255,7 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
                              "message": {"role": "assistant", "content": content}}],
                 "usage": usage, "timings": timings,
                 # what the router forwarded, for tests of the fields it fills in
-                "fake_received": {"reasoning_effort": body.get("reasoning_effort")}}
+                "fake_received": {"reasoning_effort": body.get("reasoning_effort"), "id_slot": "id_slot" in body}}
 
     @app.get("/props")
     async def props(model: str | None = None):
@@ -297,7 +312,8 @@ def main() -> None:
         return
     if args.port is None:
         parser.error("--port is required")
-    uvicorn.run(create_app(args.models_preset, autoload=not args.no_models_autoload),
+    uvicorn.run(create_app(args.models_preset, autoload=not args.no_models_autoload,
+                           api_key=os.environ.get("LLAMA_API_KEY")),
                 host=args.host, port=args.port,
                 log_level="warning")
 

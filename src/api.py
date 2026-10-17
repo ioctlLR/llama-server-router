@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse, Response, HTMLRes
 from fastapi.staticfiles import StaticFiles
 from config import ConfigError, RestartRequired
 from router import LLMRouter, Envelope, HistoryRow, ReloadResult
-from scheduler import ModelLeased, RouterStopping, UnknownModel
+from scheduler import CLIENT_AUTH_HEADERS, ModelLeased, RouterStopping, UnknownModel
 import leases
 from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
@@ -604,7 +604,9 @@ async def instance_proxy(port: int, path: str, request: Request):
     url = f"http://127.0.0.1:{port}/{path}"
     if request.url.query:
         url += f"?{request.url.query}"
-    fwd_headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    fwd_headers = {k: v for k, v in request.headers.items()
+                   if k.lower() not in ("host", "content-length", *CLIENT_AUTH_HEADERS)}
+    fwd_headers.update(r.replica_auth()) # added here, so the embedded UI never asks for a key
     body = await request.body()
 
     client = httpx.AsyncClient(timeout=None)
@@ -1025,10 +1027,17 @@ async def proxy(full_path: str, request: Request):
     envelope["model"] = requested_model
     envelope["is_streaming"] = bool(parsed.get("stream", False))
 
+    # A client-chosen slot on a shared replica evicts another client's KV; llama.cpp's own
+    # longest-prefix slot pick already finds a conversation's slot.
+    body_out = parsed_body
+    if "id_slot" in parsed:
+        body_out = {k: v for k, v in parsed.items() if k != "id_slot"}
     # the model's default effort, unless the request names its own (read per request: a reload applies it)
-    filled = request_defaults.fill_reasoning_effort(path, parsed_body, r.models_config.get(requested_model))
+    filled = request_defaults.fill_reasoning_effort(path, body_out, r.models_config.get(requested_model))
     if filled is not None:
-        envelope["body"] = json.dumps(filled).encode()
+        body_out = filled
+    if body_out is not parsed_body:
+        envelope["body"] = json.dumps(body_out).encode()
         # the client's Content-Length sized the old body; httpx sizes the new one
         envelope["headers"] = {k: v for k, v in envelope["headers"].items() if k.lower() != "content-length"}
 

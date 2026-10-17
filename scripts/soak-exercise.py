@@ -7,6 +7,11 @@ on real weights:
 
   swaps     every model in turn and back to the first; one model resident at a
             time, and the router's only engine children are that model's replicas
+  key       only the router can reach a replica: every socket of its process
+            tree (llama-server's workers included) listens on loopback, and
+            each engine refuses a request without the router's key while
+            /health stays open and /instance/{port}/ still answers (one
+            llama.cpp model, one Strata model)
   drop      a client that disconnects mid-stream frees the GPU and the
             llama.cpp slot
   unload    an unload completes while /instance/{port}/ UI traffic polls (the
@@ -88,6 +93,39 @@ def router_pid(port: int) -> int:
     return int(m.group(1))
 
 
+def process_tree(root: int) -> set[int]:
+    """root and every descendant"""
+    out = subprocess.run(["ps", "-eo", "pid,ppid"], capture_output=True, text=True).stdout
+    children: dict[int, list[int]] = {}
+    for line in out.splitlines()[1:]:
+        pid, ppid = (int(x) for x in line.split())
+        children.setdefault(ppid, []).append(pid)
+    tree, todo = set(), [root]
+    while todo:
+        pid = todo.pop()
+        tree.add(pid)
+        todo += children.get(pid, [])
+    return tree
+
+
+def listening() -> list[tuple[str, int, int]]:
+    """(address, port, pid) for every listening TCP socket on the box"""
+    out = subprocess.run(["ss", "-ltnpH"], capture_output=True, text=True).stdout
+    rows = []
+    for line in out.splitlines():
+        addr, _, port = line.split()[3].rpartition(":")
+        rows += [(addr, int(port), int(pid)) for pid in re.findall(r"pid=(\d+)", line)]
+    return rows
+
+
+def proc_args(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
+
+
 class Exercise:
     def __init__(self, args: argparse.Namespace, client: httpx.AsyncClient, run: Run) -> None:
         self.a = args
@@ -128,6 +166,38 @@ class Exercise:
             children = self.router_children()
             self.run.check(f"only {m}'s replicas run while it is loaded", len(children) == len(self.ports_of(s, m)),
                            f"{len(children)} engine children, ports={self.ports_of(s, m)}")
+
+    async def key(self, model: str) -> None:
+        say(f"== only the router reaches {model} ==")
+        code, _, text = await self.chat(model)
+        ports = self.ports_of(await self.status(), model)
+        if code != 200 or not ports:
+            self.run.check(f"{model} key setup", False, f"load {code}, ports={ports}, text={text!r}")
+            return
+        port = ports[0]
+        leader = next((pid for _, p, pid in listening() if p == port), None)
+        if leader is None:
+            self.run.check(f"{model} key setup", False, f"nothing listens on {port}")
+            return
+        tree = process_tree(leader)
+        sockets = [(a, p, pid) for a, p, pid in listening() if pid in tree]
+        exposed = [(a, p) for a, p, _ in sockets if a not in ("127.0.0.1", "[::1]")]
+        self.run.check(f"{model} listens on loopback only", sockets and not exposed,
+                       f"sockets={sorted({(a, p) for a, p, _ in sockets})}")
+        # The HTTP servers in the tree: llama-server's supervisor and workers, or Strata's server.py.
+        http_ports = sorted({p for _, p, pid in sockets
+                             if ENGINE_PROCS.search(proc_args(pid)) and "Strata/engine/strata" not in proc_args(pid)})
+        refused = {}
+        async with httpx.AsyncClient(timeout=10) as bare:
+            for p in http_ports:
+                refused[p] = (await bare.get(f"http://127.0.0.1:{p}/props", params={"model": model})).status_code
+            health = (await bare.get(f"http://127.0.0.1:{port}/health")).status_code
+        self.run.check(f"{model} refuses a request without the router's key",
+                       refused and all(c == 401 for c in refused.values()), f"/props without a key: {refused}")
+        self.run.check(f"{model} /health stays open", health == 200, f"{health}")
+        proxied = await self.c.get(f"{self.base}/instance/{port}/props", params={"model": model})
+        self.run.check(f"{model} answers through /instance/{port}/", proxied.status_code == 200,
+                       f"{proxied.status_code}")
 
     async def drop(self, model: str) -> None:
         say("== client drops mid-stream ==")
@@ -243,6 +313,10 @@ async def main(a: argparse.Namespace) -> int:
                   f"children={ex.router_children()}")
         if "swaps" in a.steps:
             await ex.swaps(models)
+        if "key" in a.steps:
+            await ex.key(a.llama)
+            if a.strata:
+                await ex.key(a.strata)
         if "drop" in a.steps:
             await ex.drop(a.llama)
         if "unload" in a.steps:
@@ -269,7 +343,7 @@ if __name__ == "__main__":
     p.add_argument("--card", default="card1", help="DRM card of the GPU the models pin")
     p.add_argument("--llama", required=True, help="a llama.cpp model (drop, unload, crash)")
     p.add_argument("--strata", help="a Strata model to crash; omitted, that step is skipped")
-    p.add_argument("--steps", default="swaps,drop,unload,crash")
+    p.add_argument("--steps", default="swaps,key,drop,unload,crash")
     p.add_argument("--log", help="the router's captured output, to check worker stderr reaches it")
     p.add_argument("--stop", action="store_true", help="finish by SIGTERMing the router")
     sys.exit(asyncio.run(main(p.parse_args())))

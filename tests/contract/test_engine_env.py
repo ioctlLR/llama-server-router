@@ -115,6 +115,7 @@ def test_the_router_mask_wins_over_its_own_environment(tmp_path: Path, monkeypat
         pytest.param({"HIP_VISIBLE_DEVICES": "1"}, None, True, id="hip-mask-refused"),
         pytest.param({"GGML_VK_VISIBLE_DEVICES": "1"}, [0], True, id="vk-mask-refused-with-vulkan"),
         pytest.param({"GGML_VK_VISIBLE_DEVICES": "1"}, None, False, id="vk-mask-accepted-without-vulkan"),
+        pytest.param({"LLAMA_API_KEY": "k"}, None, True, id="engine-key-refused"),
     ],
 )
 def test_a_mask_key_in_engine_env_is_refused_at_load(

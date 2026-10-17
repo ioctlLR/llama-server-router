@@ -124,6 +124,9 @@ class StrataEngine(_Strict):
 # Set on every replica from its model's gpus (replicas.Placement.replica_env), so an engine's env
 # may not carry them: the router's mask always wins, and a silent override would hide the conflict.
 MASK_KEYS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
+# The engines' API key, set on every replica from the key the router draws at start
+# (Scheduler.replica_env): only the router may talk to a replica, so env may not carry them either.
+API_KEY_VARS = ("LLAMA_API_KEY", "STRATA_API_KEY")
 
 
 Engine = Annotated[LlamaCppEngine | StrataEngine, Field(discriminator="type")]
@@ -843,6 +846,9 @@ def load_config(router_path: str, models_dir: str | None = None) -> LoadedConfig
             if key in engine.mask_keys():
                 errors.append(f"  engines.{name}.env.{key}: the router sets this per replica from the model's gpus"
                               f"{' and the engine vulkan_devices' if key.startswith('GGML_VK') else ''}; remove it")
+            elif key in API_KEY_VARS:
+                errors.append(f"  engines.{name}.env.{key}: the router sets the engines' API key itself, "
+                              f"so only it can reach a replica; remove it")
     if errors:
         raise ConfigError("\n".join([f"{router_path}: invalid config", *errors]))
 
