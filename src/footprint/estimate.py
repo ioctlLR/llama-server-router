@@ -106,7 +106,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping, NamedTuple
 
 from config import LoadedConfig, ModelCfg
 from footprint.gguf_meta import GGUFMeta, read_gguf_meta
@@ -297,125 +297,38 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
     notes: list[str] = []
 
     # -- weights: tensor bytes, by block and kind
-    nextn = meta.nextn_predict_layers
-    n_layer = meta.n_layer if meta.n_layer is not None else len(meta.layer_kinds)
-    mtp_start = n_layer - nextn # the first MTP block (n_layer when there is none)
-    draft_mtp = "draft-mtp" in [t.strip() for t in (facts.spec_type or "").split(",")]
-    dense_vram = dense_host = experts_vram = experts_host = mtp_vram = 0.0
-    for name, size in meta.tensor_bytes.items():
-        if name in _EMBD:
-            dense_host += size
-        elif (block := _block_index(name)) is not None and block >= mtp_start:
-            if draft_mtp:  # the MTP blocks load only as the draft context
-                mtp_vram += size
-        elif "_exps" in name:
-            if facts.cpu_moe or (facts.n_cpu_moe and block is not None and block < facts.n_cpu_moe):
-                experts_host += size
-            else:
-                experts_vram += size
-        else:
-            dense_vram += size
-    tied = _tied_output_bytes(meta)
-    dense_vram += tied
-    draft_meta: GGUFMeta | None = None
-    mtp_host = 0.0
-    if facts.model_draft:
-        draft_meta = read(facts.model_draft)
-        for name, size in draft_meta.tensor_bytes.items():
-            if name in _EMBD:
-                mtp_host += size
-            else:
-                mtp_vram += size
-        mtp_vram += _tied_output_bytes(draft_meta)
+    mtp_start, n_layer, draft_mtp = _mtp_span(meta, facts.spec_type)
+    dense_vram, dense_host, experts_vram, experts_host, mtp_vram, tied = _main_weights(cfg, meta, mtp_start, draft_mtp)
+    draft_meta, draft_vram, mtp_host = _draft_weights(cfg, read)
+    mtp_vram += draft_vram
 
     # -- mmproj
     mmproj_tier: Tier = "host" if (facts.mmproj_offload is False or facts.no_mmproj_offload) else "vram"
     mmproj_bytes = sum(read(facts.mmproj).tensor_bytes.values()) if facts.mmproj else 0
 
     # -- cells: the context over the slots
-    np = AUTO_PARALLEL if facts.auto_slots else (facts.parallel or 1)
-    unified = facts.unified
-    if facts.ctx_size and facts.ctx_size > 0:
-        n_ctx = facts.ctx_size
-    elif facts.kv_unified_per_slot:
-        n_ctx = np * facts.kv_unified_per_slot
-    elif meta.context_length:
-        n_ctx = meta.context_length
-    else:
-        raise ValueError(f"{cfg.id}: no context size (c unset, no kv-unified-per-slot, no training context in the file)")
-    n_ctx = pad(n_ctx)
-    if unified:
-        stream = cells = n_ctx
-        streams = 1
-    else:
-        stream = pad(n_ctx // np)
-        streams = np
-        cells = stream * np
-    n_batch = min(n_ctx, facts.batch_size or DEFAULT_N_BATCH)
-    n_ubatch = min(n_batch, facts.ubatch_size or DEFAULT_N_UBATCH)
+    n_ctx, np, unified, stream, streams, cells, n_batch, n_ubatch = _cells(cfg, meta)
 
     # -- the main model's layers, by attention kind (blocks outside the MTP ones)
-    full_layers: list[int] = []
-    swa_layers: list[int] = []
-    rec_layers: list[int] = []
-    window = meta.sliding_window
-    pattern = meta.sliding_window_pattern
-    if window and pattern is None:
-        pattern = SWA_ARCH_PATTERN.get(meta.architecture or "")
-    for i in range(mtp_start):
-        kind = meta.layer_kinds[i] if i < len(meta.layer_kinds) else "attention"
-        if kind == "recurrent":
-            rec_layers.append(i)
-        elif window and _is_swa(i, pattern):
-            swa_layers.append(i)
-        else:
-            full_layers.append(i)
-    if window and pattern is None:
-        notes.append("a sliding window is set but neither the file nor SWA_ARCH_PATTERN gives its layer pattern, "
-                     "so its layers count as full attention (an overestimate)")
+    full_layers, swa_layers, rec_layers, window, layer_note = _main_layer_kinds(meta, mtp_start)
+    if layer_note:
+        notes.append(layer_note)
 
     # -- KV
     k = cache_type_bytes(facts.ctk)
     v = cache_type_bytes(facts.ctv)
-    kv_full = sum(_layer_kv_bytes(meta, i, k, v) for i in full_layers) * cells / MiB
-    swa_cells = 0
-    kv_swa = 0.0
-    if swa_layers:
-        if facts.swa_full:
-            swa_cells = cells
-        else:
-            cap = pad(min(stream, window * (np if unified else 1) + n_ubatch))
-            swa_cells = streams * cap
-        kv_swa = sum(_layer_kv_bytes(meta, i, k, v) for i in swa_layers) * swa_cells / MiB
-    state_bytes = None
-    kv_rec: float | None = 0.0
-    if rec_layers:
-        state_bytes = _ssm_state_bytes(meta)
-        if state_bytes is None:
-            notes.append("recurrent layers but no ssm sizes in the header, so kv_recurrent is not estimated")
-        else:
-            kv_rec = len(rec_layers) * np * state_bytes / MiB
+    kv_full = _kv_full(meta, full_layers, cells, k, v)
+    kv_swa, swa_cells = _kv_swa(meta, swa_layers, stream, streams, cells, n_ubatch, np, unified, window, facts.swa_full, k, v)
+    kv_rec, state_bytes, rec_note = _kv_recurrent(meta, rec_layers, np)
+    if rec_note:
+        notes.append(rec_note)
 
     # -- the draft context's KV: the MTP blocks' attention, or a draft model's layers
     kd = cache_type_bytes(facts.ctkd)
     vd = cache_type_bytes(facts.ctvd)
-    draft_layers: list[int] = []
-    kv_draft = 0.0
-    if draft_meta is not None:
-        draft_layers = [i for i, kind in enumerate(draft_meta.layer_kinds) if kind == "attention"]
-        kv_draft = sum(_layer_kv_bytes(draft_meta, i, kd, vd) for i in draft_layers) * cells / MiB
-        draft_rec = [i for i, kind in enumerate(draft_meta.layer_kinds) if kind == "recurrent"]
-        if draft_rec:
-            d_state = _ssm_state_bytes(draft_meta)
-            if d_state is None:
-                notes.append("the draft model has recurrent layers without ssm sizes, so its state is not counted in kv_draft")
-            else:
-                kv_draft += len(draft_rec) * np * d_state / MiB
-    elif draft_mtp:
-        # a block the kinds do not cover counts as attention, as in the main loop (an MTP block is full attention)
-        draft_layers = [i for i in range(mtp_start, n_layer)
-                        if (meta.layer_kinds[i] if i < len(meta.layer_kinds) else "attention") == "attention"]
-        kv_draft = sum(_layer_kv_bytes(meta, i, kd, vd) for i in draft_layers) * cells / MiB
+    kv_draft, draft_layers, draft_note = _kv_draft(meta, draft_meta, draft_mtp, mtp_start, n_layer, cells, np, kd, vd)
+    if draft_note:
+        notes.append(draft_note)
 
     # -- compute
     if meta.n_tokens is None:
@@ -471,6 +384,172 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
         Term("misc", "vram", None, "the runtime context and allocator slack: measured, not derived", "measured", {}),
     )
     return Estimate(model=cfg.id, engine="llama.cpp", terms=terms, notes=tuple(notes))
+
+
+def _mtp_span(meta: GGUFMeta, spec_type: str | None) -> tuple[int, int, bool]:
+    """The MTP blocks' span: (the first MTP block (n_layer when there is none), n_layer, spec-type names draft-mtp)."""
+    nextn = meta.nextn_predict_layers
+    n_layer = meta.n_layer if meta.n_layer is not None else len(meta.layer_kinds)
+    return n_layer - nextn, n_layer, "draft-mtp" in [t.strip() for t in (spec_type or "").split(",")]
+
+
+class Weights(NamedTuple):
+    """The main model's tensor bytes, by term and tier."""
+    dense_vram: float # tied_output included
+    dense_host: float # token_embd (and a per_layer_token_embd)
+    experts_vram: float
+    experts_host: float # the blocks < n-cpu-moe, every block under cpu-moe
+    mtp_vram: float # the MTP blocks, under draft-mtp
+    tied_output: int # token_embd's bytes again when the file has no output.weight
+
+
+def _main_weights(cfg: ModelCfg, meta: GGUFMeta, mtp_start: int, draft_mtp: bool) -> Weights:
+    """The main model's tensor bytes, by term (Weights)."""
+    facts = cfg.facts
+    dense_vram = dense_host = experts_vram = experts_host = mtp_vram = 0.0
+    for name, size in meta.tensor_bytes.items():
+        if name in _EMBD:
+            dense_host += size
+        elif (block := _block_index(name)) is not None and block >= mtp_start:
+            if draft_mtp:  # the MTP blocks load only as the draft context
+                mtp_vram += size
+        elif "_exps" in name:
+            if facts.cpu_moe or (facts.n_cpu_moe and block is not None and block < facts.n_cpu_moe):
+                experts_host += size
+            else:
+                experts_vram += size
+        else:
+            dense_vram += size
+    tied = _tied_output_bytes(meta)
+    return Weights(dense_vram + tied, dense_host, experts_vram, experts_host, mtp_vram, tied)
+
+
+def _draft_weights(cfg: ModelCfg, read: Reader) -> tuple[GGUFMeta | None, float, float]:
+    """The draft model's tensor bytes: (its meta for the KV, the vram bytes, the host token embeddings); (None, 0.0, 0.0) without one."""
+    if not cfg.facts.model_draft:
+        return None, 0.0, 0.0
+    draft_meta = read(cfg.facts.model_draft)
+    mtp_host = 0.0
+    mtp_vram = 0.0
+    for name, size in draft_meta.tensor_bytes.items():
+        if name in _EMBD:
+            mtp_host += size
+        else:
+            mtp_vram += size
+    return draft_meta, mtp_vram + _tied_output_bytes(draft_meta), mtp_host
+
+
+class Cells(NamedTuple):
+    """The KV cells llama.cpp allocates per layer, and the batch sizes (src/llama-context.cpp:332-392)."""
+    n_ctx: int # pad256 of the context
+    np: int # the slots (n_seq_max)
+    unified: bool
+    stream: int # cells per stream
+    streams: int # 1 unified, else np
+    cells: int # stream x streams
+    n_batch: int
+    n_ubatch: int
+
+
+def _cells(cfg: ModelCfg, meta: GGUFMeta) -> Cells:
+    """The context over the slots (Cells); ValueError without a context size."""
+    facts = cfg.facts
+    np = AUTO_PARALLEL if facts.auto_slots else (facts.parallel or 1)
+    unified = facts.unified
+    if facts.ctx_size and facts.ctx_size > 0:
+        n_ctx = facts.ctx_size
+    elif facts.kv_unified_per_slot:
+        n_ctx = np * facts.kv_unified_per_slot
+    elif meta.context_length:
+        n_ctx = meta.context_length
+    else:
+        raise ValueError(f"{cfg.id}: no context size (c unset, no kv-unified-per-slot, no training context in the file)")
+    n_ctx = pad(n_ctx)
+    if unified:
+        stream = cells = n_ctx
+        streams = 1
+    else:
+        stream = pad(n_ctx // np)
+        streams = np
+        cells = stream * np
+    n_batch = min(n_ctx, facts.batch_size or DEFAULT_N_BATCH)
+    n_ubatch = min(n_batch, facts.ubatch_size or DEFAULT_N_UBATCH)
+    return Cells(n_ctx, np, unified, stream, streams, cells, n_batch, n_ubatch)
+
+
+def _main_layer_kinds(meta: GGUFMeta, mtp_start: int) -> tuple[list[int], list[int], list[int], int | None, str | None]:
+    """The main model's layers, by attention kind (blocks outside the MTP ones): full, swa, recurrent, the window, and a note when its pattern is unknown."""
+    full_layers: list[int] = []
+    swa_layers: list[int] = []
+    rec_layers: list[int] = []
+    window = meta.sliding_window
+    pattern = meta.sliding_window_pattern
+    if window and pattern is None:
+        pattern = SWA_ARCH_PATTERN.get(meta.architecture or "")
+    for i in range(mtp_start):
+        kind = meta.layer_kinds[i] if i < len(meta.layer_kinds) else "attention"
+        if kind == "recurrent":
+            rec_layers.append(i)
+        elif window and _is_swa(i, pattern):
+            swa_layers.append(i)
+        else:
+            full_layers.append(i)
+    note = None
+    if window and pattern is None:
+        note = ("a sliding window is set but neither the file nor SWA_ARCH_PATTERN gives its layer pattern, "
+                "so its layers count as full attention (an overestimate)")
+    return full_layers, swa_layers, rec_layers, window, note
+
+
+def _kv_full(meta: GGUFMeta, layers: list[int], cells: int, k: float, v: float) -> float:
+    """The full-attention layers' KV MiB: per-layer KV bytes x the cells."""
+    return sum(_layer_kv_bytes(meta, i, k, v) for i in layers) * cells / MiB
+
+
+def _kv_swa(meta: GGUFMeta, layers: list[int], stream: int, streams: int, cells: int, n_ubatch: int,
+            np: int, unified: bool, window: int | None, swa_full: bool, k: float, v: float) -> tuple[float, int]:
+    """The sliding-window layers' KV MiB and the cells it takes ((0.0, 0) without layers)."""
+    if not layers:
+        return 0.0, 0
+    if swa_full:
+        swa_cells = cells
+    else:
+        cap = pad(min(stream, window * (np if unified else 1) + n_ubatch))
+        swa_cells = streams * cap
+    return sum(_layer_kv_bytes(meta, i, k, v) for i in layers) * swa_cells / MiB, swa_cells
+
+
+def _kv_recurrent(meta: GGUFMeta, layers: list[int], np: int) -> tuple[float | None, int | None, str | None]:
+    """The recurrent layers' state KV MiB (0.0 without layers), its per-slot state bytes, and the note when the ssm sizes are missing."""
+    if not layers:
+        return 0.0, None, None
+    state_bytes = _ssm_state_bytes(meta)
+    if state_bytes is None:
+        return None, None, "recurrent layers but no ssm sizes in the header, so kv_recurrent is not estimated"
+    return len(layers) * np * state_bytes / MiB, state_bytes, None
+
+
+def _kv_draft(meta: GGUFMeta, draft_meta: GGUFMeta | None, draft_mtp: bool, mtp_start: int, n_layer: int,
+              cells: int, np: int, kd: float, vd: float) -> tuple[float, list[int], str | None]:
+    """The draft context's KV MiB (a draft model's layers, or the MTP blocks' attention), its layers, and a note when the draft's ssm sizes are missing."""
+    if draft_meta is not None:
+        layers = [i for i, kind in enumerate(draft_meta.layer_kinds) if kind == "attention"]
+        kv = sum(_layer_kv_bytes(draft_meta, i, kd, vd) for i in layers) * cells / MiB
+        note = None
+        rec = [i for i, kind in enumerate(draft_meta.layer_kinds) if kind == "recurrent"]
+        if rec:
+            state = _ssm_state_bytes(draft_meta)
+            if state is None:
+                note = "the draft model has recurrent layers without ssm sizes, so its state is not counted in kv_draft"
+            else:
+                kv += len(rec) * np * state / MiB
+        return kv, layers, note
+    if not draft_mtp:
+        return 0.0, [], None
+    # a block the kinds do not cover counts as attention, as in the main loop (an MTP block is full attention)
+    layers = [i for i in range(mtp_start, n_layer)
+              if (meta.layer_kinds[i] if i < len(meta.layer_kinds) else "attention") == "attention"]
+    return sum(_layer_kv_bytes(meta, i, kd, vd) for i in layers) * cells / MiB, layers, None
 
 
 def _tied_output_bytes(meta: GGUFMeta) -> int:
