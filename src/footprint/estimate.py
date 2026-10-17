@@ -63,7 +63,39 @@ derived (misc). ``Estimate.total(tier)`` sums the known terms only;
 Bytes per cache element: f32 4, f16 2, bf16 2, q8_0 34/32, q4_0 18/32,
 q4_1 20/32, q5_0 22/32, q5_1 24/32, iq4_nl 18/32.
 
-**Strata**: see ``_estimate_strata``.
+**Strata** (its own engine, not llama.cpp's allocator): the fixed terms plus
+the residual its reserve implies (phased-plan, P3 scope), from the engine
+JSON's args and its ``--native`` GGUF (a model with none is a ValueError).
+``parallel`` is the JSON's (default 1), the cells ``--max-context``.
+
+- ``dense_weights``: ``vram``, every dense tensor but the n-gram table,
+  ``token_embd`` included (where Strata keeps it is not read here: noted).
+- ``ngram_table``: ``mapped``, ``per_layer_token_embd.weight`` (``--ple-gguf``):
+  never VRAM.
+- ``experts``: ``vram`` is engine-reported (``mib`` None, source
+  ``engine (P3-5)``) whenever ``--expert-cache`` is on: ``auto`` takes what is
+  free once the weights and KV are in, less ``--vram-reserve-mib`` (default
+  700), the prompt path's buffers and the draft head
+  (``src/program/generate.cpp:4337-4347``), so it is the residual
+  ``Estimate.expert_residual_mib(free)`` gives, and ``vram_reserve_mib`` is set;
+  a slot count N is N blobs of a size the engine knows. Off (the default):
+  0. The table itself (the ``*_exps`` tensors) is ``mapped`` (read from the
+  files), or ``host`` with ``mib`` None under ``--resident-experts`` (the
+  experts the VRAM cache does not hold, copied into RAM); its size is in
+  ``inputs["expert_table_mib"]``.
+- ``mtp``: ``vram``, engine-reported (None) with ``--mtp`` (the sizing line's
+  ``+N MiB for the draft head``), 0 without.
+- ``kv_full``: the full-attention layers' ``n_head_kv x (key_length +
+  value_length) x bytes(--kv) x max_context x parallel``; ``--kv`` fp16 2,
+  int8 1 + 2/64 (an fp16 scale per 64 values: Strata's 1,056 B per cell for
+  2 x 512 values), q4_0 (or q4) 18/32, k8v4 int8 K + q4_0 V
+  (``generate.cpp:668-673``). Whether compressed attention
+  (``attention.compress_ratios``) and the indexer shrink it is Strata's and not
+  read from the files: noted, never guessed.
+- ``kv_recurrent``: llama.cpp's rule (f32 state x parallel), assumed: noted.
+- ``compute``: ``vram``, the reserve: what the auto cache leaves for graphs,
+  the hit scratch and the head.
+- ``misc``: ``vram``, None.
 """
 
 from __future__ import annotations

@@ -532,3 +532,121 @@ def test_reader_is_injectable(tmp_path: Path, weights: dict[str, Path]) -> None:
 
     estimate("m", configure(tmp_path, {"m": llama(weights["35b"], c=4096, np=1)}), read=read)
     assert seen == [str(weights["35b"])]
+
+
+# ---------------------------------------------------------------------------
+# Strata: the fixed terms, the residual its reserve implies, the expert term the engine reports
+# ---------------------------------------------------------------------------
+
+NGRAM_MIB = 27465.95 # Flash-Next's per_layer_token_embd (the n-gram / PLE table)
+EXPERT_TABLE_MIB = 47962.5
+DENSE_MIB = 31891.24 - NGRAM_MIB # every other dense tensor, token_embd and output included
+
+
+def write_flash_next(path: Path) -> Path:
+    """Qwen3.8-Flash-Next's --native GGUF (qwen4exp): 48 blocks, 12 full attention, compressed by 4."""
+    kinds = hybrid_kinds(48)
+    tensors = {"token_embd.weight": mib(322.07), "output.weight": mib(497.31),
+               "per_layer_token_embd.weight": mib(NGRAM_MIB)}
+    tensors.update({f"blk.{i}.ffn_up_exps.weight": mib(EXPERT_TABLE_MIB / 48) for i in range(48)})
+    # the 48 blocks' 32-byte kind markers (core/gguf_sparse.py) are dense too
+    tensors.update(spread(mib(DENSE_MIB - 322.07 - 497.31) - 48 * 32,
+                          [f"blk.{i}.ffn_up_shexp.weight" for i in range(48)]))
+    kv = qwen_kv(n_head=24, n_head_kv=2, embd=2560, inner=6144, v_heads=48, experts=512)
+    kv["attention.compress_ratios"] = [4 if k == "attention" else 0 for k in kinds]
+    kv["attention.indexer.head_count"] = 4
+    return write_sparse(path, "qwen4exp", kinds=kinds, tensors=tensors, kv=kv, n_vocab=1000)
+
+
+def strata_args(native: Path, *extra: str) -> list[str]:
+    """The deployed Flash-Next's engine args (its strata JSON), --native and --ple-gguf on the test file."""
+    return ["--pack", "/srv/pack", "--native", str(native), "--ple-gguf", str(native), "--max-context", "50000",
+            *extra]
+
+
+def strata_estimate(tmp_path: Path, args: list[str], parallel: int | None = 1) -> Estimate:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    body: dict[str, Any] = {"model_name": "F", "args": args}
+    if parallel is not None:
+        body["parallel"] = parallel
+    (tmp_path / "f.json").write_text(json.dumps(body))
+    return estimate("F", configure(tmp_path, {"F": {"engine": "strata", "config": str(tmp_path / "f.json")}}))
+
+
+@pytest.fixture(scope="module")
+def flash_next(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return write_flash_next(tmp_path_factory.mktemp("flash") / "flash-next.gguf")
+
+
+DEPLOYED = ("--expert-cache", "auto", "--mtp", "/srv/mtp/rt", "--kv", "int8", "--resident-experts",
+            "--vram-reserve-mib", "620")
+
+
+def strata_shape(expert_tier: str) -> set[tuple[str, str]]:
+    return {("dense_weights", "vram"), ("experts", "vram"), ("experts", expert_tier), ("mtp", "vram"),
+            ("ngram_table", "mapped"), ("kv_full", "vram"), ("kv_recurrent", "vram"), ("compute", "vram"),
+            ("misc", "vram")}
+
+
+def test_strata_deployed_flash_next(tmp_path: Path, flash_next: Path) -> None:
+    """
+    The deployed Flash-Next (expert cache auto, int8 KV at 50000 cells, one slot, 620 MiB reserve):
+    - dense weights 4425.29 MiB on the card; the n-gram table 27465.95 MiB mapped, never VRAM
+    - KV: int8 is 1 B per value plus an fp16 scale per 64 (Strata's 1,056 B per cell for 2 x 512 values):
+      12 x 1056 B x 50000 = 604.25 MiB; recurrent: 36 x 1 x 817152 x 4 B = 112.22 MiB
+    - compute: the reserve, what the auto cache leaves for graphs, the hit scratch and the head
+    - experts: engine-reported (P3-5); the VRAM cache is the residual of what is free at its start
+    """
+    e = strata_estimate(tmp_path, strata_args(flash_next, *DEPLOYED))
+    assert e.engine == "strata"
+    keys = [(t.name, t.tier) for t in e.terms]
+    assert len(keys) == len(set(keys)) and set(keys) == strata_shape("host")
+    assert e.term("dense_weights", "vram").mib == pytest.approx(DENSE_MIB, abs=0.01)
+    assert e.term("ngram_table", "mapped").mib == pytest.approx(NGRAM_MIB, abs=0.01)
+    assert e.term("kv_full", "vram").mib == pytest.approx(12 * 1056 * 50000 / MiB)
+    assert e.term("kv_full", "vram").inputs["cells"] == 50000
+    assert e.term("kv_recurrent", "vram").mib == pytest.approx(36 * 817152 * 4 / MiB)
+    assert e.term("compute", "vram").mib == 620
+    experts = e.term("experts", "vram")
+    assert experts.mib is None and experts.source == "engine (P3-5)"
+    assert "P3-5" in experts.rule
+    resident = e.term("experts", "host") # --resident-experts: the uncached ones copied into RAM
+    assert resident.mib is None and resident.inputs["expert_table_mib"] == pytest.approx(EXPERT_TABLE_MIB, abs=0.01)
+    assert e.term("mtp", "vram").mib is None # the draft head, reported by the sizing line
+    assert {t.name for t in e.unknown("vram")} == {"experts", "mtp", "misc"}
+    assert e.vram_reserve_mib == 620
+    assert any("compress" in n for n in e.notes), "compressed attention's effect on the KV is Strata's: say so"
+    fixed = DENSE_MIB + 12 * 1056 * 50000 / MiB + 36 * 817152 * 4 / MiB + 620
+    assert e.total("vram") == pytest.approx(fixed, abs=0.01)
+    assert e.expert_residual_mib(32000.0) == pytest.approx(32000.0 - fixed, abs=0.01)
+    assert e.expert_residual_mib(1000.0) == 0.0
+
+
+def test_strata_without_the_expert_tier(tmp_path: Path, flash_next: Path) -> None:
+    """Expert cache off (the default): no expert VRAM, the table mapped from the files; fp16 KV; reserve default 700."""
+    e = strata_estimate(tmp_path, strata_args(flash_next), parallel=None)
+    assert set((t.name, t.tier) for t in e.terms) == strata_shape("mapped")
+    assert e.term("experts", "vram").mib == 0
+    assert e.term("experts", "mapped").mib == pytest.approx(EXPERT_TABLE_MIB, abs=0.01)
+    assert e.term("mtp", "vram").mib == 0 # no --mtp
+    assert e.term("kv_full", "vram").mib == pytest.approx(12 * 2 * 512 * 2 * 50000 / MiB) # fp16, one slot
+    assert e.term("compute", "vram").mib == 700
+    assert e.vram_reserve_mib is None and e.expert_residual_mib(32000.0) is None
+
+
+def test_strata_slots_and_kv_types(tmp_path: Path, flash_next: Path) -> None:
+    """parallel slots multiply the KV and the state; q4_0 is 18 B per 32 values, k8v4 int8 K + q4_0 V (816 B/cell)."""
+    e = strata_estimate(tmp_path / "p", strata_args(flash_next, "--kv", "int8"), parallel=3)
+    assert e.term("kv_full", "vram").mib == pytest.approx(12 * 1056 * 50000 * 3 / MiB)
+    assert e.term("kv_recurrent", "vram").mib == pytest.approx(36 * 3 * 817152 * 4 / MiB)
+    q4 = strata_estimate(tmp_path / "q", strata_args(flash_next, "--kv", "q4"))
+    assert q4.term("kv_full", "vram").mib == pytest.approx(12 * 1024 * 18 / 32 * 50000 / MiB)
+    k8v4 = strata_estimate(tmp_path / "k", strata_args(flash_next, "--kv", "k8v4"))
+    assert k8v4.term("kv_full", "vram").mib == pytest.approx(12 * 816 * 50000 / MiB)
+    fixed = strata_estimate(tmp_path / "n", strata_args(flash_next, "--expert-cache", "4096"))
+    assert fixed.term("experts", "vram").mib is None and fixed.vram_reserve_mib is None
+
+
+def test_strata_needs_its_native_gguf(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        strata_estimate(tmp_path, ["--max-context", "4096"])
