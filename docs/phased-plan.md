@@ -14,7 +14,13 @@ no new dependencies. `soak-exercise.py --card card0` passed 20/20 (the R9700 is
 `card0` since a reboot, no longer `card1`), and a no-change `POST /router/reload`
 answered with nothing affected. **P2.7 (model leases) merged 2026-10-16**
 (`899182e`). **P3-4 (the estimator) merged 2026-10-16** (`4b05e65`,
-reviewed twice, 7 findings fixed; see "P3-4 estimator" under P3); P3-5 is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+reviewed twice, 7 findings fixed; see "P3-4 estimator" under P3); P3-5 is next.
+**`/opt` updated to `dd11b31` 2026-10-16** (P2.7 leases with `revoked_by`,
+P3-4), backup `~/backups/llama-server-router-opt-2026-10-16b.tar.gz`: the
+router was stopped by SIGHUP (terminal: clean shutdown, VRAM back to the
+57 MiB floor), no new dependencies, all five model files load. **Not started
+yet**, so the soak (`soak-exercise.py`) and the first live lease checks are
+still to run. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
