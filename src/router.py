@@ -25,10 +25,12 @@ import httpx
 
 from api_addon import build_models_report, props_report
 from config import LlamaCppEngine, LoadedConfig, diff_configs, load_config
+from engine_stats import Family, ReplicaRef, StatsReader, render_prometheus
 from model_meta import MetaCache
 from pagecache import model_files, resident_bytes
 from procs import Spawner, asyncio_spawner
 from replicas import Placement, detect_num_gpus
+from routes import engine_type
 from leases import Lease
 from scheduler import (Envelope, ForwardResult, LeaseOutcome, ReloadResult, RouterStopping, Scheduler, Status,
                        StreamQueue)
@@ -95,6 +97,9 @@ class LLMRouter:
         self._history_db_path = HISTORY_DB_PATH
         self._history_db_ready = False
         self._meta = MetaCache()
+        # each ready replica's live stats, read with the router's key (P2.8-1: /status, /metrics, /dash)
+        self.stats = StatsReader(self.scheduler.client)
+        self._metrics_db_error: str | None = None # the last history-DB error /metrics logged, so it logs once
 
     # Views the API reads (all from the scheduler's one copy, so a reload leaves nothing stale)
 
@@ -597,3 +602,162 @@ class LLMRouter:
         cfg = self.config.models[model_id]
         files = await asyncio.to_thread(self._meta.read, cfg)
         return props_report(cfg, files, model_id in self.scheduler.state.loaded_models())
+
+    # Live stats, /status and /metrics (P2.8-1)
+
+    def ready_replicas(self) -> list[ReplicaRef]:
+        """
+        The replicas whose model is loaded and serving, the only ones whose stats are read
+
+        A replica still loading, or one whose model is being evicted, is left
+        out: reading those could race the load or the kill, and a ready
+        replica is asked nothing that could make it load.
+        """
+        evicting = self.scheduler.state.evicting
+        return [ReplicaRef(port, r.model, r.engine) for port, r in sorted(self.scheduler.state.replicas.items())
+                if r.ready and r.alive and r.model not in evicting]
+
+    async def replica_stats(self) -> list[dict[str, Any]]:
+        """Each ready replica's live stats (engine_stats.StatsReader), with the router's own in-flight count."""
+        reads = await self.stats.read(self.ready_replicas())
+        replicas = self.scheduler.state.replicas
+        for read in reads:
+            r = replicas.get(read["port"])
+            read["inflight"] = r.inflight if r is not None else 0
+            read["gpus"] = list(r.gpus) if r is not None else []
+        return reads
+
+    async def status_report(self, stats: bool = True) -> dict[str, Any]:
+        """
+        GET /status: the router-wide view, one place
+
+        Per GPU status; per configured model its state (ready, loading,
+        unloaded), engine, GPUs, ports, in-flight, slots, queued and leases
+        (model_snapshot's fields for resident or leased models); the request
+        queue's depth and the lease queue; each ready replica's live stats.
+        Read-only: nothing here waits for a lock, grants a lease or loads.
+        stats=False (GET /status?stats=0, what /chat polls) leaves the replicas
+        out, so a view of the models' states asks no replica anything.
+        """
+        snapshot = self.model_snapshot()
+        queued = self.scheduler.queued_by_model()
+        models: dict[str, Any] = {}
+        for mid, cfg in self.config.models.items():
+            snap = snapshot["models"].get(mid, {})
+            models[mid] = {
+                "state": self.scheduler.model_state(mid),
+                "engine": engine_type(cfg),
+                "gpus": list(self.placement.model_gpus.get(mid, ())),
+                "ports": self.model_ports(mid),
+                "inflight": snap.get("inflight", 0),
+                "slots": snap.get("slots", self.scheduler.model_slots(mid)),
+                "queued": queued.get(mid, 0),
+                "idle_s": snap.get("idle_s"),
+                "leases": snap.get("leases", []),
+            }
+        return {
+            "status": self.overall_status().value,
+            "lifecycle": self.status.value,
+            "gpu_status": {str(g): s for g, s in self.gpu_statuses().items()},
+            "num_gpus": self.num_gpus,
+            "queue": {"depth": sum(queued.values())},
+            "models": models,
+            "lease_queue": snapshot["lease_queue"],
+            "replicas": await self.replica_stats() if stats else None,
+            "time": round(time.time(), 3),
+        }
+
+    async def history_totals(self) -> list[dict[str, Any]]:
+        """Per model: requests and token sums over the whole request history."""
+        await self._ensure_history_db()
+        async with aiosqlite.connect(self._history_db_path) as db:
+            cursor = await db.execute(
+                "SELECT model, COUNT(*), COALESCE(SUM(prompt_n), 0), COALESCE(SUM(cache_n), 0), "
+                "COALESCE(SUM(predicted_n), 0) FROM history GROUP BY model ORDER BY model")
+            return [{"model": m, "requests": n, "prompt_n": p, "cache_n": c, "predicted_n": d}
+                    for m, n, p, c, d in await cursor.fetchall()]
+
+    async def load_totals(self) -> list[dict[str, Any]]:
+        """Per model, outcome and trigger: loads, the ones that evicted something (swaps), their total seconds."""
+        await self._ensure_history_db()
+        async with aiosqlite.connect(self._history_db_path) as db:
+            cursor = await db.execute(
+                'SELECT model, outcome, "trigger", COUNT(*), '
+                "SUM(CASE WHEN evicted IS NOT NULL AND evicted != '[]' THEN 1 ELSE 0 END), "
+                "COALESCE(SUM(total_s), 0), SUM(CASE WHEN total_s IS NOT NULL THEN 1 ELSE 0 END) "
+                'FROM loads GROUP BY model, outcome, "trigger" ORDER BY model, outcome, "trigger"')
+            return [{"model": m, "outcome": o, "trigger": t, "loads": n, "swaps": s, "total_s": ts, "timed": tn}
+                    for m, o, t, n, s, ts, tn in await cursor.fetchall()]
+
+    async def metrics_text(self) -> str:
+        """
+        GET /metrics: the router's own metrics, then its replicas' engine metrics relabelled with model and port
+
+        The router's (llama_router_*): queue depth, per-GPU status, per-model
+        residency, in-flight and queued requests and ready replicas, leases by
+        state and the lease queue, loads and swaps and their seconds from the
+        loads table, requests and tokens from the history (both tables are
+        counters a /router/reset_history resets). Then each ready replica's own
+        families (llama.cpp's llamacpp:*, Strata's vllm:* and strata:*). The
+        per-model in-flight counts are model_snapshot()'s, the ones /status and
+        /router serve. A history DB that cannot be read leaves only its
+        families out (logged once, until it reads again).
+        """
+        def fam(name: str, kind: str, help_: str) -> Family:
+            return families.setdefault(name, Family(name, kind, help_))
+
+        def add(name: str, kind: str, help_: str, value: float, **labels: Any) -> None:
+            fam(name, kind, help_).samples.append((name, {k: str(v) for k, v in labels.items()}, float(value)))
+
+        families: dict[str, Family] = {}
+        queued = self.scheduler.queued_by_model()
+        add("llama_router_queue_depth", "gauge", "Requests waiting in the router's queue.", sum(queued.values()))
+        for g, s in self.gpu_statuses().items():
+            for state in ("idle", "serving", "swapping"):
+                add("llama_router_gpu_status", "gauge", "1 for the GPU's current status.", int(s == state),
+                    gpu=g, status=state)
+        ready = self.ready_replicas()
+        loaded = self.scheduler.state.ready_models()
+        snapshot = self.model_snapshot()
+        for mid in self.config.models:
+            add("llama_router_model_resident", "gauge", "1 while the model has a ready replica.", int(mid in loaded),
+                model=mid)
+            add("llama_router_model_inflight", "gauge", "Requests being forwarded to the model's replicas.",
+                snapshot["models"].get(mid, {}).get("inflight", 0), model=mid)
+            add("llama_router_model_queued", "gauge", "Requests in the router's queue for the model.",
+                queued.get(mid, 0), model=mid)
+            add("llama_router_model_replicas", "gauge", "The model's ready replicas.",
+                sum(1 for r in ready if r.model == mid), model=mid)
+        now_leases = self.lease_listing()
+        for state in ("queued", "granted", "expired", "revoked", "released"):
+            add("llama_router_leases", "gauge", "Model leases the router remembers, by state.",
+                sum(1 for l in now_leases if l["state"] == state), state=state)
+        add("llama_router_lease_queue_depth", "gauge", "Leases waiting to be granted.",
+            len(snapshot["lease_queue"]))
+        try:
+            load_rows, history_rows = await self.load_totals(), await self.history_totals()
+            self._metrics_db_error = None
+        except Exception as exc: # a locked, corrupt or missing DB: the gauges and the engines' families still answer
+            load_rows, history_rows = [], []
+            if self._metrics_db_error != str(exc):
+                print(f"[ROUTER] /metrics: the history DB cannot be read ({exc}); its counters are left out", flush=True)
+            self._metrics_db_error = str(exc)
+        for row in load_rows:
+            labels = {"model": row["model"], "outcome": row["outcome"], "trigger": row["trigger"]}
+            add("llama_router_loads_total", "counter", "Loads the scheduler performed (the loads table).",
+                row["loads"], **labels)
+            add("llama_router_swaps_total", "counter", "Loads that evicted another model first.", row["swaps"], **labels)
+            add("llama_router_load_seconds_total", "counter", "Seconds those loads took, spawn to ready.",
+                row["total_s"], **labels)
+        for row in history_rows:
+            m = {"model": row["model"]}
+            add("llama_router_requests_total", "counter", "Requests served that reported tokens (the history).",
+                row["requests"], **m)
+            add("llama_router_prompt_tokens_total", "counter", "Prompt tokens the engines processed (net of cache).",
+                row["prompt_n"], **m)
+            add("llama_router_cached_tokens_total", "counter", "Prompt tokens reused from the engines' caches.",
+                row["cache_n"], **m)
+            add("llama_router_predicted_tokens_total", "counter", "Tokens the engines generated.",
+                row["predicted_n"], **m)
+        engine = await self.stats.prometheus(ready)
+        return render_prometheus([*families.values(), *engine.values()])

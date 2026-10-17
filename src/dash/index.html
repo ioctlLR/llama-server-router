@@ -9,6 +9,7 @@
   <link rel="preload" href="/webui/fonts/GoogleSansFlex.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/webui/theme.css" />
   <link rel="stylesheet" href="/dash/assets/css/dash.css" />
+  <link rel="stylesheet" href="/dash/assets/css/replicas.css" />
   <script src="/webui/theme.js"></script>
   <script>window.LRTheme.init();</script>
   <script src="https://cdn.jsdelivr.net/npm/vue@3/dist/vue.global.prod.js"></script>
@@ -136,6 +137,16 @@
           <div ref="gpuChart" class="gpu-chart"></div>
         </div>
 
+        <!-- One live panel per ready replica, drawn by replicas.js from GET /status (borrowed from
+             Strata's Monitor view; see src/chat/assets/NOTICE.md). v-pre: Vue leaves it alone. -->
+        <div class="card replicas-card" v-pre>
+          <div class="card-head">
+            <h2 class="panel-title">Replicas</h2>
+            <span class="replicas-sum" id="replicas-sum"></span>
+          </div>
+          <div class="replica-grid" id="replicas"><div class="empty">Reading the replicas&hellip;</div></div>
+        </div>
+
         <div class="card history-card">
           <div class="card-head">
             <h2 class="panel-title">Request History</h2>
@@ -231,5 +242,6 @@
   </div>
 
   <script type="module" src="/dash/assets/js/app.js"></script>
+  <script type="module" src="/dash/assets/js/replicas.js"></script>
 </body>
 </html>

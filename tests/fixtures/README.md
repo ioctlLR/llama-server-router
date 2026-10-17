@@ -39,3 +39,31 @@ are the exact command and env.
   model (`md`, `spec-type`) do take VRAM**, so the fit undercounts 27B (and
   35B-A3B's MTP head); `kv-unified`/`kv-unified-per-slot` are dropped too,
   so the KV is sized as non-unified at the same total `c`.
+
+# Engine stats fixtures (P2.8-1, 2026-10-17)
+
+`engine_stats/` pins `src/engine_stats.py`'s adapters. Not live captures: the
+production router was down and a capture would take the GPU, so each reply is
+written from the serializer that produces it, field for field and in its
+order, at the versions the router runs.
+
+- `llamacpp-metrics.txt`: llama.cpp `27c7a769d`, `GET /metrics?model=<id>`
+  (`tools/server/server-task.cpp`, `server_task_result_metrics::to_metrics`:
+  the counters, the gauges, then the per-draft-position family; values as
+  `std::stringstream` prints a double). A replica mid-generation with MTP
+  drafting.
+- `llamacpp-slots.json`: the same commit's `GET /slots?model=<id>` with
+  `LLAMA_SERVER_SLOTS_DEBUG` unset (`server-context.cpp`,
+  `server_slot::to_json(only_metrics=true)`): one slot generating, one done
+  with a previous task, one never used (no task: only `id`, `n_ctx`,
+  `speculative`, `is_processing`).
+- `strata-metrics.json`: Strata 0.1.41 (`/opt/strata`, fb58e0db),
+  `Service.metrics()` in `serve/server.py`: `live` while generating with one
+  queued, two `requests` rows as the DONE handler appends them (newest
+  first), `conversation_cache_view`, `totals`, an `engine` of the INFO keys
+  the Monitor tab reads.
+- `strata-metrics.prom`: Strata's own `serve/prometheus.py` `render()` run
+  over `strata-metrics.json`, with `Latencies` observed from its two rows
+  (`?format=prometheus`, the text the router relabels).
+- `strata-slots.json`: `GET /slots` for an engine without `--batch` (one
+  entry, `n_prompt_tokens` = the running prompt).

@@ -1443,6 +1443,17 @@ class Scheduler:
         per = cfg.strata.slots if cfg.strata is not None else (None if cfg.facts.auto_slots else cfg.facts.parallel)
         return per * cfg.instances if per else None
 
+    def model_slots(self, model_id: str) -> int | None:
+        """The model's configured generation slots across its instances (None when llama-server picks)."""
+        return self._slots(model_id)
+
+    def queued_by_model(self) -> dict[str | None, int]:
+        """How many queued requests wait for each model (None: a request naming none)."""
+        counts: dict[str | None, int] = {}
+        for e in self._queue:
+            counts[e.model] = counts.get(e.model, 0) + 1
+        return counts
+
     def model_snapshot(self) -> dict[str, Any]:
         """
         The per-model view (/router's models and lease_queue), built in one place
