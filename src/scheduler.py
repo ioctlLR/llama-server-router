@@ -29,6 +29,15 @@ The decisions are the ones the README describes, unchanged by this module:
   config while still holding it, then reloads those still configured, so no
   live replica ever runs from a config other than the current one. If one of
   them fails to come back, the same steps swap the previous config back.
+- Model leases (P2.7) are owner-held state too (self.leases). Live granted
+  leases are the pinned set, a hard input to _plan_evictions, and one rule,
+  lease_conflicts, says what conflicts with it: a load whose plan would evict
+  a pinned model. That rule refuses a request (409 model_leased, when the
+  loop would plan its load, so it never becomes the head that holds the
+  queue), an explicit load or unload (unless forced, which revokes), the
+  force-load timeout, and orders the FIFO lease queue. Every eviction passes
+  _clear_to_evict, synchronously before its kills. Expiry is a task of the
+  owner's group; a lease past its TTL is never honored, swept or not.
 """
 
 from __future__ import annotations
@@ -46,6 +55,7 @@ from typing import Any, NotRequired, TypedDict
 import httpx
 
 from config import ConfigDiff, LlamaCppEngine, LoadedConfig, ModelCfg, diff_configs
+from leases import LIVE, Lease, LeaseState, LeaseTable
 from pathlib import Path
 
 from procs import Exited, Probed, ProcessGroup, Spawner, await_probe, asyncio_spawner
@@ -54,6 +64,7 @@ from replicas import (LlamaCppReplica, LoadFailure, Placement, Replica, Schedule
 from rwlock import GpuLease, GpuLocks
 
 PLAN_RETRIES = 8 # times a load re-plans when the residents it must lock changed while it waited for the lock
+LEASE_SWEEP_S = 1.0 # the longest the lease sweeper naps between expiry checks
 
 
 # INACTIVE/STARTING/STOPPING/ERROR are router-wide lifecycle states; IDLE/SERVING/SWAPPING are per GPU.
@@ -75,6 +86,26 @@ class UnknownModel(ValueError):
     """A request or load names a model the current config does not have (never configured, or removed by a reload)."""
 
 
+class ModelLeased(RuntimeError):
+    """
+    A request, load or unload refused because it would evict a model a live lease pins (409 model_leased)
+
+    conflicts is the contract's list: one entry per lease in the way
+    (holder, model, state, age_s, idle_s, inflight, waiters).
+    """
+
+    def __init__(self, message: str, conflicts: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.conflicts = conflicts
+
+
+@dataclass(frozen=True)
+class LeaseOutcome:
+    """What POST /router/leases did: the lease (granted or queued), or None and the conflicts (409)"""
+    lease: Lease | None
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class ReloadResult:
     """
@@ -85,7 +116,9 @@ class ReloadResult:
     failed the ones whose reload raised, with the worker's reason. A failure
     rolls the reload back: then config is the previous one again, restored
     the models that came back on it and rollback_failed those that did not.
-    config is the config the reload left in place.
+    config is the config the reload left in place. leased are the models a
+    live lease kept from coming back (ModelLeased: a lease's place, not the
+    config's fault, so no rollback).
     """
     diff: ConfigDiff
     unloaded: tuple[str, ...]
@@ -95,6 +128,7 @@ class ReloadResult:
     rolled_back: bool = False
     restored: tuple[str, ...] = ()
     rollback_failed: dict[str, str] = field(default_factory=dict)
+    leased: dict[str, str] = field(default_factory=dict)
 
 
 class Envelope(TypedDict):
@@ -226,6 +260,11 @@ class Scheduler:
         self._tg: asyncio.TaskGroup | None = None
         self._owner_ready = asyncio.Event()
         self._reload_lock = asyncio.Lock() # one reload at a time, each diffed against the config the last one left
+        self.leases = LeaseTable() # P2.7: in memory only
+        self._lease_poke = asyncio.Event() # wakes the sweeper (a release, a stop, a test moving the clock)
+        self._evicting: set[str] = set() # models past _clear_to_evict whose kills have not finished
+        self._loading: dict[str, int] = {} # model -> loads in progress (lease loads from their grant)
+        self._reload_holds: frozenset[str] = frozenset() # models a reload brings back: the lease queue waits for them
 
     # Plumbing
 
@@ -335,6 +374,7 @@ class Scheduler:
         async with asyncio.TaskGroup() as tg:
             self._tg = tg
             self._owner_ready.set()
+            tg.create_task(self._lease_sweeper())
             try:
                 await self._loop()
             finally:
@@ -350,6 +390,9 @@ class Scheduler:
         self.status = Status.STOPPING
         self._running = False
         self._wake.set()
+        # Stopping kills every replica, so it revokes every lease first (like force): the holders' polls see why.
+        self.revoke_leases({l.model for l in self.leases.live(self._clock())}, "the router stopped")
+        self._lease_poke.set()
         if self._run_task is not None and not self._run_task.done():
             self._run_task.cancel()
             try:
@@ -366,6 +409,8 @@ class Scheduler:
                 entry.future.set_exception(RouterStopping("Router is stopping"))
         self.state.clear()
         self._queue.clear()
+        self._evicting.clear()
+        self._loading.clear()
         if self._preset_dir is not None:
             self._preset_dir.cleanup()
             self._preset_dir = None
@@ -553,24 +598,48 @@ class Scheduler:
 
     # Load / unload
 
-    def _plan_evictions(self, model_id: str, loaded: set[str]) -> set[str]:
+    def _plan_evictions(self, model_id: str, loaded: set[str], pinned: Iterable[str] = frozenset()) -> set[str]:
         """
         Which residents must go so model_id fits under MAX_MODELS_PER_GPU on each of its GPUs
 
         Oldest first per GPU (last request for lru, load time for fifo),
-        residents with queued demand last; models on other GPUs untouched.
+        residents with queued demand later, pinned (leased) models last; models
+        on other GPUs untouched. The plan may still name a pinned model when
+        nothing else frees the room: lease_conflicts reads that as a conflict.
         """
         age = self.state.ages(self.settings.EVICTION_POLICY)
         queued = {entry.model for entry in self._queue}
+        pinned = frozenset(pinned)
         evict: set[str] = set()
         for gpu in self.placement.gpus_of(model_id):
             residents = [m for m in loaded
                          if m != model_id and m not in evict and gpu in self.placement.gpus_of(m)]
             overflow = len(residents) - (self.settings.MAX_MODELS_PER_GPU - 1)
             if overflow > 0:
-                residents.sort(key=lambda m: (m in queued, age.get(m, 0.0)))
+                residents.sort(key=lambda m: (m in pinned, m in queued, age.get(m, 0.0)))
                 evict.update(residents[:overflow])
         return evict
+
+    def lease_conflicts(self, model_id: str, resident: Iterable[str], pinned: Iterable[str]) -> set[str]:
+        """
+        The one conflict rule: the pinned models a load of model_id would evict
+
+        A pinned model counts as resident whether it is loaded or not, so a
+        lease reserves its model's place (a lease granted without load, or on a
+        model that crashed, still keeps the room). A model already in resident
+        evicts nothing. Every lease decision asks this: a request's or an
+        explicit load's conflicts (resident = the loaded models, pinned = the
+        live granted leases), and two leases' (resident = nothing, pinned = the
+        leases ahead), so P4's planner replaces it by replacing _plan_evictions.
+
+        Returns:
+            The pinned models in the way (empty: no conflict)
+        """
+        resident = set(resident)
+        pinned = frozenset(pinned)
+        if model_id in resident or not pinned:
+            return set()
+        return self._plan_evictions(model_id, resident | pinned, pinned) & pinned
 
     def _load_affected_gpus(self, model_id: str, loaded: set[str]) -> tuple[int, ...]:
         """Its own GPUs plus the full span of every resident sharing one of them (an eviction frees those too)."""
@@ -586,7 +655,7 @@ class Scheduler:
         self.reap_dead()
         loaded = self.state.loaded_models()
         have = tuple(self.state.model_ports(model_id))
-        evict = self._plan_evictions(model_id, loaded) if model_id not in loaded else set()
+        evict = self._plan_evictions(model_id, loaded, self._pinned()) if model_id not in loaded else set()
         return LoadPlan(model=model_id, gpus=self.placement.gpus_of(model_id),
                         affected=self._load_affected_gpus(model_id, loaded), loaded=frozenset(loaded),
                         evict=frozenset(evict), have=have, target=self._model_cfg(model_id).instances)
@@ -616,28 +685,33 @@ class Scheduler:
             await lease.release()
         raise RuntimeError(f"[LOAD/UNLOAD ERROR] could not settle the GPUs a load of {model_id} must lock")
 
-    async def load_model(self, model_id: str) -> bool:
+    async def load_model(self, model_id: str, force: bool = False) -> bool:
         """
         Makes model_id resident: evicts per-GPU overflow, spawns its instances
 
         Raises:
             ValueError: If model_id is not configured
+            ModelLeased: If the load would evict a leased model and force is not set (force revokes those leases)
             RuntimeError: If no replica could be started
         """
-        return await self._submit(self._load(model_id, "explicit"))
+        return await self._submit(self._load(model_id, "explicit", force=force))
 
-    async def _load(self, model_id: str, trigger: str = "explicit") -> bool:
+    async def _load(self, model_id: str, trigger: str = "explicit", *, force: bool = False) -> bool:
         """
         Loads model_id and records it (one loads row) through the record callback
 
         trigger is the caller's reason ("explicit" for /models/load, "request" for
         the queue, "reload" for a config reload bringing back a model whose spawn
-        changed); a model that was resident and lost every replica to a crash
-        reloads as "reload_after_crash" whatever the caller asked for. A no-op
-        load of an already resident model records nothing.
+        changed, "lease" for a lease granted with load); a model that was resident
+        and lost every replica to a crash reloads as "reload_after_crash" whatever
+        the caller asked for. A no-op load of an already resident model records
+        nothing, and neither does one refused as ModelLeased: the conflict is
+        checked under the GPUs' lease before any work, and again just before the
+        evictions (a lease granted during the residency read wins, unless forced).
 
         Raises:
             ValueError: If model_id is not configured
+            ModelLeased: If it would evict a model a live lease pins, and force is not set
             RuntimeError: If no replica could be started
         """
         # Guarded here, not only in load_model: the loop's inline load must not plan (and
@@ -654,6 +728,7 @@ class Scheduler:
         timings: list[tuple[float, float | None, bool]] = []
         evicted_done: list[str] = [] # the evictions as they complete, not the plan (a cancel may land mid-eviction)
         recorded = False # the ok row, once its write has started: a cancel that follows records nothing
+        self._loading[model_id] = self._loading.get(model_id, 0) + 1
         try:
             plan, lease = await self._lock_for_load(model_id)
             print(f"[ROUTER] initiate loading of model: {model_id} (gpus {list(lease.gpus)})...", flush=True)
@@ -661,6 +736,7 @@ class Scheduler:
                 self.state.touch(model_id, self._clock())
                 print(f"[ROUTER] models: {model_id} already present in memory", flush=True)
                 return True
+            self._settle_lease_conflicts(model_id, plan, force)
 
             effective = self._effective_trigger(model_id, plan, trigger)
             # Read at decision time, before the spawn: the residency this load starts from. Off the
@@ -674,6 +750,8 @@ class Scheduler:
                 print(f"[ROUTER] models: {set(plan.loaded) or '{}'} present in memory, evicting {set(plan.evict) or 'nothing'} "
                       f"(gpus={list(plan.gpus)}, cap={self.settings.MAX_MODELS_PER_GPU}/gpu, policy={self.settings.EVICTION_POLICY})",
                       flush=True)
+                # Again after the residency read's await: a lease granted meanwhile wins, unless forced.
+                self._settle_lease_conflicts(model_id, plan, force)
                 if plan.evict:
                     # One task per evicted model, its kills and its forget together, so the row
                     # records the evictions as they complete: a cancel mid-eviction records only
@@ -687,9 +765,13 @@ class Scheduler:
                         self.state.forget(mid)
                         evicted_done.append(mid)
 
-                    async with asyncio.TaskGroup() as tg:
-                        for mid in plan.evict:
-                            tg.create_task(evict(mid))
+                    self._clear_to_evict(plan.evict, force=force, why=f"a forced load of {model_id}")
+                    try:
+                        async with asyncio.TaskGroup() as tg:
+                            for mid in plan.evict:
+                                tg.create_task(evict(mid))
+                    finally:
+                        self._evicting.difference_update(plan.evict)
 
             # 2) spawn missing replicas, one process per replica
             failures: list[LoadFailure] = []
@@ -741,13 +823,56 @@ class Scheduler:
         except Exception as exc:
             if plan is None and isinstance(exc, UnknownModel):
                 raise # removed by a reload before it planned anything: no load happened, no row
+            if isinstance(exc, ModelLeased):
+                raise # refused before any eviction or spawn: no load happened, no row
             await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
                                                            "failed", str(exc), evicted_done))
             raise
         finally:
+            self._done_loading(model_id)
             if lease is not None:
                 await asyncio.shield(lease.release())
             self._wake.set()
+
+    def _settle_lease_conflicts(self, model_id: str, plan: LoadPlan, force: bool) -> None:
+        """
+        Refuses a load whose plan would evict a pinned model, or, forced, revokes the leases in the way
+
+        The plan stays valid once they are revoked: pinning only orders the
+        eviction candidates, it never changes how much room the load needs.
+
+        Raises:
+            ModelLeased: If a live lease is in the way and force is not set
+        """
+        pinned = self._pinned()
+        hit = self.lease_conflicts(model_id, plan.loaded, pinned) | (set(plan.evict) & pinned)
+        if not hit:
+            return
+        if not force:
+            raise self._model_leased(f"loading {model_id} would evict", hit)
+        self.revoke_leases(hit, f"a forced load of {model_id}")
+
+    def _clear_to_evict(self, models: Iterable[str], *, force: bool, why: str) -> None:
+        """
+        The gate every eviction of a model passes, synchronously before its replicas are killed
+
+        A model a live granted lease pins is not evicted: the operation fails as
+        ModelLeased, or, forced (an operator's force, a reload), revokes every
+        lease on it first (stop() revokes every lease itself, then kills). The
+        models stay in _evicting until the caller's kills end, so a lease granted
+        on one meanwhile reserves its place and the model loads back on the
+        holder's next request.
+
+        Raises:
+            ModelLeased: If one of models is pinned and force is not set
+        """
+        models = set(models)
+        hit = models & self._pinned()
+        if hit:
+            if not force:
+                raise self._model_leased("unloading would evict", hit)
+            self.revoke_leases(hit, why)
+        self._evicting |= models
 
     # Load-event recording (the loads table lives in the router's history DB)
 
@@ -835,20 +960,31 @@ class Scheduler:
         except Exception as exc:
             print(f"[ROUTER] failed to record load event: {exc}", flush=True)
 
-    async def unload_model(self, model_id: str) -> None:
-        """Unloads a model by terminating all of its replicas."""
-        await self._submit(self._unload(model_id))
+    async def unload_model(self, model_id: str, force: bool = False) -> None:
+        """
+        Unloads a model by terminating all of its replicas
 
-    async def _unload(self, model_id: str) -> None:
+        Raises:
+            ModelLeased: If a live lease pins it and force is not set (force revokes its leases)
+        """
+        await self._submit(self._unload(model_id, force))
+
+    async def _unload(self, model_id: str, force: bool = False) -> None:
+        if not force and model_id in self._pinned():
+            raise self._model_leased("unloading would evict", {model_id}) # before waiting out its in-flight work
         gpus = self.placement.gpus_of(model_id)
         lease = await self.locks.exclusive(gpus)
         print(f"[ROUTER] initiate unloading of model: {model_id} (gpus {list(gpus)})...", flush=True)
         try:
             ports = self.state.model_ports(model_id)
-            if ports:
-                async with asyncio.TaskGroup() as tg:
-                    for port in ports:
-                        tg.create_task(self._kill_replica(port))
+            self._clear_to_evict({model_id}, force=force, why=f"a forced unload of {model_id}")
+            try:
+                if ports:
+                    async with asyncio.TaskGroup() as tg:
+                        for port in ports:
+                            tg.create_task(self._kill_replica(port))
+            finally:
+                self._evicting.discard(model_id)
             self.state.forget(model_id)
             print(f"[UNLOAD SUCCESS] Successfully unloaded {model_id}", flush=True)
             print(f"[UNLOAD CONFIRMATION] Currently loaded models: {self.state.loaded_models()}", flush=True)
@@ -892,23 +1028,36 @@ class Scheduler:
         async with self._reload_lock:
             previous, previous_placement = self.config, self.placement
             diff = diff_configs(previous, config)
-            # P2.7: revoke the leases on diff.affected here, before the swap below waits on the GPUs
-            # (a lease renews, so waiting it out could block a reload forever). A reload that then
-            # rolls back leaves them revoked: the holders were told, and must ask again.
-            unloaded = await self._swap_config(diff.affected, config, placement)
-            print(f"[ROUTER] reload applied: affected {sorted(diff.affected)}, removed {sorted(diff.removed)}, "
-                  f"added {sorted(diff.added)}, [openai] only {sorted(diff.openai_only)}", flush=True)
-            reloaded, failed = await self._reload_models(unloaded)
-            if not failed:
-                return ReloadResult(diff=diff, unloaded=unloaded, reloaded=reloaded, failed=failed, config=config)
-            print(f"[ROUTER] reload: {sorted(failed)} did not come back, rolling back to the previous config", flush=True)
-            await self._swap_config(diff.affected | diff.added, previous, previous_placement)
-            restored, rollback_failed = await self._reload_models(unloaded)
-            if rollback_failed:
-                print(f"[ROUTER] reload rollback: {sorted(rollback_failed)} did not come back on the previous config "
-                      "either; it stays", flush=True)
-            return ReloadResult(diff=diff, unloaded=unloaded, reloaded=reloaded, failed=failed, config=previous,
-                                rolled_back=True, restored=restored, rollback_failed=rollback_failed)
+            # The leases on diff.affected go first, before the swap below waits on the GPUs (a lease
+            # renews, so waiting it out could block a reload forever). A reload that then rolls back
+            # leaves them revoked: the holders were told, and must ask again. Until the reload ends the
+            # lease queue does not grant past the models it brings back, or a revoked lease's waiter
+            # would take the place the reload is reloading into.
+            self._reload_holds = frozenset(diff.affected & self.state.loaded_models())
+            try:
+                self.revoke_leases(diff.affected, "a config reload of its model")
+                unloaded = await self._swap_config(diff.affected, config, placement)
+                self._reload_holds = frozenset(unloaded)
+                print(f"[ROUTER] reload applied: affected {sorted(diff.affected)}, removed {sorted(diff.removed)}, "
+                      f"added {sorted(diff.added)}, [openai] only {sorted(diff.openai_only)}", flush=True)
+                reloaded, failed, leased = await self._reload_models(unloaded)
+                if not failed:
+                    return ReloadResult(diff=diff, unloaded=unloaded, reloaded=reloaded, failed=failed, config=config,
+                                        leased=leased)
+                print(f"[ROUTER] reload: {sorted(failed)} did not come back, rolling back to the previous config",
+                      flush=True)
+                await self._swap_config(diff.affected | diff.added, previous, previous_placement)
+                self._reload_holds = frozenset(unloaded)
+                restored, rollback_failed, rollback_leased = await self._reload_models(unloaded)
+                if rollback_failed:
+                    print(f"[ROUTER] reload rollback: {sorted(rollback_failed)} did not come back on the previous "
+                          "config either; it stays", flush=True)
+                return ReloadResult(diff=diff, unloaded=unloaded, reloaded=reloaded, failed=failed, config=previous,
+                                    rolled_back=True, restored=restored, rollback_failed=rollback_failed,
+                                    leased={**leased, **rollback_leased})
+            finally:
+                self._reload_holds = frozenset()
+                self.sweep_leases()
 
     async def _swap_config(self, models: Iterable[str], config: LoadedConfig, placement: Placement) -> tuple[str, ...]:
         """
@@ -932,37 +1081,361 @@ class Scheduler:
             self.reap_dead()
             resident = tuple(sorted(models & self.state.loaded_models()))
             ports = [p for p, r in self.state.replicas.items() if r.model in models]
-            if ports:
-                print(f"[ROUTER] reload: unloading {list(resident)} (gpus {gpus})", flush=True)
-                async with asyncio.TaskGroup() as tg:
-                    for port in ports:
-                        tg.create_task(self._kill_replica(port))
+            # Any lease taken on them while the reload waited for the GPUs goes too (a rollback's included),
+            # and the queue keeps off what is resident now, which the reload brings back.
+            self._reload_holds |= frozenset(resident)
+            self.revoke_leases(models, "a config reload of its model")
+            self._clear_to_evict(models, force=True, why="a config reload of its model")
+            try:
+                if ports:
+                    print(f"[ROUTER] reload: unloading {list(resident)} (gpus {gpus})", flush=True)
+                    async with asyncio.TaskGroup() as tg:
+                        for port in ports:
+                            tg.create_task(self._kill_replica(port))
+            finally:
+                self._evicting.difference_update(models)
             for mid in models:
                 self.state.forget(mid)
             self.config = config
             self.settings = config.router
             self.placement = placement
             self.state.placement = placement
+            # A [router] edit (MAX_MODELS_PER_GPU) can make two granted leases conflict: the later goes.
+            self._revoke_conflicting_grants()
         finally:
             if lease is not None:
                 await asyncio.shield(lease.release())
             self._wake.set()
         return resident
 
-    async def _reload_models(self, models: Iterable[str]) -> tuple[tuple[str, ...], dict[str, str]]:
-        """Loads each of models the current config still has (trigger "reload"); (loaded, model -> reason)."""
+    async def _reload_models(self, models: Iterable[str]) -> tuple[tuple[str, ...], dict[str, str], dict[str, str]]:
+        """
+        Loads each of models the current config still has (trigger "reload")
+
+        Returns:
+            (loaded, failed, leased): failed and leased map a model to its reason;
+            leased are the ones a live lease refused (not the config's fault)
+        """
         loaded: list[str] = []
         failed: dict[str, str] = {}
+        leased: dict[str, str] = {}
         for mid in models:
             if mid not in self.config.models:
                 continue # removed: stays unloaded
             try:
                 await self._load(mid, "reload")
                 loaded.append(mid)
+            except ModelLeased as exc:
+                print(f"[ROUTER] reload: {mid} stays unloaded: {exc}", flush=True)
+                leased[mid] = str(exc)
             except Exception as exc:
                 print(f"[ROUTER] reload: {mid} did not come back: {exc}", flush=True)
                 failed[mid] = str(exc)
-        return tuple(loaded), failed
+        return tuple(loaded), failed, leased
+
+    # Leases (P2.7)
+
+    def _pinned(self) -> frozenset[str]:
+        """The models live granted leases pin, read against the clock: an expired lease never pins."""
+        return self.leases.pinned(self._clock())
+
+    def _model_leased(self, what: str, models: Iterable[str]) -> ModelLeased:
+        """The 409 for an operation that would evict models, naming the leases that pin them."""
+        conflicts = self._conflict_entries(models, (LeaseState.GRANTED,))
+        holders = ", ".join(sorted({f"{c['holder']} ({c['model']})" for c in conflicts})) or "a lease"
+        return ModelLeased(f"{what} {', '.join(sorted(models))}, leased by {holders}", conflicts)
+
+    def _conflict_entries(self, models: Iterable[str], states: Iterable[LeaseState] = LIVE) -> list[dict[str, Any]]:
+        """The contract's conflicts list: the live leases (in states) on models, oldest first."""
+        now = self._clock()
+        wanted, states = set(models), set(states)
+        queued = self.leases.queued(now)
+        return [{"holder": l.holder, "model": l.model, "state": l.state.value,
+                 "age_s": round(l.age_s(now), 3), "idle_s": round(now - l.last_used, 3),
+                 "inflight": self._model_inflight(l.model),
+                 "waiters": sum(1 for q in queued if l.model in q.blocked_by)}
+                for l in self.leases.live(now) if l.model in wanted and l.state in states]
+
+    def _model_inflight(self, model_id: str) -> int:
+        return sum(r.inflight for r in self.state.serving_replicas() if r.model == model_id)
+
+    def model_state(self, model_id: str) -> str:
+        """ready (resident), loading (a load of it runs or waits for its GPUs), else unloaded."""
+        if model_id in self.state.loaded_models() and model_id not in self._evicting:
+            return "ready"
+        return "loading" if self._loading.get(model_id) else "unloaded"
+
+    def sweep_leases(self) -> None:
+        """
+        Expires leases past their TTL, forgets long-ended ones, and grants the queue in FIFO order
+
+        A queued lease is granted once nothing conflicts with it: no granted
+        lease, and no lease queued ahead of it (a newer lease never jumps an
+        older one it conflicts with, but one on other GPUs may pass it). Runs
+        on every lease operation and from the sweeper, so it is idempotent.
+        """
+        now = self._clock()
+        self.leases.expire(now)
+        self.leases.prune(now)
+        held = set(self.leases.pinned(now)) | self._reload_holds
+        for queued in self.leases.queued(now):
+            if queued.model not in self.config.models:
+                self.leases.end(queued, LeaseState.REVOKED, now, "its model is no longer configured")
+                continue
+            hit = self.lease_conflicts(queued.model, set(), held)
+            if hit:
+                queued.blocked_by = frozenset(hit)
+            else:
+                self._grant(queued, now)
+            held.add(queued.model)
+
+    def _grant(self, lease: Lease, now: float) -> None:
+        """Grants a lease: it pins its model from now, with a fresh TTL, and loads it if asked to."""
+        lease.state = LeaseState.GRANTED
+        lease.granted_at = now
+        lease.blocked_by = frozenset()
+        lease.renew(now)
+        self.leases.bump()
+        print(f"[ROUTER] lease granted: {lease.holder} on {lease.model} (ttl {lease.ttl_s:g}s)", flush=True)
+        self._wake.set() # a queued request may now conflict with the new pin
+        if lease.load and lease.model not in self.state.loaded_models() and self._tg is not None:
+            self._loading[lease.model] = self._loading.get(lease.model, 0) + 1 # "loading" from the grant on
+            self._tg.create_task(self._lease_load(lease.model))
+
+    async def _lease_load(self, model_id: str) -> None:
+        """A grant's load, as a task of the owner: recorded with trigger lease; a failure only logs."""
+        try:
+            await self._load(model_id, "lease")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[ROUTER] lease load of {model_id} failed: {exc}", flush=True)
+        finally:
+            self._done_loading(model_id)
+
+    def _done_loading(self, model_id: str) -> None:
+        left = self._loading.get(model_id, 0) - 1
+        if left > 0:
+            self._loading[model_id] = left
+        else:
+            self._loading.pop(model_id, None)
+
+    def revoke_leases(self, models: Iterable[str], why: str) -> list[Lease]:
+        """Revokes every live lease on models (an operator's force, a reload, a stop); the ones it ended."""
+        now = self._clock()
+        gone = self.leases.on(models, now)
+        for lease in gone:
+            self.leases.end(lease, LeaseState.REVOKED, now, why)
+            print(f"[ROUTER] lease revoked: {lease.holder} on {lease.model} ({why})", flush=True)
+        if gone:
+            self.sweep_leases()
+        return gone
+
+    def _revoke_conflicting_grants(self) -> None:
+        """Keeps the granted leases conflict-free under the current config: the earlier grant wins."""
+        now = self._clock()
+        held: set[str] = set()
+        for lease in self.leases.granted(now):
+            if lease.model not in self.config.models or self.lease_conflicts(lease.model, set(), held):
+                self.leases.end(lease, LeaseState.REVOKED, now, "a config reload made it conflict")
+                print(f"[ROUTER] lease revoked: {lease.holder} on {lease.model} (conflicts after a reload)", flush=True)
+            else:
+                held.add(lease.model)
+        self.sweep_leases()
+
+    async def acquire_lease(self, model_id: str, holder: str, ttl_s: float, *,
+                            queue: bool = False, load: bool = False) -> LeaseOutcome:
+        """
+        POST /router/leases: grants a lease on model_id, queues it, or names what is in the way
+
+        It conflicts with the granted leases and those queued ahead of it, by
+        lease_conflicts with every one of their models taken as resident (and,
+        while a reload runs, the models it brings back, named "config reload"). A
+        lease granted with load loads its model as a task of the owner
+        (_load(m, "lease")); the reply does not wait for it.
+
+        Raises:
+            UnknownModel: If model_id is not configured
+            RouterStopping: If the router is stopping
+        """
+        if model_id not in self.config.models:
+            raise UnknownModel(f"The model `{model_id}` does not exist")
+        if self.status is Status.STOPPING:
+            raise RouterStopping("Router is stopping")
+        if not self._running:
+            await self.start()
+        self.sweep_leases()
+        now = self._clock()
+        ahead = set(self.leases.pinned(now)) | {q.model for q in self.leases.queued(now)} | self._reload_holds
+        hit = self.lease_conflicts(model_id, set(), ahead)
+        if hit and not queue:
+            conflicts = self._conflict_entries(hit)
+            leased = {c["model"] for c in conflicts}
+            conflicts += [{"holder": "config reload", "model": m, "state": "reloading", "age_s": 0.0, "idle_s": 0.0,
+                           "inflight": self._model_inflight(m), "waiters": 0}
+                          for m in sorted(hit & self._reload_holds - leased)]
+            return LeaseOutcome(None, conflicts)
+        lease = self.leases.new(model_id, holder, ttl_s, load, now)
+        print(f"[ROUTER] lease asked: {holder} on {model_id} (ttl {ttl_s:g}s, queue={queue}, load={load})", flush=True)
+        self.sweep_leases() # grants it unless something conflicts, else it waits its turn
+        return LeaseOutcome(lease)
+
+    def renew_lease(self, lease_id: str, *, used: bool = False) -> Lease | None:
+        """
+        Extends a live lease by its TTL; the lease (whatever its state), or None for an unknown id
+
+        used marks a request that carried the lease's X-Router-Lease header, the
+        moment idle_s counts from; an explicit renew or a poll only keeps it alive.
+        """
+        self.sweep_leases()
+        lease = self.leases.get(lease_id)
+        if lease is None:
+            return None
+        now = self._clock()
+        if lease.live(now):
+            lease.renew(now)
+            if used:
+                lease.last_used = now
+        return lease
+
+    async def wait_lease(self, lease_id: str, wait: float) -> Lease | None:
+        """
+        The long-poll: renews the lease, then returns once its state changes or wait seconds pass
+
+        A poll is a sign of life, so it renews like a renew does (a queued lease
+        neither polled nor renewed within its TTL expires), and again as it returns.
+        """
+        lease = self.renew_lease(lease_id)
+        if lease is None:
+            return None
+        before = lease.state
+        deadline = asyncio.get_running_loop().time() + max(0.0, wait)
+        while lease.state is before:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            changed = self.leases.changed
+            try:
+                await asyncio.wait_for(changed.wait(), remaining)
+            except TimeoutError:
+                break
+            self.sweep_leases()
+        return self.renew_lease(lease_id) or lease
+
+    def release_lease(self, lease_id: str) -> Lease | None:
+        """DELETE: ends the lease and forgets its id (a second DELETE is unknown); None for an unknown id."""
+        self.sweep_leases()
+        lease = self.leases.get(lease_id)
+        if lease is None:
+            return None
+        if lease.state in LIVE:
+            self.leases.end(lease, LeaseState.RELEASED, self._clock())
+            print(f"[ROUTER] lease released: {lease.holder} on {lease.model}", flush=True)
+        del self.leases.by_id[lease_id]
+        self.sweep_leases()
+        return lease
+
+    def lease_view(self, lease: Lease) -> dict[str, Any]:
+        """
+        One lease as its holder sees it (the id included: the holder has it)
+
+        granted adds model_state; queued adds position (1 = next) and ahead
+        (the leases it waits for); revoked adds reason.
+        """
+        now = self._clock()
+        state = lease.state if lease.state not in LIVE or lease.live(now) else LeaseState.EXPIRED
+        view: dict[str, Any] = {"id": lease.id, "model": lease.model, "holder": lease.holder, "state": state.value,
+                                "ttl_s": lease.ttl_s, "expires_at": lease.expires_at}
+        if state is LeaseState.GRANTED:
+            view["model_state"] = self.model_state(lease.model)
+        elif state is LeaseState.QUEUED:
+            queue = self.leases.queued(now)
+            view["position"] = next((i + 1 for i, q in enumerate(queue) if q is lease), len(queue))
+            view["ahead"] = [{"holder": l.holder, "model": l.model}
+                             for l in self.leases.live(now) if l.seq < lease.seq and l.model in lease.blocked_by]
+        if lease.reason is not None:
+            view["reason"] = lease.reason
+        return view
+
+    def wanted_by(self, lease: Lease) -> list[dict[str, Any]]:
+        """The queued leases a granted lease holds back: the contention signal its holder yields on."""
+        now = self._clock()
+        if lease.state is not LeaseState.GRANTED or not lease.live(now):
+            return []
+        return [{"holder": q.holder, "model": q.model, "queued_s": round(now - q.created, 3)}
+                for q in self.leases.queued(now) if lease.model in q.blocked_by]
+
+    def lease_listing(self) -> list[dict[str, Any]]:
+        """GET /router/leases: every lease the router still knows, ids redacted (the id is the bearer secret)."""
+        self.sweep_leases()
+        now = self._clock()
+        return [{"id": "redacted", "holder": l.holder, "model": l.model, "state": l.state.value,
+                 "age_s": round(l.age_s(now), 3), "idle_s": round(now - l.last_used, 3),
+                 "expires_at": l.expires_at, **({"reason": l.reason} if l.reason else {})}
+                for l in sorted(self.leases.by_id.values(), key=lambda l: l.seq)]
+
+    def _slots(self, model_id: str) -> int | None:
+        """
+        The model's generation slots across its instances: np x instances
+
+        From the preset's np (a Strata JSON's parallel). None when the engine
+        picks the count (np unset or -1, or a Strata JSON without parallel):
+        the router does not ask the replica for it.
+        """
+        cfg = self.config.models.get(model_id)
+        if cfg is None:
+            return None
+        per = cfg.strata.parallel if cfg.strata is not None else (None if cfg.facts.auto_slots else cfg.facts.parallel)
+        return per * cfg.instances if per else None
+
+    def model_snapshot(self) -> dict[str, Any]:
+        """
+        The per-model view (/router's models and lease_queue), built in one place
+
+        One entry per model that is resident or has a live lease: inflight
+        (requests on its ready replicas), slots (_slots), queued (requests
+        waiting in the queue for it), idle_s (since its last request, null if
+        none while resident), leases (holder, state, age_s, idle_s). lease_queue
+        is the live lease queue, first in first, with what each one waits for.
+        """
+        self.sweep_leases()
+        now = self._clock()
+        live = self.leases.live(now)
+        names = self.state.loaded_models() | {l.model for l in live}
+        models: dict[str, Any] = {}
+        for mid in sorted(names):
+            times = self.state.times.get(mid)
+            models[mid] = {
+                "inflight": self._model_inflight(mid),
+                "slots": self._slots(mid),
+                "queued": sum(1 for e in self._queue if e.model == mid),
+                "idle_s": round(now - times.last_used, 3) if times is not None and times.last_used is not None else None,
+                "leases": [{"holder": l.holder, "state": l.state.value, "age_s": round(l.age_s(now), 3),
+                            "idle_s": round(now - l.last_used, 3)} for l in live if l.model == mid],
+            }
+        lease_queue = [{"holder": q.holder, "model": q.model, "state": q.state.value, "position": i + 1,
+                        "queued_s": round(now - q.created, 3), "waiting_for": sorted(q.blocked_by)}
+                       for i, q in enumerate(self.leases.queued(now))]
+        return {"models": models, "lease_queue": lease_queue}
+
+    async def _lease_sweeper(self) -> None:
+        """The expiry task of the owner's group: sweeps at each lease deadline (at most LEASE_SWEEP_S apart)."""
+        while self._running:
+            try:
+                self.sweep_leases()
+            except Exception as exc: # a task of the group must not raise
+                print(f"[ROUTER] lease sweep failed: {exc}", flush=True)
+            deadline = self.leases.next_deadline()
+            nap = LEASE_SWEEP_S if deadline is None else min(max(deadline - self._clock(), 0.01), LEASE_SWEEP_S)
+            self._lease_poke.clear()
+            try:
+                await asyncio.wait_for(self._lease_poke.wait(), nap)
+            except TimeoutError:
+                pass
+
+    def poke_leases(self) -> None:
+        """Runs the sweeper now (the clock moved, or a lease ended)."""
+        self._lease_poke.set()
 
     # Requests
 
@@ -1054,6 +1527,17 @@ class Scheduler:
                     continue
                 head_wait = self._clock() - head.request_time
                 blocked = head_model is not None and head_model not in loaded
+                if blocked:
+                    # Its load would be planned now: a load that would evict a leased model fails here,
+                    # so a lease-blocked request never becomes the head that holds the queue, and the
+                    # force-load timeout below never overrides a lease.
+                    hit = self.lease_conflicts(head_model, loaded, self._pinned()) # type: ignore[arg-type]
+                    if hit:
+                        self._queue.pop(0)
+                        if not head.future.done():
+                            head.future.set_exception(self._model_leased(f"loading {head_model} would evict", hit))
+                        self._wake.set()
+                        continue
                 # Once a blocked head has waited its grace it holds the queue, so later requests
                 # for the resident model stop jumping it. At a grace of 0 arrival order is absolute.
                 holding = blocked and head_wait >= settings.QUEUE_HEAD_GRACE
@@ -1244,7 +1728,7 @@ class Scheduler:
 
         Returns:
             gpus (readers / writer per GPU), replicas (port -> model, inflight, alive, pid, ready),
-            queue depth, forwards in flight, status
+            queue depth, forwards in flight, status, leases, the pinned set, the models being evicted
         """
         return {
             "gpus": {g: {"readers": self.locks.readers(g), "writer": self.locks.writer_held(g)}
@@ -1256,4 +1740,12 @@ class Scheduler:
             "forwarding": len(self._forwards),
             "status": self.status.value,
             "running": self._running,
+            # P2.7: every lease (ids included: the tests' view, not a listing), the pinned set, evictions under way
+            "leases": [{"id": l.id, "model": l.model, "holder": l.holder, "state": l.state.value, "seq": l.seq,
+                        "live": l.live(self._clock()), "expires_at": l.expires_at, "granted_at": l.granted_at,
+                        "blocked_by": sorted(l.blocked_by)}
+                       for l in sorted(self.leases.by_id.values(), key=lambda l: l.seq)],
+            "pinned": sorted(self._pinned()),
+            "evicting": sorted(self._evicting),
+            "reload_holds": sorted(self._reload_holds),
         }

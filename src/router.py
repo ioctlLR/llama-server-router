@@ -29,9 +29,12 @@ from model_meta import MetaCache
 from pagecache import model_files, resident_bytes
 from procs import Spawner, asyncio_spawner
 from replicas import Placement, detect_num_gpus
-from scheduler import Envelope, ForwardResult, ReloadResult, RouterStopping, Scheduler, Status, StreamQueue
+from leases import Lease
+from scheduler import (Envelope, ForwardResult, LeaseOutcome, ReloadResult, RouterStopping, Scheduler, Status,
+                       StreamQueue)
 
-__all__ = ["LLMRouter", "Status", "Envelope", "HistoryRow", "ForwardResult", "StreamQueue", "ReloadResult"]
+__all__ = ["LLMRouter", "Status", "Envelope", "HistoryRow", "ForwardResult", "StreamQueue", "ReloadResult",
+           "LeaseOutcome"]
 
 HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/webui/monitor/history.db")
 
@@ -219,19 +222,60 @@ class LLMRouter:
 
     # Load / unload / requests (delegated)
 
-    async def load_model(self, model_id: str) -> bool:
+    async def load_model(self, model_id: str, force: bool = False) -> bool:
         """
         Makes model_id resident, evicting per-GPU overflow and spawning replicas
 
         Raises:
             ValueError: If model_id is not a configured model
+            ModelLeased: If it would evict a leased model and force is not set (force revokes those leases)
             RuntimeError: If no replica could be started for the model
         """
-        return await self.scheduler.load_model(model_id)
+        return await self.scheduler.load_model(model_id, force)
 
-    async def unload_model(self, model_id: str) -> None:
-        """Unloads a model by killing all of its replica processes."""
-        await self.scheduler.unload_model(model_id)
+    async def unload_model(self, model_id: str, force: bool = False) -> None:
+        """
+        Unloads a model by killing all of its replica processes
+
+        Raises:
+            ModelLeased: If a live lease pins it and force is not set (force revokes its leases)
+        """
+        await self.scheduler.unload_model(model_id, force)
+
+    # Leases (P2.7; the scheduler owns them, see scheduler.Scheduler.acquire_lease)
+
+    async def acquire_lease(self, model_id: str, holder: str, ttl_s: float, *,
+                            queue: bool = False, load: bool = False) -> LeaseOutcome:
+        """Grants, queues or refuses a lease on model_id (POST /router/leases)."""
+        return await self.scheduler.acquire_lease(model_id, holder, ttl_s, queue=queue, load=load)
+
+    def renew_lease(self, lease_id: str, *, used: bool = False) -> Lease | None:
+        """Extends a live lease; used marks a request carrying its X-Router-Lease header. None if unknown."""
+        return self.scheduler.renew_lease(lease_id, used=used)
+
+    async def wait_lease(self, lease_id: str, wait: float) -> Lease | None:
+        """The long-poll: returns once the lease's state changes or wait seconds pass; None if unknown."""
+        return await self.scheduler.wait_lease(lease_id, wait)
+
+    def release_lease(self, lease_id: str) -> Lease | None:
+        """Ends a lease and forgets its id; None if unknown."""
+        return self.scheduler.release_lease(lease_id)
+
+    def lease_view(self, lease: Lease) -> dict[str, Any]:
+        """One lease as its holder sees it."""
+        return self.scheduler.lease_view(lease)
+
+    def wanted_by(self, lease: Lease) -> list[dict[str, Any]]:
+        """The queued leases this granted lease holds back."""
+        return self.scheduler.wanted_by(lease)
+
+    def lease_listing(self) -> list[dict[str, Any]]:
+        """Every lease, ids redacted."""
+        return self.scheduler.lease_listing()
+
+    def model_snapshot(self) -> dict[str, Any]:
+        """The per-model view: inflight, slots, queued, idle_s, leases; plus the lease queue."""
+        return self.scheduler.model_snapshot()
 
     async def add_request(self, request: Envelope) -> asyncio.Future[ForwardResult]:
         """
