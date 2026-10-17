@@ -157,7 +157,11 @@ def llama(model: Path, **args: Any) -> dict[str, Any]:
     return {"engine": "vk", "args": {"model": str(model), **args}}
 
 
-# the fit runs' argv, as preset keys (tests/fixtures/fit/*.fit.txt, first line)
+# the fit runs' argv, as preset keys (tests/fixtures/fit/*.fit.txt, first line). These are the
+# fixtures' own recorded args and, for the 27B, the benchmark-era IQ3_S-mtp's tensor bytes: the key's
+# numbers and the fixtures agree with each other for that file and preset. They are deliberately NOT
+# the deployed presets (/opt's 27B is now a Q5_K_M at c 100000, np 2; the 35B-A3B at c 250000, np 5),
+# which have no fit fixture yet: producing one is a hardware step (P3-7).
 FIT_ARGS = {
     "27b": {"fa": "on", "b": 4096, "ub": 1024, "c": 400000, "np": 3, "ctk": "q8_0", "ctkd": "q8_0",
             "ctv": "q8_0", "ctvd": "q8_0"},

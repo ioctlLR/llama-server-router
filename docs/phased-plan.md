@@ -1013,7 +1013,14 @@ borne out by these rules: MTP 332 + draft KV 830 MiB, plus an F16 mmproj of
 the vision encoder's compute buffers and misc, which nothing here derives. The
 deployed presets have moved since the fits (27B now Q5_K_M at `c` 100000 /
 `np` 2 with `ngram-mod,draft-mtp` and its mmproj on the host; 35B-A3B at
-`c` 250000 / `np` 5), so P3-7 needs fresh fits.
+`c` 250000 / `np` 5), so P3-7 needs fresh fits. The
+table above is the fixtures' models and argv only (the 27B row is the
+benchmark-era IQ3_S-mtp, no longer on disk). On the current files and `/opt`'s
+presets, with **no oracle** to check them against, the estimator projects VRAM
+(known terms, `misc` excluded): Qwen3.8-27B Q5_K_M 23920 MiB (mmproj 885 on
+the host), Qwen3.6-35B-A3B 25219, Qwen3-Coder-Next 29557 (18827 anon on the
+host), gpt-oss-20b 20758, and Flash-Next 5762 of fixed terms plus its
+engine-reported expert cache.
 
 Built with the local models: Qwen3.8-27B (Q5_K_M) implemented both halves
 against the committed tests (llama.cpp: 21 of 35 passing, three one-line
