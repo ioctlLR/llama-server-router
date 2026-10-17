@@ -419,3 +419,9 @@ def test_planner_evicts_unpinned_first_and_names_a_conflict_only_when_it_must() 
         assert h.sched.state.loaded_models() == {"A", "B"}
     finally:
         h.close()
+
+
+def test_strata_slots_are_the_engines(h: Harness) -> None:
+    """model_snapshot's slots for a Strata model come from StrataRef.slots: a JSON without parallel runs one at a time."""
+    assert h.sched._slots("S") == 1
+    assert h.sched._slots("A") == 2 # np 2 x 1 instance

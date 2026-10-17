@@ -366,3 +366,34 @@ def test_a_restart_only_key_refuses_the_reload_naming_it(tmp_path: Path, key: st
     assert key in str(err.value)
     live = load_config(write(tmp_path, with_(ROUTER, "router.MAX_MODELS_PER_GPU", 2)))
     assert not diff_configs(old, live).affected
+
+
+@pytest.mark.parametrize("body,slots", [
+    ({}, 1), ({"parallel": 1}, 1), ({"parallel": 0}, 1), ({"parallel": True}, 1), ({"parallel": "3"}, 1),
+    ({"parallel": 3}, 3), ({"parallel": 12}, 8),
+    ({"parallel": 12, "args": ["--batch-mtp"]}, 12), ({"parallel": 12, "env": {"STRATA_BATCH_MTP": "1"}}, 12),
+    ({"parallel": 2, "args": ["--batch", "4"]}, 4), ({"parallel": 2, "args": ["--slots", "1"]}, 1),
+])
+def test_strata_slots_follow_the_engine(tmp_path: Path, body: dict, slots: int) -> None:
+    """
+    StrataRef.slots: serve/server.py parallel_args passes the JSON's parallel as --batch unless the args carry
+    --batch / --slots, ignoring a value below 2 or not a whole number; the engine turns a batch below 2 off and caps
+    one above 8 unless --batch-mtp (or STRATA_BATCH_MTP) lifts it.
+    """
+    (tmp_path / "s.json").write_text(json.dumps({"model_name": "S", **body}))
+    (tmp_path / "models").mkdir()
+    tomlw.write(tmp_path / "models" / "S.toml", {"engine": "strata", "config": str(tmp_path / "s.json")})
+    tomlw.write(tmp_path / "router.toml", {"router": {"llm_base_port": 30000},
+                                         "engines": {"strata": {"type": "strata", "venv": "/v"}}})
+    assert load_config(str(tmp_path / "router.toml")).models["S"].strata.slots == slots
+
+
+def test_strata_arg_reads_like_the_engine() -> None:
+    """The last occurrence wins and next() takes whatever follows; numbers are read with C's atoi."""
+    from config import c_atoi, strata_arg
+
+    assert strata_arg(["--kv", "fp16", "--kv", "int8"], "--kv") == "int8"
+    assert strata_arg(["--expert-cache", "--mtp", "/d"], "--expert-cache") == "--mtp"
+    assert strata_arg(["--kv"], "--kv") is None
+    assert strata_arg(["--batch", "2", "--slots", "5"], "--batch", "--slots") == "5"
+    assert [c_atoi(v) for v in ("12", " 7x", "-1", "off", "")] == [12, 7, -1, 0, 0]

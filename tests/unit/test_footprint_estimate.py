@@ -414,8 +414,50 @@ def test_dense_transformer_kv(tmp_path: Path) -> None:
     assert e.term("kv_full", "vram").mib == pytest.approx(24 * 256 * 2 * 8192 / MiB)
     assert e.term("kv_full", "vram").mib == pytest.approx(96.0)
     assert e.term("kv_recurrent", "vram").mib == 0
-    assert e.term("dense_weights", "vram").mib == pytest.approx(20.0 + 4 * 32 / MiB)
+    # no output.weight: token_embd's 10 MiB is also the device's tied output layer
+    assert e.term("dense_weights", "vram").mib == pytest.approx(20.0 + 10.0 + 4 * 32 / MiB)
     assert e.term("compute", "vram").mib == pytest.approx(512 * 1000 * 4 / MiB) # ub default 512
+
+
+def test_tied_embeddings_are_duplicated_on_the_device(tmp_path: Path) -> None:
+    """
+    No output.weight: llama.cpp creates the output layer from token_embd with TENSOR_DUPLICATED
+    (src/models/llama.cpp:45), and the loader allocates the copy in the offloaded output's buffer
+    (src/llama-model-loader.cpp:1371-1386): token_embd counts on the host (input) and on the device.
+    """
+    kv = {"attention.head_count": 8, "attention.head_count_kv": 8, "embedding_length": 1024,
+          "attention.key_length": 128, "attention.value_length": 128}
+    tensors = {"token_embd.weight": mib(100.0), "blk.0.ffn_up.weight": mib(40.0)}
+    tied = write_sparse(tmp_path / "tied.gguf", "llama", kinds=["attention"] * 2, tensors=tensors, kv=kv)
+    untied = write_sparse(tmp_path / "untied.gguf", "llama", kinds=["attention"] * 2, kv=kv,
+                          tensors={**tensors, "output.weight": mib(100.0)})
+    config = configure(tmp_path, {"t": llama(tied, c=4096), "u": llama(untied, c=4096)})
+    t, u = estimate("t", config), estimate("u", config)
+    markers = 2 * 32 / MiB
+    assert t.term("dense_weights", "vram").mib == pytest.approx(40.0 + 100.0 + markers)
+    assert t.term("dense_weights", "vram").inputs["tied_output_bytes"] == mib(100.0)
+    assert t.term("dense_weights", "mapped").mib == pytest.approx(100.0)
+    assert u.term("dense_weights", "vram").mib == pytest.approx(40.0 + 100.0 + markers) # its own output.weight
+    assert u.term("dense_weights", "vram").inputs["tied_output_bytes"] == 0
+    assert u.term("dense_weights", "mapped").mib == pytest.approx(100.0)
+
+
+def test_mtp_draft_layers_when_the_kinds_run_short(tmp_path: Path, weights: dict[str, Path]) -> None:
+    """A layer_kinds shorter than block_count leaves the MTP block's kind unread: it counts as attention, as in the
+    main loop, so its draft KV is kept while its weights count."""
+    import dataclasses
+
+    from footprint.gguf_meta import read_gguf_meta
+
+    def short(path: str) -> Any:
+        m = read_gguf_meta(path)
+        return dataclasses.replace(m, layer_kinds=m.layer_kinds[:64])
+
+    config = configure(tmp_path, {"m": llama(weights["27b"], **FIT_ARGS["27b"], **{"spec-type": "draft-mtp"})})
+    e = estimate("m", config, read=short)
+    assert e.term("kv_draft", "vram").inputs["layers"] == [64]
+    assert e.term("kv_draft", "vram").mib == pytest.approx(4 * 512 * 34 / 32 * 400128 / MiB)
+    assert e.term("mtp", "vram").mib == pytest.approx(332.3, abs=0.01)
 
 
 def test_ctk_and_ctv_apply_to_k_and_v(tmp_path: Path) -> None:
@@ -646,7 +688,8 @@ def test_strata_without_the_expert_tier(tmp_path: Path, flash_next: Path) -> Non
     assert e.term("experts", "mapped").mib == pytest.approx(EXPERT_TABLE_MIB, abs=0.01)
     assert e.term("mtp", "vram").mib == 0 # no --mtp
     assert e.term("kv_full", "vram").mib == pytest.approx(12 * 2 * 512 * 2 * 50000 / MiB) # fp16, one slot
-    assert e.term("compute", "vram").mib == 700
+    compute = e.term("compute", "vram") # the reserve shapes only the auto cache: not booked here
+    assert compute.mib is None and compute.source == "measured"
     assert e.vram_reserve_mib is None and e.expert_residual_mib(32000.0) is None
 
 
@@ -661,6 +704,23 @@ def test_strata_slots_and_kv_types(tmp_path: Path, flash_next: Path) -> None:
     assert k8v4.term("kv_full", "vram").mib == pytest.approx(12 * 816 * 50000 / MiB)
     fixed = strata_estimate(tmp_path / "n", strata_args(flash_next, "--expert-cache", "4096"))
     assert fixed.term("experts", "vram").mib is None and fixed.vram_reserve_mib is None
+    assert fixed.term("compute", "vram").mib is None
+    capped = strata_estimate(tmp_path / "c", strata_args(flash_next), parallel=12) # the engine runs at most 8
+    assert capped.term("kv_recurrent", "vram").mib == pytest.approx(36 * 8 * 817152 * 4 / MiB)
+    with pytest.raises(ValueError, match="INT8"):
+        strata_estimate(tmp_path / "u", strata_args(flash_next, "--kv", "INT8")) # the engine refuses it too
+
+
+@pytest.mark.parametrize("value,on,auto", [
+    ("auto", True, True), ("-1", True, True), ("4096", True, False),
+    ("0", False, False), ("off", False, False), ("none", False, False),
+    ("--mtp", False, False), # a bare flag: the engine's next() takes the following option, atoi reads 0
+])
+def test_strata_expert_cache_values(tmp_path: Path, flash_next: Path, value: str, on: bool, auto: bool) -> None:
+    """--expert-cache as generate.cpp:1753-1755 parses it: "auto" is -1, anything else atoi(); < 0 sizes itself."""
+    e = strata_estimate(tmp_path, strata_args(flash_next, "--expert-cache", value, "/srv/mtp"))
+    assert (e.term("experts", "vram").mib is None) == on
+    assert (e.vram_reserve_mib == 700) == auto and (e.vram_reserve_mib is None) == (not auto)
 
 
 def test_strata_needs_its_native_gguf(tmp_path: Path) -> None:

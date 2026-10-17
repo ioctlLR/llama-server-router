@@ -21,7 +21,8 @@ derived (misc). ``Estimate.total(tier)`` sums the known terms only;
 - ``dense_weights``: every tensor that is not a routed expert (``*_exps``)
   and not in the trailing ``nextn_predict_layers`` blocks. ``token_embd.weight``
   (and a ``per_layer_token_embd.weight``) stays on the host, the rest is
-  ``vram``. Host-side weights are ``mapped`` under ``load-mode`` auto / mmap /
+  ``vram``; a file with no ``output.weight`` (tied embeddings) also puts
+  ``token_embd``'s bytes on ``vram``, the output layer's copy. Host-side weights are ``mapped`` under ``load-mode`` auto / mmap /
   mmap+mlock (llama.cpp's default is auto: mmap), else ``host``.
 - ``experts``: the ``*_exps`` tensors outside the MTP blocks; those of blocks
   ``< n-cpu-moe`` (every block under ``cpu-moe``) on the host tier, the rest
@@ -65,8 +66,10 @@ q4_1 20/32, q5_0 22/32, q5_1 24/32, iq4_nl 18/32.
 
 **Strata** (its own engine, not llama.cpp's allocator): the fixed terms plus
 the residual its reserve implies (phased-plan, P3 scope), from the engine
-JSON's args and its ``--native`` GGUF (a model with none is a ValueError).
-``parallel`` is the JSON's (default 1), the cells ``--max-context``.
+JSON's args (``config.StrataRef``'s typed fields, read the way the engine
+parses them: ``config.strata_arg``) and its ``--native`` GGUF (a model with
+none is a ValueError). The slots are ``StrataRef.slots`` (the engine's rule),
+the cells ``--max-context``.
 
 - ``dense_weights``: ``vram``, every dense tensor but the n-gram table,
   ``token_embd`` included (where Strata keeps it is not read here: noted).
@@ -78,8 +81,8 @@ JSON's args and its ``--native`` GGUF (a model with none is a ValueError).
   700), the prompt path's buffers and the draft head
   (``src/program/generate.cpp:4337-4347``), so it is the residual
   ``Estimate.expert_residual_mib(free)`` gives, and ``vram_reserve_mib`` is set;
-  a slot count N is N blobs of a size the engine knows. Off (the default):
-  0. The table itself (the ``*_exps`` tensors) is ``mapped`` (read from the
+  a slot count N is N blobs of a size the engine knows. Off (absent, or a
+  value atoi reads as 0: ``generate.cpp:1753-1755``): 0. The table itself (the ``*_exps`` tensors) is ``mapped`` (read from the
   files), or ``host`` with ``mib`` None under ``--resident-experts`` (the
   experts the VRAM cache does not hold, copied into RAM); its size is in
   ``inputs["expert_table_mib"]``.
@@ -93,8 +96,9 @@ JSON's args and its ``--native`` GGUF (a model with none is a ValueError).
   (``attention.compress_ratios``) and the indexer shrink it is Strata's and not
   read from the files: noted, never guessed.
 - ``kv_recurrent``: llama.cpp's rule (f32 state x parallel), assumed: noted.
-- ``compute``: ``vram``, the reserve: what the auto cache leaves for graphs,
-  the hit scratch and the head.
+- ``compute``: ``vram``, under the auto cache the reserve (what it leaves for
+  graphs, the hit scratch and the head); otherwise None, measured: the reserve
+  shapes only the auto cache.
 - ``misc``: ``vram``, None.
 """
 
@@ -311,6 +315,8 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
                 experts_vram += size
         else:
             dense_vram += size
+    tied = _tied_output_bytes(meta)
+    dense_vram += tied
     draft_meta: GGUFMeta | None = None
     mtp_host = 0.0
     if facts.model_draft:
@@ -320,6 +326,7 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
                 mtp_host += size
             else:
                 mtp_vram += size
+        mtp_vram += _tied_output_bytes(draft_meta)
 
     # -- mmproj
     mmproj_tier: Tier = "host" if (facts.mmproj_offload is False or facts.no_mmproj_offload) else "vram"
@@ -405,7 +412,9 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
             else:
                 kv_draft += len(draft_rec) * np * d_state / MiB
     elif draft_mtp:
-        draft_layers = [i for i in range(mtp_start, len(meta.layer_kinds)) if i < len(meta.layer_kinds) and meta.layer_kinds[i] == "attention"]
+        # a block the kinds do not cover counts as attention, as in the main loop (an MTP block is full attention)
+        draft_layers = [i for i in range(mtp_start, n_layer)
+                        if (meta.layer_kinds[i] if i < len(meta.layer_kinds) else "attention") == "attention"]
         kv_draft = sum(_layer_kv_bytes(meta, i, kd, vd) for i in draft_layers) * cells / MiB
 
     # -- compute
@@ -417,8 +426,9 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
     host_side = "mmap'd (page cache, reclaimable)" if host_tier == "mapped" else "read in (anonymous)"
     terms = (
         Term("dense_weights", "vram", dense_vram / MiB,
-             f"the non-expert tensors outside the MTP blocks, {dense_vram} B of tensor bytes, fully offloaded", "gguf",
-             {"bytes": dense_vram}),
+             (f"the non-expert tensors outside the MTP blocks, {dense_vram} B of tensor bytes, fully offloaded"
+              + (f", token_embd's {tied} B among them as the tied output layer (no output.weight)" if tied else "")),
+             "gguf", {"bytes": dense_vram, "tied_output_bytes": tied}),
         Term("dense_weights", host_tier, dense_host / MiB,
              f"the token embeddings stay on the host ({host_side} under load-mode {facts.load_mode!r}), {dense_host} B", "gguf",
              {"bytes": dense_host, "load_mode": facts.load_mode}),
@@ -463,6 +473,20 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
     return Estimate(model=cfg.id, engine="llama.cpp", terms=terms, notes=tuple(notes))
 
 
+def _tied_output_bytes(meta: GGUFMeta) -> int:
+    """
+    token_embd's bytes again when the file has no output.weight: llama.cpp then
+    creates the output layer from token_embd with TENSOR_DUPLICATED
+    (src/models/qwen35.cpp:51-53, llama.cpp:45 and the other archs), and the
+    loader allocates that copy in the output layer's buffer, the device's when
+    it is offloaded, rather than reusing the host-side input tensor
+    (src/llama-model-loader.cpp:1371-1386)
+    """
+    if "output.weight" in meta.tensor_bytes:
+        return 0
+    return meta.tensor_bytes.get("token_embd.weight", 0)
+
+
 def _is_swa(i: int, pattern: int | list[bool] | None) -> bool:
     """Whether layer i is a sliding-window layer (a bool list: True = SWA; an int n: i % n < n - 1)."""
     if pattern is None:
@@ -480,15 +504,6 @@ STRATA_KV_BYTES: dict[str, tuple[float, float]] = {
     "q4": (18.0 / 32, 18.0 / 32),
     "k8v4": (1.0 + 2.0 / 64, 18.0 / 32),
 }
-STRATA_DEFAULT_RESERVE_MIB = 700
-
-
-def _strata_arg(args: tuple[str, ...], flag: str) -> str | None:
-    """The value after flag in a Strata args list, None when the flag is absent."""
-    for i, a in enumerate(args):
-        if a == flag:
-            return args[i + 1] if i + 1 < len(args) else None
-    return None
 
 
 def _nonzero(value: Any) -> bool:
@@ -500,11 +515,11 @@ def _nonzero(value: Any) -> bool:
 
 def _estimate_strata(cfg: ModelCfg, read: Reader) -> Estimate:
     """The Strata projection (the module docstring's Strata list), one (name, tier) term each."""
-    args = cfg.strata.args
-    if not cfg.strata.native:
+    ref = cfg.strata
+    if not ref.native:
         raise ValueError(f"{cfg.id}: the Strata config names no --native GGUF")
-    meta = read(cfg.strata.native)
-    parallel = cfg.strata.parallel or 1
+    meta = read(ref.native)
+    parallel = ref.slots # the engine's own rule (StrataRef.slots)
     cells = cfg.strata.max_context
     notes: list[str] = []
 
@@ -521,11 +536,13 @@ def _estimate_strata(cfg: ModelCfg, read: Reader) -> Estimate:
     notes.append("where Strata keeps the token embeddings is not read here: they count in dense_weights on the card")
 
     # -- the expert cache: engine-reported whenever on; auto is the residual its reserve implies
-    cache = _strata_arg(args, "--expert-cache")
-    cache_on = cache is not None and cache != "0"
-    reserve = int(_strata_arg(args, "--vram-reserve-mib") or STRATA_DEFAULT_RESERVE_MIB)
-    if cache_on:
-        if cache == "auto":
+    # --expert-cache in the engine's encoding (generate.cpp:1753-1755): auto (or any negative) sizes itself
+    # (generate.cpp:4305), 0 (absent, "0", "off" or anything atoi reads as 0) is off, N is N slots
+    cache = ref.expert_cache
+    auto = cache < 0
+    reserve = ref.reserve_mib
+    if cache != 0:
+        if auto:
             experts_vram_rule = ("engine-reported (P3-5): auto takes what is free at its start, less the fixed "
                                  f"terms, the {reserve} MiB reserve, the prompt path's buffers and the draft head: "
                                  "the residual Estimate.expert_residual_mib(free) gives")
@@ -536,10 +553,10 @@ def _estimate_strata(cfg: ModelCfg, read: Reader) -> Estimate:
     else:
         experts_vram_mib, experts_vram_source = 0.0, "strata args"
         experts_vram_rule = "the expert cache is off, so no experts on the card"
-    vram_reserve_mib = reserve if cache == "auto" else None
+    vram_reserve_mib = reserve if auto else None
 
     # -- the expert table itself: mapped from the files, or copied into RAM under --resident-experts
-    resident = "--resident-experts" in args
+    resident = ref.resident_experts
     if resident:
         expert_tier: Tier = "host"
         expert_mib: float | None = None
@@ -550,14 +567,14 @@ def _estimate_strata(cfg: ModelCfg, read: Reader) -> Estimate:
         expert_rule = f"the expert table read from the files, {expert_table_mib:.2f} MiB (page cache, reclaimable)"
 
     # -- the draft head
-    mtp_on = "--mtp" in args
+    mtp_on = ref.mtp is not None
 
     # -- KV: the full-attention layers, one stream of max_context cells per slot
     full_layers = [i for i, kind in enumerate(meta.layer_kinds) if kind == "attention"]
-    kv = _strata_arg(args, "--kv") or "fp16"
-    if kv.lower() not in STRATA_KV_BYTES:
+    kv = ref.kv or "fp16" # the engine's default; it refuses any other spelling (generate.cpp:2170-2171)
+    if kv not in STRATA_KV_BYTES:
         raise ValueError(f"{cfg.id}: unknown Strata --kv {kv!r} (known: {', '.join(sorted(STRATA_KV_BYTES))})")
-    kb, vb = STRATA_KV_BYTES[kv.lower()]
+    kb, vb = STRATA_KV_BYTES[kv]
     kv_full = sum(_layer_kv_bytes(meta, i, kb, vb) for i in full_layers) * cells * parallel / MiB
     if any(_nonzero(v) for k, v in meta.arch_kv.items() if k.endswith("attention.compress_ratios")):
         notes.append("compressed attention (attention.compress_ratios) and the indexer may shrink kv_full: "
@@ -595,9 +612,13 @@ def _estimate_strata(cfg: ModelCfg, read: Reader) -> Estimate:
              (f"{len(rec_layers)} recurrent layers x {parallel} slots x {state_bytes} B of f32 state, "
               "llama.cpp's rule assumed for Strata" if rec_layers else "no recurrent layers"), "rule",
              {"layers": rec_layers, "parallel": parallel, "state_bytes": state_bytes}),
-        Term("compute", "vram", float(reserve),
-             f"the reserve: what the auto expert cache leaves for the graphs, the hit scratch and the head, {reserve} MiB",
-             "strata args", {"vram_reserve_mib": reserve}),
+        (Term("compute", "vram", float(reserve),
+              f"the reserve: what the auto expert cache leaves for the graphs, the hit scratch and the head, {reserve} MiB",
+              "strata args", {"vram_reserve_mib": reserve})
+         if auto else
+         Term("compute", "vram", None,
+              "the graphs, the prompt path's buffers and the scratch: measured, not derived (--vram-reserve-mib "
+              "shapes only the auto expert cache)", "measured", {"vram_reserve_mib": ref.vram_reserve_mib})),
         Term("misc", "vram", None, "the runtime context and allocator slack: measured, not derived", "measured", {}),
     )
     return Estimate(model=cfg.id, engine="strata", terms=terms, notes=tuple(notes), vram_reserve_mib=vram_reserve_mib)
