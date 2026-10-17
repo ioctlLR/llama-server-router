@@ -226,9 +226,24 @@ PRESET_KEYS: dict[str, tuple[str, ...]] = {
     "no_jinja": ("no-jinja",),
     "chat_template": ("chat-template",),
     "chat_template_file": ("chat-template-file",),
+    # the footprint estimator's (P3-4: footprint/estimate.py)
+    "batch_size": ("b", "batch-size"),
+    "ubatch_size": ("ub", "ubatch-size"),
+    "n_cpu_moe": ("ncmoe", "n-cpu-moe"),
+    "cpu_moe": ("cmoe", "cpu-moe"),
+    "ctkd": ("ctkd", "cache-type-k-draft", "spec-draft-type-k"),
+    "ctvd": ("ctvd", "cache-type-v-draft", "spec-draft-type-v"),
+    "spec_type": ("spec-type",),
+    "model_draft": ("md", "model-draft", "spec-draft-model"),
+    "mmproj_offload": ("mmproj-offload",),
+    "no_mmproj_offload": ("no-mmproj-offload",),
+    "swa_full": ("swa-full",),
+    "load_mode": ("lm", "load-mode"),
 }
-_INT_KEYS = {"ctx_size", "parallel", "cram", "kv_unified_per_slot", "n_predict"}
-_BOOL_KEYS = {"kv_unified", "no_kv_unified", "jinja", "no_jinja"}
+_INT_KEYS = {"ctx_size", "parallel", "cram", "kv_unified_per_slot", "n_predict", "batch_size", "ubatch_size",
+             "n_cpu_moe"}
+_BOOL_KEYS = {"kv_unified", "no_kv_unified", "jinja", "no_jinja", "cpu_moe", "mmproj_offload", "no_mmproj_offload",
+              "swa_full"}
 _BOOLS = {"true": True, "false": False} # what ini_value writes for a TOML bool
 # Strata's own default when its JSON passes no --max-context (serve/server.py)
 STRATA_DEFAULT_MAX_CONTEXT = 4096
@@ -260,6 +275,18 @@ class PresetFacts:
     no_jinja: bool | None = None
     chat_template: str | None = None # a builtin template's name: the router cannot render it
     chat_template_file: str | None = None # replaces the GGUF's tokenizer.chat_template
+    batch_size: int | None = None # "b" / "batch-size" (llama.cpp default 2048)
+    ubatch_size: int | None = None # "ub" / "ubatch-size" (llama.cpp default 512, at most b)
+    n_cpu_moe: int | None = None # "ncmoe" / "n-cpu-moe": the routed experts of the first N blocks stay on the host
+    cpu_moe: bool | None = None # "cmoe" / "cpu-moe": every block's routed experts stay on the host
+    ctkd: str | None = None # the draft context's K cache type (default f16)
+    ctvd: str | None = None # the draft context's V cache type (default f16)
+    spec_type: str | None = None # comma-separated speculative types; draft-mtp loads the GGUF's nextn blocks
+    model_draft: str | None = None # "md": a separate draft model file
+    mmproj_offload: bool | None = None # llama-server's default is on; false or no-mmproj-offload keeps it on the host
+    no_mmproj_offload: bool | None = None
+    swa_full: bool | None = None # a sliding-window layer gets the full context's cache
+    load_mode: str | None = None # "lm" / "load-mode": auto and mmap map the host-side weights, none reads them in
 
     @property
     def auto_slots(self) -> bool:
