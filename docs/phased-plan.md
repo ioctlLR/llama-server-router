@@ -18,9 +18,17 @@ reviewed twice, 7 findings fixed; see "P3-4 estimator" under P3); P3-5 is next.
 **`/opt` updated to `dd11b31` 2026-10-16** (P2.7 leases with `revoked_by`,
 P3-4), backup `~/backups/llama-server-router-opt-2026-10-16b.tar.gz`: the
 router was stopped by SIGHUP (terminal: clean shutdown, VRAM back to the
-57 MiB floor), no new dependencies, all five model files load. **Not started
-yet**, so the soak (`soak-exercise.py`) and the first live lease checks are
-still to run. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+57 MiB floor), no new dependencies, all five model files load. Soak on the
+deployed code: `soak-exercise.py --card card0` passed 21/21 with Andrew's
+untee'd start, then 22/22 with `--log router.log` after a restart under
+`run.sh | tee` (worker stderr reaches the log). **First live lease, 2026-10-16:**
+a `claude -p` session drove external-subagents' MCP (`list_models`,
+`router_status`, `list_profiles`, `delegate` research job with `on_busy:
+queue`, `job_status`) in a scratch repo. The job (`j-4c2c18`, on the resident
+Flash-Next, nothing evicted) took a lease granted at once, kept it renewed by
+its `X-Router-Lease` traffic for ~16 s, released it, and `/router/leases` was
+empty again. The router was then stopped (Ctrl-C in its tab), nothing left
+running. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
