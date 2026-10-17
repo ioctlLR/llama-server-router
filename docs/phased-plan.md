@@ -13,8 +13,8 @@ into `configs/router.toml` + `configs/models/`, the old files left beside them,
 no new dependencies. `soak-exercise.py --card card0` passed 20/20 (the R9700 is
 `card0` since a reboot, no longer `card1`), and a no-change `POST /router/reload`
 answered with nothing affected. **P2.7 (model leases) merged 2026-10-16**
-(`899182e`), not deployed. **P3-4 (the estimator) built 2026-10-16** on
-`claude/p3-4-estimator-b77f09`, not merged (see "P3-4 estimator" under P3); P3-5 is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+(`899182e`). **P3-4 (the estimator) merged 2026-10-16** (`4b05e65`,
+reviewed twice, 7 findings fixed; see "P3-4 estimator" under P3); P3-5 is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
