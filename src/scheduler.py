@@ -1417,14 +1417,15 @@ class Scheduler:
         """
         The model's generation slots across its instances: np x instances
 
-        From the preset's np (a Strata JSON's parallel). None when the engine
-        picks the count (np unset or -1, or a Strata JSON without parallel):
-        the router does not ask the replica for it.
+        From the preset's np, or a Strata model's slots by the engine's own
+        rule (StrataRef.slots: its JSON's parallel or --batch, 1 below 2,
+        capped at 8). None when llama-server picks the count (np unset or
+        -1): the router does not ask the replica for it.
         """
         cfg = self.config.models.get(model_id)
         if cfg is None:
             return None
-        per = cfg.strata.parallel if cfg.strata is not None else (None if cfg.facts.auto_slots else cfg.facts.parallel)
+        per = cfg.strata.slots if cfg.strata is not None else (None if cfg.facts.auto_slots else cfg.facts.parallel)
         return per * cfg.instances if per else None
 
     def model_snapshot(self) -> dict[str, Any]:

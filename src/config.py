@@ -226,12 +226,29 @@ PRESET_KEYS: dict[str, tuple[str, ...]] = {
     "no_jinja": ("no-jinja",),
     "chat_template": ("chat-template",),
     "chat_template_file": ("chat-template-file",),
+    # the footprint estimator's (P3-4: footprint/estimate.py)
+    "batch_size": ("b", "batch-size"),
+    "ubatch_size": ("ub", "ubatch-size"),
+    "n_cpu_moe": ("ncmoe", "n-cpu-moe"),
+    "cpu_moe": ("cmoe", "cpu-moe"),
+    "ctkd": ("ctkd", "cache-type-k-draft", "spec-draft-type-k"),
+    "ctvd": ("ctvd", "cache-type-v-draft", "spec-draft-type-v"),
+    "spec_type": ("spec-type",),
+    "model_draft": ("md", "model-draft", "spec-draft-model"),
+    "mmproj_offload": ("mmproj-offload",),
+    "no_mmproj_offload": ("no-mmproj-offload",),
+    "swa_full": ("swa-full",),
+    "load_mode": ("lm", "load-mode"),
 }
-_INT_KEYS = {"ctx_size", "parallel", "cram", "kv_unified_per_slot", "n_predict"}
-_BOOL_KEYS = {"kv_unified", "no_kv_unified", "jinja", "no_jinja"}
+_INT_KEYS = {"ctx_size", "parallel", "cram", "kv_unified_per_slot", "n_predict", "batch_size", "ubatch_size",
+             "n_cpu_moe"}
+_BOOL_KEYS = {"kv_unified", "no_kv_unified", "jinja", "no_jinja", "cpu_moe", "mmproj_offload", "no_mmproj_offload",
+              "swa_full"}
 _BOOLS = {"true": True, "false": False} # what ini_value writes for a TOML bool
 # Strata's own default when its JSON passes no --max-context (serve/server.py)
 STRATA_DEFAULT_MAX_CONTEXT = 4096
+STRATA_DEFAULT_RESERVE_MIB = 700 # generate.cpp's vram_reserve_mib without --vram-reserve-mib
+STRATA_PARALLEL_MAX = 8 # serve/server.py PARALLEL_MAX: the engine's batch window (kVerifyMaxT)
 _SPELLING = {spelling: name for name, spellings in PRESET_KEYS.items() for spelling in spellings}
 # llama.cpp's preset grammar (common/preset.cpp): ident ::= [a-zA-Z_] [a-zA-Z0-9_.-]*, and any
 # ';' or '#' in a value starts a comment, so neither can be written into the generated INI.
@@ -260,6 +277,18 @@ class PresetFacts:
     no_jinja: bool | None = None
     chat_template: str | None = None # a builtin template's name: the router cannot render it
     chat_template_file: str | None = None # replaces the GGUF's tokenizer.chat_template
+    batch_size: int | None = None # "b" / "batch-size" (llama.cpp default 2048)
+    ubatch_size: int | None = None # "ub" / "ubatch-size" (llama.cpp default 512, at most b)
+    n_cpu_moe: int | None = None # "ncmoe" / "n-cpu-moe": the routed experts of the first N blocks stay on the host
+    cpu_moe: bool | None = None # "cmoe" / "cpu-moe": every block's routed experts stay on the host
+    ctkd: str | None = None # the draft context's K cache type (default f16)
+    ctvd: str | None = None # the draft context's V cache type (default f16)
+    spec_type: str | None = None # comma-separated speculative types; draft-mtp loads the GGUF's nextn blocks
+    model_draft: str | None = None # "md": a separate draft model file
+    mmproj_offload: bool | None = None # llama-server's default is on; false or no-mmproj-offload keeps it on the host
+    no_mmproj_offload: bool | None = None
+    swa_full: bool | None = None # a sliding-window layer gets the full context's cache
+    load_mode: str | None = None # "lm" / "load-mode": auto and mmap map the host-side weights, none reads them in
 
     @property
     def auto_slots(self) -> bool:
@@ -392,9 +421,58 @@ class StrataRef:
     vision: bool = False
     max_context: int = STRATA_DEFAULT_MAX_CONTEXT # --max-context: the per-request window
     template: str | None = None # <tokenizer>/chat_template.jinja: the pack template Strata renders
-    parallel: int | None = None # the JSON's parallel: its generation slots (None: unset)
+    parallel: int | None = None # the JSON's parallel as written (None: unset); slots is what the engine runs
     args: tuple[str, ...] = ()
     sha256: str = ""
+    # the engine args the footprint estimator reads (strata_arg: the engine's own parse)
+    kv: str | None = None # --kv: fp16 (the engine's default), int8, q4_0 / q4, k8v4
+    expert_cache: int = 0 # --expert-cache in the engine's encoding: < 0 auto, 0 off (absent), N slots
+    vram_reserve_mib: int | None = None # --vram-reserve-mib as given (the engine's default otherwise)
+    mtp: str | None = None # --mtp: the draft head's directory
+    resident_experts: bool = False # --resident-experts: uncached experts copied into RAM
+    batch: int | None = None # --batch / --slots in the args, which the JSON's parallel then does not override
+    batch_mtp: bool = False # --batch-mtp, or STRATA_BATCH_MTP in the JSON's env: the slot cap lifted
+
+    @property
+    def slots(self) -> int:
+        """
+        The requests the engine decodes together, by its own rule
+
+        serve/server.py parallel_args passes the JSON's parallel as --batch
+        unless the args carry --batch / --slots, ignoring a value below 2 or
+        not a whole number; the engine turns a batch below 2 off and caps one
+        above STRATA_PARALLEL_MAX unless --batch-mtp (generate.cpp:3881-3892).
+        """
+        n = self.batch if self.batch is not None else self.parallel
+        if n is None or n < 2:
+            return 1
+        return n if self.batch_mtp else min(n, STRATA_PARALLEL_MAX)
+
+    @property
+    def reserve_mib(self) -> int:
+        """--vram-reserve-mib, or the engine's default (generate.cpp's vram_reserve_mib = 700)."""
+        return self.vram_reserve_mib if self.vram_reserve_mib is not None else STRATA_DEFAULT_RESERVE_MIB
+
+
+def c_atoi(text: str) -> int:
+    """C's atoi, which Strata's parser reads numbers with: leading spaces, a sign, digits; 0 when none."""
+    m = re.match(r"\s*([+-]?\d+)", text)
+    return int(m.group(1)) if m else 0
+
+
+def strata_arg(args: tuple[str, ...] | list[str], *flags: str) -> str | None:
+    """
+    The value Strata's engine reads for a flag: the argument after its last occurrence
+
+    generate.cpp's parser assigns each occurrence in turn, so the last wins,
+    and its next() takes whatever follows, another flag included. Several
+    flags name one option (--batch and --slots).
+    """
+    value = None
+    for i, a in enumerate(args[:-1]):
+        if a in flags:
+            value = args[i + 1]
+    return value
 
 
 def _strata_ref(model_id: str, model_path: str, config: str) -> StrataRef:
@@ -417,8 +495,8 @@ def _strata_ref(model_id: str, model_path: str, config: str) -> StrataRef:
                           f"not {model_id!r} (Strata has no flag for the name, so the file must match)")
     args = data.get("args") if isinstance(data.get("args"), list) else []
     args = tuple(str(a) for a in args)
-    native = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--native"), None)
-    max_context = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--max-context"), None)
+    native = strata_arg(args, "--native")
+    max_context = strata_arg(args, "--max-context")
     if max_context is not None and not (max_context.isdigit() and int(max_context) > 0):
         raise ConfigError(f"{model_path}: config {path!r} passes --max-context {max_context!r}, not a positive integer")
     log = data.get("log") if isinstance(data.get("log"), str) else None
@@ -428,7 +506,23 @@ def _strata_ref(model_id: str, model_path: str, config: str) -> StrataRef:
     return StrataRef(config=path, log=log, native=native, vision=bool(data.get("vision")), parallel=parallel,
                      template=os.path.join(tokenizer, "chat_template.jinja") if tokenizer else None,
                      max_context=int(max_context) if max_context is not None else STRATA_DEFAULT_MAX_CONTEXT,
-                     args=args, sha256=hashlib.sha256(raw).hexdigest())
+                     args=args, sha256=hashlib.sha256(raw).hexdigest(), **_strata_engine_args(args, data))
+
+
+def _strata_engine_args(args: tuple[str, ...], data: dict[str, Any]) -> dict[str, Any]:
+    """The StrataRef fields read from the engine args (generate.cpp's parse, through strata_arg)."""
+    cache = strata_arg(args, "--expert-cache")
+    reserve = strata_arg(args, "--vram-reserve-mib")
+    batch = strata_arg(args, "--batch", "--slots")
+    env = data.get("env") if isinstance(data.get("env"), dict) else {}
+    batch_mtp_env = str(env.get("STRATA_BATCH_MTP", ""))
+    return {"kv": strata_arg(args, "--kv"),
+            "expert_cache": 0 if cache is None else -1 if cache == "auto" else c_atoi(cache),
+            "vram_reserve_mib": c_atoi(reserve) if reserve is not None else None,
+            "mtp": strata_arg(args, "--mtp"),
+            "resident_experts": "--resident-experts" in args,
+            "batch": c_atoi(batch) if batch is not None else None,
+            "batch_mtp": "--batch-mtp" in args or batch_mtp_env not in ("", "0")}
 
 
 # ---------------------------------------------------------------------------

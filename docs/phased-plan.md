@@ -13,7 +13,8 @@ into `configs/router.toml` + `configs/models/`, the old files left beside them,
 no new dependencies. `soak-exercise.py --card card0` passed 20/20 (the R9700 is
 `card0` since a reboot, no longer `card1`), and a no-change `POST /router/reload`
 answered with nothing affected. **P2.7 (model leases) merged 2026-10-16**
-(`899182e`), not deployed; P3-4 is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
+(`899182e`), not deployed. **P3-4 (the estimator) built 2026-10-16** on
+`claude/p3-4-estimator-b77f09`, not merged (see "P3-4 estimator" under P3); P3-5 is next. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
 ## Where we are (2026-10-08)
@@ -927,6 +928,112 @@ nothing loaded: card1 `mem_info_vram_used` = 57 MiB) as `--baseline-mib 57`:
   `llama-fit-params` for each llama.cpp model on the empty card (see its
   README for what the fit leaves out: `mmproj` and the MTP draft model, so
   27B's projected 25571 MiB undercounts its measured 30526 MiB).
+
+### P3-4 estimator: build results (2026-10-16)
+
+`src/footprint/estimate.py`, `estimate(model_id, config) -> Estimate`, pinned by
+`tests/unit/test_footprint_estimate.py`. A pure function over the loaded config
+and the files; no endpoint (P3-6) and no decision reads it. One `Term` per row
+of `scheduler-budgets.md`'s table per tier (`vram`, `host` = anon, `mapped`),
+each with its rule (numbers filled in), source and inputs; `mib` is `None` for a
+term not estimated here, and `Estimate.total(tier)` / `unknown(tier)` keep the two
+apart. The names P3-6 and P3-7 key on: `dense_weights`, `experts`, `mtp`,
+`mmproj`, `kv_full`, `kv_swa`, `kv_recurrent`, `kv_draft`, `compute`, `misc`,
+`ngram_table`; a llama.cpp estimate always carries the same 14 `(name, tier)`
+pairs, zeros included, a Strata one its 9.
+
+Against the fit oracle (`tests/fixtures/fit/`), from sparse GGUFs carrying each
+model's real layer pattern and tensor bytes (`tests/core/gguf_sparse.py`: the
+header declares real-sized tensors over a hole, so the 11 GiB 27B takes a few
+KiB; the 35B-A3B's and Coder-Next's bytes read off the files on this box, the
+27B's, an IQ3_S-mtp no longer on disk, from Andrew's reconciliation). Tolerance
+1 MiB on weights and KV (the fit prints integer MiB):
+
+| model | device weights est / fit | host weights est / fit | KV est (full + recurrent) / fit | compute est / fit |
+|---|---|---|---|---|
+| Qwen3.8-27B (3:1 hybrid, dense FFN) | 10827.4 / 10827 | 388.4 / 388 | 13734.4 (13285.5 + 448.9) / 13734 | 970 / 1010 (−4%) |
+| Qwen3.6-35B-A3B (MoE, 3:1) | 19399.3 / 19399 | 515.3 / 515 | 4340.2 (4151.7 + 188.4) / 4340 | 1940 / 2753 (−30%) |
+| Qwen3-Coder-Next (MoE, 3:1, `n-cpu-moe` 26) | 17816.0 / 17816 | 18827.3 / 18827 | 9366.8 (9216.0 + 150.8) / 9366 | 2374 / 2808 (−15%) |
+
+The uniform `n_layer × n_kv_head` formula would put the 27B's KV at 53972 MiB,
+3.9× the fit; the per-layer rule lands within 0.4 MiB. A dense transformer
+(every block full attention, per-layer `n_head_kv`) and sliding-window layers
+(bool or int pattern, unified or not, `swa-full`) are pinned with hand-computed
+cases.
+
+Decisions beyond the card:
+- **The preset keys the estimator reads are typed** (`config.PRESET_KEYS`):
+  `b`, `ub`, `n-cpu-moe`, `cpu-moe`, `ctkd`/`ctvd`, `spec-type`, `md`,
+  `mmproj-offload`/`no-mmproj-offload`, `swa-full`, `lm`/`load-mode`, by every
+  spelling llama.cpp accepts; the integers and bools are now checked at load,
+  and two spellings of one of them in a section are refused. `ngl` stays
+  untyped (llama.cpp takes `auto`/`all`): full offload is assumed, which every
+  deployed preset sets.
+- **Cells follow llama.cpp, not just `c`**: `n_ctx = pad256(c)`, and without
+  `kv-unified` `np` streams of `pad256(n_ctx / np)` (`src/llama-context.cpp:377-392`);
+  `c` unset is `np × kv-unified-per-slot` when that is set (llama-server sizes
+  the pool from it only then, `tools/server/server.cpp:176-185`), else the
+  training context; `np` auto is 4 unified slots. A sliding-window layer's
+  stream is `pad256(min(stream, n_swa × (np if unified else 1) + n_ubatch))`
+  (`src/llama-kv-cache-iswa.cpp:73`). A window with no pattern in the file
+  takes llama.cpp's per-arch default (`SWA_ARCH_PATTERN`, the `n` of
+  `load_swa_pattern(ml, n)` in `src/models/<arch>.cpp`): `/opt`'s gpt-oss-20b
+  writes a 128 window and no pattern, and counting all 24 layers as full gave
+  it 16320 MiB of KV where alternating gives 8303. An arch outside the table
+  counts as full attention, an overestimate the estimate notes.
+- **MTP and drafts**: the MTP blocks are 0 unless `spec-type` names
+  `draft-mtp`; then their weights and one context's KV at `ctkd`/`ctvd` over the
+  main context's cells (`common_base_params_to_speculative` copies `n_ctx`, `np`,
+  `kv-unified`). A separate draft model (`md`) is read too, its `token_embd` on
+  the host (the host-tier `mtp` term).
+- **Host weights are `mapped` under `load-mode` auto/mmap** (llama.cpp's
+  default), `host` (anon) under none/mlock/dio: Coder-Next's `lm = none` puts its
+  18.8 GiB of CPU experts in anon RAM, which is the number P3-2 gates on.
+- **Compute is one crude rule, stated**: the f32 logits of one ubatch,
+  `n_ubatch × n_vocab × 4`. Its error (above) is P3-7's to show; nothing cheaper
+  reproduced all three. The host compute buffer and `misc` are `None`.
+- **Strata**: dense weights (all but the n-gram table, `token_embd` included,
+  noted), the n-gram table `mapped`, KV at `--kv`'s bytes (int8 1 + 2/64, an fp16
+  scale per 64 values, Strata's 1,056 B per cell for 2 × 512 values, `generate.cpp:668-673`)
+  × `--max-context` × `parallel`, the recurrent state by llama.cpp's rule
+  (assumed, noted), compute = the reserve (`--vram-reserve-mib`, default 700:
+  what `--expert-cache auto` leaves for graphs, scratch and the head). The VRAM
+  expert term and the draft head are engine-reported (`mib` None, source
+  `engine (P3-5)`); the auto cache is whatever is free once the fixed terms are
+  in, less the reserve, the prompt path's buffers and the draft head
+  (`generate.cpp:4337-4347`), which `Estimate.expert_residual_mib(free)` gives
+  for P3-6. Whether compressed attention and the indexer shrink the KV is
+  noted, not guessed. With `--resident-experts` the experts the cache does not
+  hold are copied into RAM (`host`, unknown until P3-5), else the table is
+  `mapped`.
+
+Facts checked against the answer key: its KV rule, cache-type bytes, the
+weights reconciliation and its compute figures all reproduce. Two refinements,
+no error: the per-stream padding under `np` > 1 (the key's "padding `n_ctx` to
+256" is that, per stream), and the 35B-A3B on disk now (unsloth
+`Qwen3.6-35B-A3B-UD-Q4_K_S.gguf`) has exactly the key's tensor bytes, so it is
+the fit's Nail file's twin. The key's "the 27B's measured 30526 MiB vs the
+fit's 25571 is mostly [the MTP and mmproj] plus the draft's KV" is only partly
+borne out by these rules: MTP 332 + draft KV 830 MiB, plus an F16 mmproj of
+~0.9 GiB, is ~2.0 of the 4.9 GiB gap; the rest would be the draft context's and
+the vision encoder's compute buffers and misc, which nothing here derives. The
+deployed presets have moved since the fits (27B now Q5_K_M at `c` 100000 /
+`np` 2 with `ngram-mod,draft-mtp` and its mmproj on the host; 35B-A3B at
+`c` 250000 / `np` 5), so P3-7 needs fresh fits. The
+table above is the fixtures' models and argv only (the 27B row is the
+benchmark-era IQ3_S-mtp, no longer on disk). On the current files and `/opt`'s
+presets, with **no oracle** to check them against, the estimator projects VRAM
+(known terms, `misc` excluded): Qwen3.8-27B Q5_K_M 23920 MiB (mmproj 885 on
+the host), Qwen3.6-35B-A3B 25219, Qwen3-Coder-Next 29557 (18827 anon on the
+host), gpt-oss-20b 20758, and Flash-Next 5762 of fixed terms plus its
+engine-reported expert cache.
+
+Built with the local models: Qwen3.8-27B (Q5_K_M) implemented both halves
+against the committed tests (llama.cpp: 21 of 35 passing, three one-line
+fixes on review; Strata: all passing but one, where it correctly named a bug
+in the committed `expert_residual_mib`, which subtracted the reserve twice).
+Flash-Next's two research jobs (llama.cpp and Strata sources) returned nothing
+and the facts above were read by Claude.
 
 ## P3.5 — Reload cost, measured
 
