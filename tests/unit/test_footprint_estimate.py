@@ -455,9 +455,21 @@ def test_sliding_window_unified_and_full(tmp_path: Path) -> None:
     assert full.term("kv_swa", "vram").inputs["cells"] == 32768
 
 
+def test_window_without_a_pattern_takes_the_arch_default(tmp_path: Path) -> None:
+    """gpt-oss writes a 128 window and no pattern: llama.cpp's openai-moe.cpp alternates (pattern 2, even layers SWA)."""
+    w = write_sparse(tmp_path / "oss.gguf", "gpt-oss", kinds=["attention"] * 4, tensors={},
+                     kv={"attention.head_count": 64, "attention.head_count_kv": 8, "embedding_length": 2880,
+                         "attention.key_length": 64, "attention.value_length": 64, "attention.sliding_window": 128})
+    e = estimate("m", configure(tmp_path, {"m": llama(w, c=8192, np=1)}))
+    assert e.term("kv_swa", "vram").inputs["layers"] == [0, 2]
+    assert e.term("kv_full", "vram").inputs["layers"] == [1, 3]
+    assert e.term("kv_swa", "vram").inputs["cells"] == 768 # pad256(128 + 512)
+    assert not e.notes
+
+
 def test_window_without_a_pattern_counts_as_full(tmp_path: Path) -> None:
-    """No pattern in the file: llama.cpp's is per-arch code, so the layers count as full (an overestimate) and say so."""
-    w = write_sparse(tmp_path / "swa.gguf", "gemma3", kinds=["attention"] * 6, tensors={},
+    """No pattern in the file nor for the arch: the layers count as full (an overestimate) and say so."""
+    w = write_sparse(tmp_path / "swa.gguf", "somearch", kinds=["attention"] * 6, tensors={},
                      kv={"attention.head_count": 8, "attention.head_count_kv": 4, "embedding_length": 2048,
                          "attention.key_length": 256, "attention.value_length": 256,
                          "attention.sliding_window": 1024})

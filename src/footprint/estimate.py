@@ -44,8 +44,8 @@ derived (misc). ``Estimate.total(tier)`` sums the known terms only;
   - ``kv_swa``: the same over the sliding-window layers, with each stream capped
     at ``pad256(min(stream, n_swa x (np if unified else 1) + n_ubatch))``
     (``src/llama-kv-cache-iswa.cpp:73``); ``swa-full`` gives them the full size.
-    A file with a window but no pattern counts its layers as full (an
-    overestimate, noted).
+    A file with a window but no pattern takes llama.cpp's per-arch default
+    (``SWA_ARCH_PATTERN``), else counts its layers as full (an overestimate, noted).
   - ``kv_recurrent``: Σ over the recurrent layers of
     ``np x (n_embd_r + n_embd_s) x 4`` (f32 state), ``n_embd_r = (conv_kernel - 1)
     x (inner_size + 2 x group_count x state_size)``, ``n_embd_s = state_size x
@@ -130,6 +130,14 @@ AUTO_PARALLEL = 4 # llama-server's slot count for np auto (tools/server/server.c
 
 Reader = Callable[[str], GGUFMeta]
 
+# llama.cpp's sliding-window pattern by GGUF architecture, for a file that sets a window but writes
+# no attention.sliding_window_pattern: the n of load_swa_pattern(ml, n) in src/models/<arch>.cpp
+# (a layer is SWA when i % n < n - 1). Only the archs whose pattern is not dense-first.
+SWA_ARCH_PATTERN: dict[str, int] = {
+    "gpt-oss": 2, "gemma2": 2, "gemma3": 6, "gemma3n": 5, "gemma-embedding": 6, "cohere2": 4, "llama4": 4,
+    "exaone4": 4, "olmo2": 4, "afmoe": 4, "plamo3": 8,
+}
+
 
 @dataclass(frozen=True)
 class Term:
@@ -188,12 +196,14 @@ class Estimate:
     def expert_residual_mib(self, free_vram_mib: float) -> float | None:
         """
         Strata's expert cache as its reserve implies it: what is free at its
-        start, less the reserve, less the known VRAM terms (never below 0).
-        None when the model has no self-sizing expert cache.
+        start less the known VRAM terms, the reserve among them (it is the
+        compute term), never below 0. The engine-reported draft head is not
+        known until P3-5, so this overstates the cache by it. None when the
+        model has no self-sizing expert cache.
         """
         if self.vram_reserve_mib is None:
             return None
-        return max(free_vram_mib - self.vram_reserve_mib - self.total("vram"), 0.0)
+        return max(free_vram_mib - self.total("vram"), 0.0)
 
     def to_dict(self) -> dict[str, Any]:
         return {"model": self.model, "engine": self.engine, "terms": [t.to_dict() for t in self.terms],
@@ -253,7 +263,7 @@ def _n_head_kv(meta: GGUFMeta, i: int) -> int:
     """The KV head count of layer i (an int, or the list's entry)."""
     kv = meta.n_head_kv
     if kv is None:
-        return 1
+        return meta.n_head or 1 # llama.cpp's default: as many KV heads as heads
     if isinstance(kv, list):
         return kv[i] if i < len(kv) else kv[-1]
     return kv
@@ -286,7 +296,7 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
     nextn = meta.nextn_predict_layers
     n_layer = meta.n_layer if meta.n_layer is not None else len(meta.layer_kinds)
     mtp_start = n_layer - nextn # the first MTP block (n_layer when there is none)
-    draft_mtp = "draft-mtp" in (facts.spec_type or "")
+    draft_mtp = "draft-mtp" in [t.strip() for t in (facts.spec_type or "").split(",")]
     dense_vram = dense_host = experts_vram = experts_host = mtp_vram = 0.0
     for name, size in meta.tensor_bytes.items():
         if name in _EMBD:
@@ -343,6 +353,8 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
     rec_layers: list[int] = []
     window = meta.sliding_window
     pattern = meta.sliding_window_pattern
+    if window and pattern is None:
+        pattern = SWA_ARCH_PATTERN.get(meta.architecture or "")
     for i in range(mtp_start):
         kind = meta.layer_kinds[i] if i < len(meta.layer_kinds) else "attention"
         if kind == "recurrent":
@@ -352,7 +364,8 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
         else:
             full_layers.append(i)
     if window and pattern is None:
-        notes.append("a sliding window is set without a per-arch pattern, so its layers count as full attention (an overestimate)")
+        notes.append("a sliding window is set but neither the file nor SWA_ARCH_PATTERN gives its layer pattern, "
+                     "so its layers count as full attention (an overestimate)")
 
     # -- KV
     k = cache_type_bytes(facts.ctk)
@@ -433,7 +446,8 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
               + (" (swa-full: the full context)" if facts.swa_full else f" (each stream capped at the {window}-token window + a ubatch)")), "rule",
              {"layers": swa_layers, "cells": swa_cells, "sliding_window": window, "swa_full": facts.swa_full}),
         Term("kv_recurrent", "vram", kv_rec,
-             f"{len(rec_layers)} recurrent layers x {np} slots x {state_bytes} B of f32 state, independent of the context", "rule",
+             (f"{len(rec_layers)} recurrent layers x {np} slots x {state_bytes} B of f32 state, independent of the context"
+              if rec_layers else "no recurrent layers"), "rule",
              {"layers": rec_layers, "parallel": np, "state_bytes": state_bytes}),
         Term("kv_draft", "vram", kv_draft,
              (f"the draft context's KV, {len(draft_layers)} attention layers x n_head_kv x ({kd} + {vd} B per head) x {cells} cells"
@@ -458,5 +472,132 @@ def _is_swa(i: int, pattern: int | list[bool] | None) -> bool:
     return i % pattern < pattern - 1
 
 
+# Strata's KV types (generate.cpp:668-673): bytes per value; k8v4 splits K and V
+STRATA_KV_BYTES: dict[str, tuple[float, float]] = {
+    "fp16": (2.0, 2.0),
+    "int8": (1.0 + 2.0 / 64, 1.0 + 2.0 / 64), # one fp16 scale per 64 values
+    "q4_0": (18.0 / 32, 18.0 / 32),
+    "q4": (18.0 / 32, 18.0 / 32),
+    "k8v4": (1.0 + 2.0 / 64, 18.0 / 32),
+}
+STRATA_DEFAULT_RESERVE_MIB = 700
+
+
+def _strata_arg(args: tuple[str, ...], flag: str) -> str | None:
+    """The value after flag in a Strata args list, None when the flag is absent."""
+    for i, a in enumerate(args):
+        if a == flag:
+            return args[i + 1] if i + 1 < len(args) else None
+    return None
+
+
+def _nonzero(value: Any) -> bool:
+    """Whether a value (or a list of them) holds a nonzero entry."""
+    if isinstance(value, (list, tuple)):
+        return any(_nonzero(v) for v in value)
+    return value != 0
+
+
 def _estimate_strata(cfg: ModelCfg, read: Reader) -> Estimate:
-    raise NotImplementedError
+    """The Strata projection (the module docstring's Strata list), one (name, tier) term each."""
+    args = cfg.strata.args
+    if not cfg.strata.native:
+        raise ValueError(f"{cfg.id}: the Strata config names no --native GGUF")
+    meta = read(cfg.strata.native)
+    parallel = cfg.strata.parallel or 1
+    cells = cfg.strata.max_context
+    notes: list[str] = []
+
+    # -- weights: tensor bytes; the n-gram table never VRAM, the experts the table, the rest dense on the card
+    dense_bytes = ngram_bytes = expert_bytes = 0.0
+    for name, size in meta.tensor_bytes.items():
+        if name == "per_layer_token_embd.weight":
+            ngram_bytes += size
+        elif "_exps" in name:
+            expert_bytes += size
+        else:
+            dense_bytes += size
+    expert_table_mib = expert_bytes / MiB
+    notes.append("where Strata keeps the token embeddings is not read here: they count in dense_weights on the card")
+
+    # -- the expert cache: engine-reported whenever on; auto is the residual its reserve implies
+    cache = _strata_arg(args, "--expert-cache")
+    cache_on = cache is not None and cache != "0"
+    reserve = int(_strata_arg(args, "--vram-reserve-mib") or STRATA_DEFAULT_RESERVE_MIB)
+    if cache_on:
+        if cache == "auto":
+            experts_vram_rule = ("engine-reported (P3-5): auto takes what is free at its start, less the fixed "
+                                 f"terms, the {reserve} MiB reserve, the prompt path's buffers and the draft head: "
+                                 "the residual Estimate.expert_residual_mib(free) gives")
+        else:
+            experts_vram_rule = f"engine-reported (P3-5): {cache} slots of a blob size only the engine knows"
+        experts_vram_mib: float | None = None
+        experts_vram_source = "engine (P3-5)"
+    else:
+        experts_vram_mib, experts_vram_source = 0.0, "strata args"
+        experts_vram_rule = "the expert cache is off, so no experts on the card"
+    vram_reserve_mib = reserve if cache == "auto" else None
+
+    # -- the expert table itself: mapped from the files, or copied into RAM under --resident-experts
+    resident = "--resident-experts" in args
+    if resident:
+        expert_tier: Tier = "host"
+        expert_mib: float | None = None
+        expert_rule = (f"the experts the VRAM cache does not hold, copied into RAM (--resident-experts): "
+                       f"{expert_table_mib:.2f} MiB of table, unknown here (P3-5)")
+    else:
+        expert_tier, expert_mib = "mapped", expert_table_mib
+        expert_rule = f"the expert table read from the files, {expert_table_mib:.2f} MiB (page cache, reclaimable)"
+
+    # -- the draft head
+    mtp_on = "--mtp" in args
+
+    # -- KV: the full-attention layers, one stream of max_context cells per slot
+    full_layers = [i for i, kind in enumerate(meta.layer_kinds) if kind == "attention"]
+    kv = _strata_arg(args, "--kv") or "fp16"
+    if kv.lower() not in STRATA_KV_BYTES:
+        raise ValueError(f"{cfg.id}: unknown Strata --kv {kv!r} (known: {', '.join(sorted(STRATA_KV_BYTES))})")
+    kb, vb = STRATA_KV_BYTES[kv.lower()]
+    kv_full = sum(_layer_kv_bytes(meta, i, kb, vb) for i in full_layers) * cells * parallel / MiB
+    if any(_nonzero(v) for k, v in meta.arch_kv.items() if k.endswith("attention.compress_ratios")):
+        notes.append("compressed attention (attention.compress_ratios) and the indexer may shrink kv_full: "
+                     "that is Strata's, not read from the files")
+    rec_layers = [i for i, kind in enumerate(meta.layer_kinds) if kind == "recurrent"]
+    state_bytes = _ssm_state_bytes(meta) if rec_layers else None
+    if rec_layers:
+        notes.append("the f32 recurrent state is llama.cpp's rule, assumed for Strata")
+        kv_rec: float | None = len(rec_layers) * parallel * state_bytes / MiB if state_bytes is not None else None
+        if state_bytes is None:
+            notes.append("recurrent layers but no ssm sizes in the header, so kv_recurrent is not estimated")
+    else:
+        kv_rec = 0.0
+
+    terms = (
+        Term("dense_weights", "vram", dense_bytes / MiB,
+             f"every dense tensor but the n-gram table, {dense_bytes} B of tensor bytes, token_embd included", "gguf",
+             {"bytes": dense_bytes}),
+        Term("ngram_table", "mapped", ngram_bytes / MiB,
+             f"the n-gram table (per_layer_token_embd.weight, --ple-gguf), {ngram_bytes} B, never VRAM", "gguf",
+             {"bytes": ngram_bytes}),
+        Term("experts", "vram", experts_vram_mib, experts_vram_rule, experts_vram_source,
+             {"expert_cache": cache}),
+        Term("experts", expert_tier, expert_mib, expert_rule, "gguf" if not resident else "strata args",
+             {"expert_table_mib": expert_table_mib}),
+        Term("mtp", "vram", None if mtp_on else 0.0,
+             "the draft head, reported by the sizing line's +N MiB (--mtp)" if mtp_on
+             else "no draft head (--mtp absent)",
+             "engine (P3-5)" if mtp_on else "strata args", {"mtp": mtp_on}),
+        Term("kv_full", "vram", kv_full,
+             f"{len(full_layers)} full-attention layers x n_head_kv x (key_length x {kb} B + value_length x {vb} B) "
+             f"x {cells} cells x {parallel} slots", "rule",
+             {"layers": full_layers, "cells": cells, "parallel": parallel, "kv": kv}),
+        Term("kv_recurrent", "vram", kv_rec,
+             (f"{len(rec_layers)} recurrent layers x {parallel} slots x {state_bytes} B of f32 state, "
+              "llama.cpp's rule assumed for Strata" if rec_layers else "no recurrent layers"), "rule",
+             {"layers": rec_layers, "parallel": parallel, "state_bytes": state_bytes}),
+        Term("compute", "vram", float(reserve),
+             f"the reserve: what the auto expert cache leaves for the graphs, the hit scratch and the head, {reserve} MiB",
+             "strata args", {"vram_reserve_mib": reserve}),
+        Term("misc", "vram", None, "the runtime context and allocator slack: measured, not derived", "measured", {}),
+    )
+    return Estimate(model=cfg.id, engine="strata", terms=terms, notes=tuple(notes), vram_reserve_mib=vram_reserve_mib)
