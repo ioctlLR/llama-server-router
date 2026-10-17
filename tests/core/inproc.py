@@ -22,6 +22,7 @@ import contextlib
 import contextvars
 import json
 import signal
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,26 @@ FAST_SETTINGS: dict[str, Any] = {
     "GRACEFUL_KILL_TIMEOUT": 0.0,
     "NUM_GPUS": 2,
 }
+
+
+class FakeClock:
+    """
+    The scheduler's wall clock, which a test can move forward without sleeping
+
+    It reads the real time plus an offset that only grows, so every interval the
+    scheduler measures (a load's total_s, a request's wait) still advances with
+    the loop, and advance() jumps a TTL or a queue timeout at once.
+    """
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def __call__(self) -> float:
+        return time.time() + self.offset
+
+    def advance(self, seconds: float) -> None:
+        assert seconds >= 0, "the clock never goes back"
+        self.offset += seconds
 
 
 def write_inproc_configs(work_dir: Path, models: dict[str, dict[str, Any]],
@@ -457,7 +478,9 @@ class LoadEventChecks:
     the state calls that consume the crash mark — and enforces, per row:
 
       accounting  one row per load that planned work; none for an already-resident
-                  no-op, for a refused submit or for a load of an unconfigured model
+                  no-op, for a refused submit, for a load of an unconfigured model, for
+                  one a lease refused (ModelLeased, before any work) or for a lease's
+                  load whose lease ended while it waited (LeaseEnded, before any plan)
       trigger     "reload_after_crash" only for a model whose last ready replica died
                   a death the router did not signal (a crash), unconsumed since: a
                   settled reload, an eviction, an unload and a stop all consume it
@@ -495,12 +518,12 @@ class LoadEventChecks:
         sched = self.router.scheduler
         orig_load = sched._load
 
-        async def load(model_id: str, trigger: str = "explicit") -> bool:
+        async def load(model_id: str, trigger: str = "explicit", **kwargs: Any) -> bool:
             facts = LoadFacts(model=model_id, caller=trigger)
             self.loads.append(facts)
             token = _current_load.set(facts)
             try:
-                result = await orig_load(model_id, trigger)
+                result = await orig_load(model_id, trigger, **kwargs)
                 facts.result = "ok"
                 return result
             except asyncio.CancelledError:
@@ -516,8 +539,8 @@ class LoadEventChecks:
 
         orig_lock = sched._lock_for_load
 
-        async def lock(model_id: str) -> Any:
-            plan, lease = await orig_lock(model_id)
+        async def lock(model_id: str, *args: Any, **kwargs: Any) -> Any:
+            plan, lease = await orig_lock(model_id, *args, **kwargs)
             facts = _current_load.get()
             if facts is not None and facts.plan is None:
                 facts.plan = plan
@@ -673,8 +696,10 @@ class LoadEventChecks:
             if facts.result is None:
                 continue  # still running: its row has not been written
             planned = facts.plan is not None and not facts.plan.already_resident
-            if facts.result == "raised ValueError":
+            if facts.result in ("raised ValueError", "raised UnknownModel"):
                 planned = False  # an unconfigured model plans nothing and records nothing
+            if facts.result == "raised ModelLeased":
+                planned = False  # refused by a lease before any eviction or spawn: no load, no row
             if planned and facts.rows != 1:
                 self.bad(f"{model_name(facts)}: recorded {facts.rows} rows for a load that planned work")
             if not planned and facts.rows != 0:

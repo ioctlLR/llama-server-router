@@ -19,9 +19,9 @@ from typing import Any
 import pytest
 
 from config import load_config
-from core.inproc import FakeWorld, write_inproc_configs
+from core.inproc import FakeClock, FakeWorld, write_inproc_configs
 from replicas import Placement, detect_num_gpus
-from scheduler import Scheduler, Status
+from scheduler import ModelLeased, Scheduler, Status
 
 pytestmark = pytest.mark.stateful
 
@@ -39,11 +39,12 @@ class Harness:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.world = FakeWorld()
+        self.clock = FakeClock()
         router_path, models_dir = write_inproc_configs(self.work_dir, models, settings)
         loaded = load_config(str(router_path), str(models_dir))
         placement = Placement.from_config(loaded, detect_num_gpus(loaded))
         self.sched = Scheduler(loaded, placement,
-                               spawner=self.world.spawn, transport=self.world.transport)
+                               spawner=self.world.spawn, transport=self.world.transport, clock=self.clock)
         self.run(self.sched.start())
 
     def run(self, coro: Any) -> Any:
@@ -386,3 +387,35 @@ def test_modelless_request_goes_to_a_ready_replica_on_its_own_gpus(h: Harness) -
     assert view["gpus"][0]["readers"] == 0 and view["gpus"][1]["readers"] == 0
     h.world.release_load("A")
     h.run(asyncio.wait_for(op, 10.0))
+
+
+
+# P2.7: the pinned set is a hard input to the eviction planner, and the one conflict rule reads it
+
+def test_planner_evicts_unpinned_first_and_names_a_conflict_only_when_it_must() -> None:
+    """Two residents allowed on GPU 0: a pinned model is passed over even when it is the oldest"""
+    h = Harness(models={**MODELS, "E": {"instances": 1, "gpus": [0]}}, settings={"MAX_MODELS_PER_GPU": 2})
+    try:
+        for model in ("A", "B"):
+            assert h.run(h.sched.load_model(model)) is True
+        h.sched.state.touch("A", 1.0) # A is the oldest by last use: lru picks it
+        h.sched.state.touch("B", 2.0)
+        resident = h.sched.state.loaded_models()
+        assert resident == {"A", "B"}
+        assert h.sched._plan_evictions("E", resident) == {"A"}
+        assert h.sched._plan_evictions("E", resident, {"A"}) == {"B"}, "the pinned model went first"
+        assert h.sched.lease_conflicts("E", resident, {"A"}) == set(), "an unpinned resident frees the room"
+        assert h.sched.lease_conflicts("E", resident, {"A", "B"}) == {"A"}
+        assert h.sched.lease_conflicts("A", resident, {"B"}) == set(), "a resident model evicts nothing"
+        assert h.sched.lease_conflicts("C", resident, {"A", "B"}) == set(), "other GPUs are untouched"
+        # A lease reserves its model's place whether or not it is loaded.
+        assert h.sched.lease_conflicts("E", set(), {"A", "B"}) == {"A"}
+        assert h.sched.lease_conflicts("E", set(), {"A"}) == set()
+        h.run(h.sched.acquire_lease("A", "esa:a", 60.0))
+        h.run(h.sched.acquire_lease("B", "esa:b", 60.0))
+        with pytest.raises(ModelLeased) as err:
+            h.run(h.sched.load_model("E"))
+        assert {c["holder"] for c in err.value.conflicts} == {"esa:a"}
+        assert h.sched.state.loaded_models() == {"A", "B"}
+    finally:
+        h.close()

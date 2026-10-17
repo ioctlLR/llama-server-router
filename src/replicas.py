@@ -404,6 +404,11 @@ class SchedulerState:
     # dropped by a settled reload, an eviction or an unload: the recorded trigger reads this
     # marker, never the presence of a times entry (which a late touch can resurrect).
     crashed: set[str] = field(default_factory=set)
+    # P2.7: models past the eviction gate whose kills have not finished, and model -> loads in
+    # progress (a load from its start to its end, waiting for the GPUs included). A loading model
+    # has no replica yet and a failed kill leaves its replica behind, so neither mark lives on one.
+    evicting: set[str] = field(default_factory=set)
+    loading: dict[str, int] = field(default_factory=dict)
 
     # replicas
 
@@ -472,6 +477,22 @@ class SchedulerState:
         self.times.pop(model_id, None)
         self.crashed.discard(model_id) # an eviction or an unload is not a crash
 
+    # P2.7 marks: what a lease's model_state reads, and what a grant's load decides on
+
+    def begin_loading(self, model_id: str) -> None:
+        self.loading[model_id] = self.loading.get(model_id, 0) + 1
+
+    def end_loading(self, model_id: str) -> None:
+        left = self.loading.get(model_id, 0) - 1
+        if left > 0:
+            self.loading[model_id] = left
+        else:
+            self.loading.pop(model_id, None)
+
+    def ready_models(self) -> set[str]:
+        """The loaded models that are not being evicted: what a lease can count on staying."""
+        return self.loaded_models() - self.evicting
+
     def ages(self, policy: Literal["lru", "fifo"]) -> dict[str, float]:
         """model -> the timestamp the eviction policy ranks by (missing means 0, oldest)."""
         out: dict[str, float] = {}
@@ -487,3 +508,5 @@ class SchedulerState:
         self.reserved.clear()
         self.times.clear()
         self.crashed.clear()
+        self.evicting.clear()
+        self.loading.clear()

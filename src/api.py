@@ -10,7 +10,8 @@ from fastapi.responses import JSONResponse, StreamingResponse, Response, HTMLRes
 from fastapi.staticfiles import StaticFiles
 from config import ConfigError, RestartRequired
 from router import LLMRouter, Envelope, HistoryRow, ReloadResult
-from scheduler import RouterStopping, UnknownModel
+from scheduler import ModelLeased, RouterStopping, UnknownModel
+import leases
 from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
 import ollama_compat
@@ -34,6 +35,7 @@ translation_service: TranslationService | None = None  # set by main.py
 class ModelActionRequest(TypedDict, total=False):
     """Body of the /models/load and /models/unload endpoints."""
     model: str
+    force: bool # revoke the leases in the way instead of answering 409 model_leased
 
 
 class TranslateRequest(TypedDict, total=False):
@@ -54,6 +56,53 @@ class ProxyBody(TypedDict, total=False):
 
 # A dead connection is only noticed when something looks, so queued requests get polled
 DISCONNECT_POLL_INTERVAL = 0.5
+
+LEASE_HEADER = "x-router-lease"
+
+
+class LeaseHeaderRenewal:
+    """
+    Any request carrying X-Router-Lease: <id> renews that lease, and keeps it alive until its reply ends
+
+    The lease cannot expire while a request of its own is in flight (a stream
+    longer than the TTL included); its TTL counts again from the reply's end.
+    Pure ASGI, so a streamed reply passes through untouched and the
+    disconnect watcher still sees the client go. An unknown id is ignored.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        lease_id = None
+        if scope["type"] == "http":
+            for key, value in scope.get("headers", ()):
+                if key == LEASE_HEADER.encode():
+                    lease_id = value.decode("latin-1").strip()
+        r = router
+        counted = r.lease_request_started(lease_id) if lease_id and r is not None else False
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            if lease_id and r is not None:
+                r.lease_request_ended(lease_id, counted)
+
+
+app.add_middleware(LeaseHeaderRenewal)
+
+
+def _model_leased(message: str, conflicts: list[dict], *, success_field: bool = False) -> JSONResponse:
+    """
+    Every 409 model_leased: OpenAI's error shape plus the lease contract's conflicts list
+
+    409, not 429 or 503, which the SDKs retry. success_field keeps the
+    /models/load and /models/unload replies' "success": false beside it.
+    """
+    body: dict[str, Any] = {"error": {"message": message, "type": "invalid_request_error", "param": "model",
+                                      "code": "model_leased", "conflicts": conflicts}}
+    if success_field:
+        body["success"] = False
+    return JSONResponse(status_code=409, content=body)
 
 
 class ClientGone(Exception):
@@ -128,6 +177,7 @@ async def router_status():
     Returns the current router status and the ports of all live subprocesses
     """
     r = get_router()
+    snapshot = r.model_snapshot() # models (per resident or leased model) and lease_queue, P2.7
     return {
         "status": r.overall_status().value,
         "gpu_status": {str(g): s for g, s in r.gpu_statuses().items()},
@@ -137,6 +187,8 @@ async def router_status():
         "max_models_per_gpu": r.MAX_MODELS_PER_GPU,
         "eviction_policy": r.EVICTION_POLICY,
         "model_gpus": r.model_gpus,
+        "models": snapshot["models"],
+        "lease_queue": snapshot["lease_queue"],
     }
 
 @app.get("/router/start")
@@ -177,6 +229,7 @@ def reload_body(result: ReloadResult) -> dict:
         "reloaded": list(result.reloaded),
         "failed": result.failed,
         "rolled_back": result.rolled_back,
+        "leased": result.leased, # P2.7: models a live lease kept from coming back (no rollback for those)
     }
     if result.rolled_back:
         # The previous config is back; restored / rollback_failed say whether its models came back on it.
@@ -230,6 +283,9 @@ async def router_unload(body: ModelActionRequest):
 
     Raises:
         HTTPException: 422 if "model" is missing, 404 if the model is unknown
+
+    Returns 409 model_leased (with the leases) for a leased model unless the
+    body sets "force": true, which revokes them.
     """
     r = get_router()
     model_id = body.get("model")
@@ -237,7 +293,10 @@ async def router_unload(body: ModelActionRequest):
         raise HTTPException(status_code=422, detail="Missing 'model' field")
     if not(model_id in r.config.models):
         raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
-    await r.unload_model(model_id)
+    try:
+        await r.unload_model(model_id, force=bool(body.get("force", False)))
+    except ModelLeased as e:
+        return _model_leased(str(e), e.conflicts, success_field=True)
     return {"success": True}
 
 @app.post("/models/load")
@@ -252,7 +311,9 @@ async def router_load(body: ModelActionRequest):
         HTTPException: 422 if "model" is missing, 404 if the model is unknown
 
     Returns a 502 with the failure reason (e.g. worker CUDA OOM) instead of a
-    bare 500 when the load fails, so the dashboard can surface why.
+    bare 500 when the load fails, so the dashboard can surface why, and a 409
+    model_leased (with the leases) when it would evict a leased model, unless
+    the body sets "force": true, which revokes them.
     """
     r = get_router()
     model_id = body.get("model")
@@ -261,13 +322,128 @@ async def router_load(body: ModelActionRequest):
     if not(model_id in r.config.models):
         raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
     try:
-        result = await r.load_model(model_id)
+        result = await r.load_model(model_id, force=bool(body.get("force", False)))
+    except ModelLeased as e:
+        return _model_leased(str(e), e.conflicts, success_field=True)
     except Exception as e:
         return JSONResponse(
             status_code=502,
             content={"success": False, "error": {"message": str(e), "code": "load_failed"}},
         )
     return {"success": result}
+
+
+# Model leases (P2.7): the contract is external-subagents' docs/router-lease-api.md
+
+def _lease_not_found(lease_id: str) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"error": {
+        "message": "No such lease (it was released, ended long ago, or the router restarted)",
+        "type": "invalid_request_error", "param": "id", "code": "lease_not_found"}})
+
+
+def _bad_lease_request(message: str, param: str) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"error": {
+        "message": message, "type": "invalid_request_error", "param": param, "code": "invalid_lease_request"}})
+
+
+@app.post("/router/leases")
+async def lease_acquire(request: Request):
+    """
+    Takes a lease on a model: {model, holder, ttl_s (default 120), queue (default false), load (default false)}
+
+    Returns:
+        200 {lease} granted (model_state ready / loading / unloaded); 202
+        {lease} queued (queue: true), with position and ahead; 409
+        model_leased with the conflicts; 404 model_not_found; 422 for a bad body
+    """
+    r = get_router()
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        body = None
+    if not isinstance(body, dict):
+        return _bad_lease_request("The body must be a JSON object", "body")
+    model, holder = body.get("model"), body.get("holder")
+    if not isinstance(model, str) or not model:
+        return _bad_lease_request("Missing 'model'", "model")
+    if model not in r.config.models:
+        return _model_not_found(model)
+    if not isinstance(holder, str) or not holder.strip():
+        return _bad_lease_request("Missing 'holder' (who holds the lease, shown to everyone it blocks)", "holder")
+    ttl_s = body.get("ttl_s", leases.DEFAULT_TTL_S)
+    if isinstance(ttl_s, bool) or not isinstance(ttl_s, (int, float)) \
+            or not leases.MIN_TTL_S <= ttl_s <= leases.MAX_TTL_S:
+        return _bad_lease_request(f"'ttl_s' must be a number of seconds from {leases.MIN_TTL_S:g} "
+                                  f"to {leases.MAX_TTL_S:g}", "ttl_s")
+    for flag in ("queue", "load"):
+        if not isinstance(body.get(flag, False), bool):
+            return _bad_lease_request(f"'{flag}' must be true or false", flag)
+    try:
+        outcome = await r.acquire_lease(model, holder.strip(), float(ttl_s),
+                                        queue=body.get("queue", False), load=body.get("load", False))
+    except UnknownModel:
+        return _model_not_found(model)
+    except RouterStopping as e:
+        return JSONResponse(status_code=503, content={"error": {"message": str(e), "code": "router_stopping"}})
+    if outcome.lease is None:
+        holders = ", ".join(sorted({f"{c['holder']} ({c['model']})" for c in outcome.conflicts}))
+        return _model_leased(f"A lease on {model} conflicts with {holders}", outcome.conflicts)
+    view = r.lease_view(outcome.lease)
+    return JSONResponse(status_code=202 if view["state"] == "queued" else 200, content={"lease": view})
+
+
+@app.get("/router/leases")
+async def lease_list():
+    """Every lease the router knows: holder, model, state, age_s, idle_s, expires_at; ids redacted."""
+    return {"leases": get_router().lease_listing()}
+
+
+@app.get("/router/leases/{lease_id}")
+async def lease_get(lease_id: str, request: Request, wait: float = 0.0):
+    """
+    The lease's state, and a long-poll with ?wait=<s>: returns as soon as the state changes, else after wait
+
+    A poll renews the lease while it is open (a queued lease that is neither
+    polled nor renewed within its TTL is dropped); one whose client hangs up
+    ends there and renews nothing more. wait is capped at leases.MAX_WAIT_S.
+    404 for an unknown id.
+    """
+    r = get_router()
+    poll = asyncio.ensure_future(r.wait_lease(lease_id, min(max(wait, 0.0), leases.MAX_WAIT_S)))
+    watcher = asyncio.ensure_future(_wait_disconnect(request))
+    try:
+        await asyncio.wait({poll, watcher}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        watcher.cancel()
+        answered = poll.done()
+        if not answered:
+            poll.cancel() # the client left (or this handler was cancelled): no renew after it
+    if not answered:
+        return Response(status_code=499)
+    lease = poll.result()
+    if lease is None:
+        return _lease_not_found(lease_id)
+    return {"lease": r.lease_view(lease)}
+
+
+@app.post("/router/leases/{lease_id}/renew")
+async def lease_renew(lease_id: str):
+    """Extends a live lease by its TTL; returns it with wanted_by, the queued leases it holds back. 404 if unknown."""
+    r = get_router()
+    lease = r.renew_lease(lease_id)
+    if lease is None:
+        return _lease_not_found(lease_id)
+    return {"lease": r.lease_view(lease), "wanted_by": r.wanted_by(lease)}
+
+
+@app.delete("/router/leases/{lease_id}")
+async def lease_release(lease_id: str):
+    """Releases the lease and forgets its id; 404 for an unknown id (the client ignores it)."""
+    r = get_router()
+    lease = r.release_lease(lease_id)
+    if lease is None:
+        return _lease_not_found(lease_id)
+    return {"lease": r.lease_view(lease)}
 
 
 # History endpoints
@@ -693,6 +869,8 @@ async def router_translate(request: Request):
         result = await _resolve_or_drop(request, future, r)
     except ClientGone:
         return Response(status_code=499)
+    except ModelLeased as e:
+        return _model_leased(str(e), e.conflicts)
 
     if is_streaming:
         queue = cast("asyncio.Queue[bytes | Exception | None]", result)
@@ -765,7 +943,8 @@ async def proxy(full_path: str, request: Request):
         "path": path_with_query,
         "method": request.method,
         "body": raw_body,
-        "headers": dict(request.headers),
+        # The lease id is the holder's bearer secret: it renewed the lease here and stops here.
+        "headers": {k: v for k, v in request.headers.items() if k.lower() != LEASE_HEADER},
         "is_streaming": False,
     }
 
@@ -811,6 +990,9 @@ async def proxy(full_path: str, request: Request):
     except UnknownModel:
         # A reload removed the model while the request queued: the same answer as asking for it now.
         return _model_not_found(requested_model)
+    except ModelLeased as e:
+        # Its load would evict a leased model, decided when the scheduler would have planned it.
+        return _model_leased(str(e), e.conflicts)
     except Exception as e:
         return JSONResponse(
             status_code=502,

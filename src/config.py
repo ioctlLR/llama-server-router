@@ -392,6 +392,7 @@ class StrataRef:
     vision: bool = False
     max_context: int = STRATA_DEFAULT_MAX_CONTEXT # --max-context: the per-request window
     template: str | None = None # <tokenizer>/chat_template.jinja: the pack template Strata renders
+    parallel: int | None = None # the JSON's parallel: its generation slots (None: unset)
     args: tuple[str, ...] = ()
     sha256: str = ""
 
@@ -422,7 +423,9 @@ def _strata_ref(model_id: str, model_path: str, config: str) -> StrataRef:
         raise ConfigError(f"{model_path}: config {path!r} passes --max-context {max_context!r}, not a positive integer")
     log = data.get("log") if isinstance(data.get("log"), str) else None
     tokenizer = data.get("tokenizer") if isinstance(data.get("tokenizer"), str) else None
-    return StrataRef(config=path, log=log, native=native, vision=bool(data.get("vision")),
+    parallel = data.get("parallel")
+    parallel = parallel if isinstance(parallel, int) and not isinstance(parallel, bool) and parallel > 0 else None
+    return StrataRef(config=path, log=log, native=native, vision=bool(data.get("vision")), parallel=parallel,
                      template=os.path.join(tokenizer, "chat_template.jinja") if tokenizer else None,
                      max_context=int(max_context) if max_context is not None else STRATA_DEFAULT_MAX_CONTEXT,
                      args=args, sha256=hashlib.sha256(raw).hexdigest())

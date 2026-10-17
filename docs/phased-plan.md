@@ -693,6 +693,85 @@ Unix socket listener because fleetd's sandbox design assumed one. The
 external-subagents MCP already proxies sandboxed agents through its own socket,
 so fleetd is not expected to need one.
 
+**Decided in the build (2026-10-16)**, where the contract and the decisions
+above left a choice open:
+
+- **A lease reserves its model's place.** `lease_conflicts` counts the pinned
+  models as resident whether they are loaded or not, so a lease taken with
+  `load: false`, or on a model that crashed, still keeps the room, and the
+  rule does not depend on residency at the moment. A model already resident
+  evicts nothing, so it never conflicts.
+- **Who asks does not matter.** The pinned set is the same for every client;
+  a holder's own request for another model that would evict its leased one is
+  a 409 too. No exemption by `X-Router-Lease`.
+- **"Nothing conflicts" for the queue** means no granted lease and no lease
+  queued ahead of it (FIFO fairness, as in external-subagents' fake router). A
+  lease on other GPUs passes a blocked one. A new acquire is judged the same
+  way: a second lease on a granted model is queued (or 409) while a conflicting
+  lease waits ahead of it.
+- **Defaults and bounds.** `ttl_s` defaults to 120 (1 to 86400), `load` and
+  `queue` to false, `wait` is capped at 120 s. With `load: false` on a model
+  not loaded, `model_state` is `unloaded` (the contract lists `ready` and
+  `loading` only).
+- **Renewal.** A poll renews (granted and queued alike: it is a sign of
+  life) as it starts, at least every half TTL while it is open, and as it
+  returns; a poll whose client hangs up is cancelled and renews nothing more.
+  A request carrying the header keeps its lease alive while it is in flight
+  (a per-lease count `live()` respects, so a stream longer than the TTL does
+  not outlive its lease) and restarts the TTL when its reply ends; the header
+  is not forwarded to the replica. `idle_s` counts from the last
+  request that carried the header (renewing is not using); `age_s` from the
+  grant, or from the request while queued.
+- **Ended leases** answer for 5 minutes: a renew or poll returns 200 with the
+  terminal state (and `reason` when revoked) instead of renewing. DELETE ends
+  a lease and forgets its id, so a second DELETE is a 404.
+- **`force` revokes every lease on the models in the way**, queued ones
+  included: otherwise the queue would grant them straight back into the place
+  being forced.
+- **`/router/stop` revokes every lease** before it kills the replicas (an
+  operator's action, like `force`).
+- **Reload.** The leases on `diff.affected` are revoked at the seam and again
+  under the GPUs' lock (catching any granted while the reload waited). Until
+  the reload ends the lease queue does not grant into the places of the models
+  it brings back (`_reload_holds`; an acquire that conflicts only with those
+  gets a 409 whose conflict reads `holder: "config reload"`), or a revoked
+  lease's waiter would take the place the reload reloads into (the Hypothesis
+  machine found this). A model a live lease still keeps from coming back is
+  `ReloadResult.leased` (in the reply as `leased`), stays unloaded and causes
+  no rollback. A `[router]` edit that makes two granted leases conflict (a
+  lowered `MAX_MODELS_PER_GPU`) revokes the later one.
+- **Evictions pass one gate.** `_clear_to_evict` runs synchronously before
+  any eviction's kills (a load's, an unload's, a reload's). A lease granted
+  on a model while its eviction is already under way reserves its place, and
+  the model loads back on the holder's next request (or at once with `load`:
+  a model in `state.evicting` is not ready). A grant's load re-checks under
+  the GPUs' lease that a live granted lease still pins its model; one whose
+  lease ended while it waited plans nothing and records no row.
+- **Reads are read-only.** `GET /router`, the listing, a lease's view and
+  every renewal read the leases on the clock; only acquire, release, revoke
+  and the sweeper grant or mark.
+- **Where the marks live.** The eviction and loading marks are
+  `SchedulerState.evicting` and `.loading`, cleared with the rest of the
+  state. Not on the replica: a loading model has no replica until it spawns,
+  and a kill that fails would leave a mark on a replica nothing clears. Not on
+  `ModelTimes`, which tracks residents only. A grant's pending load is a flag
+  on its `Lease`. `_reload_holds` stays on the scheduler beside
+  `_reload_lock`: it is the running reload's own state (set and cleared by
+  `_reload`, in a `finally`), not a fact about a model or a replica.
+- **`slots`** is `np` (or the Strata JSON's `parallel`) times `instances`,
+  and null when the engine picks the count (`facts.auto_slots`). The router
+  does not read `total_slots` from the replica's `/props`.
+- **`/router.models`** lists the models that are loaded or have a live lease;
+  `lease_queue` entries carry `position`, `queued_s` and `waiting_for` beside
+  `holder`, `model` and `state`. The listing shows `"id": "redacted"`.
+  `waiters` is the number of queued leases a lease holds back, and `wanted_by`
+  lists only queued leases (not refused requests, which carry no holder).
+- **Error shapes.** The catch-all's 409 is OpenAI's (`type:
+  invalid_request_error`, `param: model`, `code: model_leased`) plus
+  `conflicts`; `/models/load` and `/models/unload` keep their `{success:
+  false, error}` shape and add `conflicts`. A load refused by a lease writes
+  no `/router/loads` row.
+
 **Exit criteria**
 
 - The Hypothesis machine gains acquire / renew / release / expire / queue

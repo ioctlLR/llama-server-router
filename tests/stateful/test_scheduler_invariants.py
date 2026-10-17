@@ -26,13 +26,24 @@ invariants the scheduler's prose promises:
   removes and restores a model file, never leaves a replica running from the
   config it replaced, and a refused reload (a bad file, a restart-only key, a
   mask key in an engine env) changes nothing; a reload whose new config makes a
-  resident model's load fail rolls back to the config it replaced.
+  resident model's load fail rolls back to the config it replaced;
+- model leases (P2.7), acquired, renewed, released, queued, used by requests
+  carrying their header (which keep them alive while in flight) and expired with
+  the clock moved by hand (core.inproc.FakeClock), and forced past by explicit
+  loads and unloads: no leased model is evicted (a ready replica of a model a lease
+  pinned across the step is never killed by the router, and every kill of a ready
+  replica passed the eviction gate); no two granted leases conflict; an expired
+  lease is not honored (the pinned set is the live granted leases, by the clock);
+  a queued lease is granted once nothing conflicts with it (no granted lease and
+  no lease queued ahead of it, by the scheduler's one conflict rule).
 
 The explicit tests at the bottom pin the sequences the plan calls out: a client
 that cancels while its model is loading, a crash that reloads on the next
-request, a Strata replica killed as a process group, and the P2.6 reloads (an
+request, a Strata replica killed as a process group, the P2.6 reloads (an
 [openai]-only edit loads nothing, an [args] edit reloads that model only, a bad
-file changes nothing, a removed model's queued request fails as unknown).
+file changes nothing, a removed model's queued request fails as unknown), and
+the P2.7 lease rules (a non-holder's 409, force-load never evicting a pinned
+model, the FIFO lease queue, expiry, revocation by force, reload and stop).
 """
 
 from __future__ import annotations
@@ -47,14 +58,14 @@ from typing import Any
 import pytest
 from hypothesis import HealthCheck, event, settings
 from hypothesis import strategies as st
-from hypothesis.stateful import Bundle, RuleBasedStateMachine, consumes, invariant, rule
+from hypothesis.stateful import Bundle, RuleBasedStateMachine, consumes, invariant, multiple, rule
 
 from core import tomlw
-from core.inproc import FakeWorld, LoadEventChecks, Snapshot, snapshot, write_inproc_configs, write_inproc_model
+from core.inproc import FakeClock, FakeWorld, LoadEventChecks, Snapshot, snapshot, write_inproc_configs, write_inproc_model
 from config import ConfigError, RestartRequired
 from replicas import llama_command, preset_ini, strata_command
 from router import LLMRouter
-from scheduler import UnknownModel
+from scheduler import ModelLeased, Status, UnknownModel
 
 pytestmark = pytest.mark.stateful
 
@@ -98,11 +109,12 @@ class InprocRouter:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.world = FakeWorld()
+        self.clock = FakeClock()
         self.models = models
         router_path, models_dir = write_inproc_configs(self.work_dir, models, settings_overrides)
         self.router_path, self.models_dir = router_path, models_dir
         self.router = LLMRouter(str(router_path), str(models_dir),
-                                spawner=self.world.spawn, transport=self.world.transport)
+                                spawner=self.world.spawn, transport=self.world.transport, clock=self.clock)
         self.router._history_db_path = str(self.work_dir / "history.db")
         self.run(self.router.start())
 
@@ -274,8 +286,34 @@ def check_invariants(ctx: InprocRouter) -> None:
         assert child.env["CUDA_VISIBLE_DEVICES"] == mask and child.env["HIP_VISIBLE_DEVICES"] == mask
 
 
+def check_lease_invariants(ctx: InprocRouter) -> None:
+    """The lease invariants that hold at every instant the loop is parked (P2.7)"""
+    sched = ctx.router.scheduler
+    view = sched.inspect()
+    leases = view["leases"]
+    now = ctx.clock()
+    granted = [l for l in leases if l["state"] == "granted" and l["live"]]
+    # An expired lease is not honored: the pinned set is exactly the live granted leases, read on the clock.
+    assert set(view["pinned"]) == {l["model"] for l in granted}, (view["pinned"], leases)
+    assert all(l["expires_at"] > now or l["active"] for l in granted), "a lease past its TTL is honored"
+    # No two granted leases conflict: none of their models would be evicted by loading another.
+    held = {l["model"] for l in granted}
+    for lease in granted:
+        hit = sched.lease_conflicts(lease["model"], set(), held)
+        assert not hit, f"granted lease on {lease['model']} conflicts with granted {sorted(hit)}: {leases}"
+    # A queued lease is granted once nothing conflicts with it: what is still queued is held back,
+    # in FIFO order, by a granted lease or one queued ahead of it (or, while a reload runs, by a model
+    # the reload brings back).
+    held |= set(view["reload_holds"])
+    for lease in [l for l in leases if l["state"] == "queued" and l["live"]]:
+        hit = sched.lease_conflicts(lease["model"], set(), held)
+        assert hit, f"queued lease on {lease['model']} conflicts with nothing and was not granted: {leases}"
+        held.add(lease["model"])
+
+
 class SchedulerMachine(RuleBasedStateMachine):
     requests: Bundle[Req] = Bundle("requests")
+    leases: Bundle[str] = Bundle("leases")
     SETTINGS: dict[str, Any] = {}
 
     def __init__(self) -> None:
@@ -287,6 +325,33 @@ class SchedulerMachine(RuleBasedStateMachine):
         self.recorder = LoadEventChecks(self.ctx.router, self.ctx.world, self.ctx.loop)
         # (reload, model, its fake-fail token, first pid it could spawn, world lines injected for model meanwhile)
         self.failing: list[tuple[asyncio.Task, str, str, int, set[str]]] = []
+        # P2.7: lease id -> the pids of its model's ready replicas at the last check
+        self.leased_pids: dict[str, set[int]] = {}
+        self.holders = 0
+        self.open_lease_requests: list[tuple[str, bool]] = [] # (lease id, counted): requests carrying its header
+        self.gate_violations: list[str] = []
+        self._watch_evictions()
+
+    def _watch_evictions(self) -> None:
+        """Every kill of a ready replica must have passed the eviction gate, which never lets a pinned model by"""
+        sched = self.ctx.router.scheduler
+        orig_gate, orig_kill = sched._clear_to_evict, sched._kill_replica
+
+        def gate(models: Any, *, force: bool, why: str) -> None:
+            orig_gate(models, force=force, why=why)
+            pinned = set(models) & sched._pinned()
+            if pinned:
+                self.gate_violations.append(f"eviction of {sorted(pinned)} passed the gate while pinned")
+
+        async def kill(port: int) -> bool:
+            replica = sched.state.replicas.get(port)
+            if (replica is not None and replica.ready and sched.status is not Status.STOPPING
+                    and replica.model not in sched.state.evicting):
+                self.gate_violations.append(f"ready replica of {replica.model} on {port} killed without the gate")
+            return await orig_kill(port)
+
+        sched._clear_to_evict = gate
+        sched._kill_replica = kill
 
     @rule(target=requests, model=st.one_of(st.sampled_from(MODEL_IDS), st.none()), stream=st.booleans())
     def send_request(self, model: str | None, stream: bool) -> Req:
@@ -301,14 +366,63 @@ class SchedulerMachine(RuleBasedStateMachine):
         req.abandoned = True
         self.ctx.settle()
 
-    @rule(model=st.sampled_from(MODEL_IDS))
-    def api_load(self, model: str) -> None:
-        self.ops.append(self.ctx.loop.create_task(self.ctx.router.load_model(model)))
+    @rule(model=st.sampled_from(MODEL_IDS), force=st.booleans())
+    def api_load(self, model: str, force: bool) -> None:
+        self.ops.append(self.ctx.loop.create_task(self.ctx.router.load_model(model, force=force)))
         self.ctx.settle()
 
-    @rule(model=st.sampled_from(MODEL_IDS))
-    def api_unload(self, model: str) -> None:
-        self.ops.append(self.ctx.loop.create_task(self.ctx.router.unload_model(model)))
+    @rule(model=st.sampled_from(MODEL_IDS), force=st.booleans())
+    def api_unload(self, model: str, force: bool) -> None:
+        self.ops.append(self.ctx.loop.create_task(self.ctx.router.unload_model(model, force=force)))
+        self.ctx.settle()
+
+    # P2.7: leases. TTLs are far above the real time a sequence takes, so only advance_clock expires them.
+
+    @rule(target=leases, model=st.sampled_from(MODEL_IDS), queue=st.booleans(), load=st.booleans(),
+          ttl=st.sampled_from([60.0, 300.0]))
+    def acquire_lease(self, model: str, queue: bool, load: bool, ttl: float) -> Any:
+        if model not in self.ctx.router.config.models:
+            return multiple() # removed by a reload
+        self.holders += 1
+        outcome = self.ctx.run(self.ctx.router.acquire_lease(model, f"holder-{self.holders}", ttl,
+                                                             queue=queue, load=load))
+        self.ctx.settle()
+        if outcome.lease is None:
+            assert outcome.conflicts and not queue, outcome
+            event("lease: refused")
+            return multiple()
+        event(f"lease: {outcome.lease.state.value}")
+        return outcome.lease.id
+
+    @rule(lease=leases, used=st.booleans())
+    def renew_lease(self, lease: str, used: bool) -> None:
+        self.ctx.router.renew_lease(lease, used=used)
+        self.ctx.settle()
+
+    @rule(lease=leases)
+    def lease_request_starts(self, lease: str) -> None:
+        """A request carrying the lease's X-Router-Lease header arrives (the middleware's half)"""
+        self.open_lease_requests.append((lease, self.ctx.router.lease_request_started(lease)))
+        self.ctx.settle()
+
+    @rule(data=st.data())
+    def lease_request_ends(self, data: st.DataObject) -> None:
+        if not self.open_lease_requests:
+            return
+        lease, counted = self.open_lease_requests.pop(data.draw(st.integers(0, len(self.open_lease_requests) - 1)))
+        self.ctx.router.lease_request_ended(lease, counted)
+        self.ctx.settle()
+
+    @rule(lease=consumes(leases))
+    def release_lease(self, lease: str) -> None:
+        self.ctx.router.release_lease(lease)
+        self.ctx.settle()
+
+    @rule(seconds=st.sampled_from([5.0, 70.0, 400.0]))
+    def advance_clock(self, seconds: float) -> None:
+        """Time passes with no renewal: leases past their TTL expire, and the queue moves"""
+        self.ctx.clock.advance(seconds)
+        self.ctx.router.scheduler.poke_leases()
         self.ctx.settle()
 
     @rule(data=st.data())
@@ -435,7 +549,7 @@ class SchedulerMachine(RuleBasedStateMachine):
             if op.cancelled() or op.exception() is not None:
                 continue
             result = op.result()
-            if model in result.unloaded:
+            if model in result.unloaded and model not in result.leased:
                 assert result.rolled_back and model in result.failed, f"{model} failed its reload: {result}"
                 reason = result.failed[model]
                 if token not in reason:
@@ -468,9 +582,29 @@ class SchedulerMachine(RuleBasedStateMachine):
         self.ops.clear()
         event(f"loaded after drain: {len(loaded)}")
 
+    def check_leased_replicas(self) -> None:
+        """No leased model is evicted: a ready replica of a model pinned across the step died only by a crash"""
+        view = self.ctx.router.scheduler.inspect()
+        ready = {}
+        for r in view["replicas"].values():
+            if r["ready"] and r["alive"]:
+                ready.setdefault(r["model"], set()).add(r["pid"])
+        live = {l["id"]: l["model"] for l in view["leases"] if l["state"] == "granted" and l["live"]}
+        for lease_id, pids in self.leased_pids.items():
+            if lease_id not in live:
+                continue # it ended (released, expired, revoked by force, a reload or a stop) during the step
+            for pid in pids:
+                child = self.ctx.world.children[pid]
+                assert child.alive or not child.signals, \
+                    f"the router killed pid {pid} of {live[lease_id]} while lease {lease_id[:6]} pinned it"
+        self.leased_pids = {lease_id: set(ready.get(model, ())) for lease_id, model in live.items()}
+        assert not self.gate_violations, self.gate_violations
+
     @invariant()
     def always(self) -> None:
         check_invariants(self.ctx)
+        check_lease_invariants(self.ctx)
+        self.check_leased_replicas()
         self.recorder.check()
         self.check_rollbacks()
 
@@ -828,3 +962,351 @@ def test_rollback_stops_an_added_model_a_request_loaded(ctx: InprocRouter) -> No
     assert result.rolled_back and "A" in result.failed and result.restored == ("A",), result
     assert "C" not in ctx.router.config.models and not _live_pids(ctx, "C"), "the added model outlived the rollback"
     check_invariants(ctx)
+
+
+# P2.7: model leases
+
+def _lease(ctx: InprocRouter, model: str, holder: str, ttl: float = 60.0, **kw: Any) -> Any:
+    outcome = ctx.run(ctx.router.acquire_lease(model, holder, ttl, **kw))
+    ctx.settle()
+    return outcome
+
+
+def _lease_state(ctx: InprocRouter, lease: Any) -> str:
+    return ctx.router.lease_view(lease)["state"]
+
+
+def test_lease_with_load_loads_with_trigger_lease(ctx: InprocRouter) -> None:
+    """A grant with load is the owner's _load(m, "lease"): one loads row with trigger lease"""
+    outcome = _lease(ctx, "C", "esa:a", load=True)
+    assert outcome.lease is not None and _lease_state(ctx, outcome.lease) == "granted"
+    wait_quiet(ctx, [], [])
+    assert "C" in ctx.run(ctx.router.get_loaded_models())
+    assert ctx.router.lease_view(outcome.lease)["model_state"] == "ready"
+    rows = ctx.run(ctx.router.get_loads())
+    assert [(r["model"], r["trigger"], r["outcome"]) for r in rows] == [("C", "lease", "ok")]
+    check_invariants(ctx)
+    check_lease_invariants(ctx)
+
+
+def test_non_holder_request_fails_409_and_never_holds_the_queue(ctx: InprocRouter) -> None:
+    """A request whose load would evict a leased model fails when its load would be planned; the queue moves on"""
+    _loaded(ctx, "A")
+    lease = _lease(ctx, "A", "esa:holder").lease
+    ctx.world.hold_chat("A")
+    busy = ctx.send("A")
+    ctx.run(ctx.world.chats_parked("A"))
+    blocked = ctx.send("B") # same GPU: it would evict A
+    behind = ctx.send("A") # queued after it: under QUEUE_HEAD_GRACE = 0 a held head would block it
+    ctx.settle()
+    with pytest.raises(ModelLeased) as err:
+        blocked.future.result()
+    assert [(c["holder"], c["model"]) for c in err.value.conflicts] == [("esa:holder", "A")]
+    assert {"age_s", "idle_s", "inflight", "waiters"} <= set(err.value.conflicts[0])
+    ctx.world.release_chat("A")
+    wait_quiet(ctx, [], [busy, behind])
+    assert behind.future.result().status_code == 200 and busy.future.result().status_code == 200
+    assert not ctx.run(ctx.router.get_loads(model="B")), "a refused request loaded nothing"
+    assert _lease_state(ctx, lease) == "granted"
+    check_invariants(ctx)
+    check_lease_invariants(ctx)
+
+
+def test_force_load_timeout_never_evicts_a_pinned_model() -> None:
+    """A starving head past QUEUE_FORCE_LOAD_TIMEOUT gets the 409 instead of force-loading past a lease"""
+    ctx = InprocRouter(settings_overrides={"QUEUE_FORCE_LOAD_TIMEOUT": 100.0})
+    try:
+        _loaded(ctx, "A")
+        pids = _live_pids(ctx, "A")
+        ctx.world.hold_chat("A")
+        busy = ctx.send("A")
+        ctx.run(ctx.world.chats_parked("A"))
+        starving = ctx.send("B") # deferred: A's GPU is serving
+        ctx.settle()
+        assert not starving.future.done()
+        _lease(ctx, "A", "esa:holder")
+        ctx.clock.advance(200.0) # past the force-load timeout (a 60 s lease, so renew it)
+        ctx.router.renew_lease(next(iter(ctx.router.scheduler.leases.by_id)))
+        ctx.router.scheduler._wake.set()
+        ctx.settle()
+        with pytest.raises(ModelLeased):
+            starving.future.result()
+        assert _live_pids(ctx, "A") == pids and not any(ctx.world.children[p].signals for p in pids)
+        ctx.world.release_chat("A")
+        wait_quiet(ctx, [], [busy])
+        check_invariants(ctx)
+        check_lease_invariants(ctx)
+    finally:
+        ctx.close()
+
+
+def test_explicit_load_and_unload_answer_409_and_force_revokes(ctx: InprocRouter) -> None:
+    _loaded(ctx, "A")
+    lease = _lease(ctx, "A", "esa:holder").lease
+    with pytest.raises(ModelLeased):
+        ctx.run(ctx.router.load_model("B"))
+    with pytest.raises(ModelLeased):
+        ctx.run(ctx.router.unload_model("A"))
+    assert "A" in ctx.run(ctx.router.get_loaded_models())
+    assert not ctx.run(ctx.router.get_loads(model="B")), "a refused explicit load recorded a row"
+    assert ctx.run(ctx.router.load_model("B", force=True)) is True
+    view = ctx.router.lease_view(lease)
+    assert view["state"] == "revoked" and "forced load of B" in view["reason"]
+    assert ctx.run(ctx.router.get_loaded_models()) == {"B"}
+    second = _lease(ctx, "B", "esa:other").lease
+    ctx.run(ctx.router.unload_model("B", force=True))
+    assert _lease_state(ctx, second) == "revoked" and not ctx.run(ctx.router.get_loaded_models())
+    check_invariants(ctx)
+    check_lease_invariants(ctx)
+
+
+def test_lease_queue_is_fifo(ctx: InprocRouter) -> None:
+    """A queued lease is granted once nothing granted or queued ahead conflicts; a newer one never jumps it"""
+    first = _lease(ctx, "A", "esa:1").lease
+    waiting = _lease(ctx, "B", "esa:2", queue=True).lease # GPU 0, held back by A
+    shared = _lease(ctx, "A", "esa:3", queue=True).lease # A is granted, but B waits ahead of it
+    other_gpu = _lease(ctx, "C", "esa:4", queue=True).lease # GPU 1: nothing in its way
+    assert [_lease_state(ctx, l) for l in (first, waiting, shared, other_gpu)] == \
+        ["granted", "queued", "queued", "granted"]
+    assert ctx.router.lease_view(waiting)["ahead"] == [{"holder": "esa:1", "model": "A"}]
+    assert [(w["holder"], w["model"]) for w in ctx.router.wanted_by(first)] == [("esa:2", "B")]
+    refused = _lease(ctx, "D", "esa:5") # spans both GPUs: conflicts with A and C
+    assert refused.lease is None and {c["model"] for c in refused.conflicts} >= {"A", "C"}
+    ctx.router.release_lease(first.id)
+    assert [_lease_state(ctx, l) for l in (waiting, shared)] == ["granted", "queued"]
+    ctx.router.release_lease(waiting.id)
+    assert _lease_state(ctx, shared) == "granted"
+    check_lease_invariants(ctx)
+
+
+def test_expiry_and_polling(ctx: InprocRouter) -> None:
+    """An unrenewed granted lease and an unpolled queued one expire on the clock; a renewed one does not"""
+    held = _lease(ctx, "A", "esa:held", ttl=60.0).lease
+    renewed = _lease(ctx, "C", "esa:renewed", ttl=60.0).lease
+    queued = _lease(ctx, "B", "esa:queued", ttl=30.0, queue=True).lease
+    ctx.clock.advance(40.0)
+    ctx.router.renew_lease(renewed.id)
+    ctx.router.scheduler.poke_leases()
+    ctx.settle()
+    assert [_lease_state(ctx, l) for l in (held, renewed, queued)] == ["granted", "granted", "expired"]
+    ctx.clock.advance(40.0) # held is 80 s old with a 60 s TTL; renewed was renewed 40 s ago
+    assert "A" not in ctx.router.inspect()["pinned"], "an expired lease is honored before the sweep marks it"
+    ctx.router.scheduler.poke_leases()
+    ctx.settle()
+    assert [_lease_state(ctx, l) for l in (held, renewed)] == ["expired", "granted"]
+    check_lease_invariants(ctx)
+
+
+def test_expired_lease_does_not_stop_a_load(ctx: InprocRouter) -> None:
+    """Past its TTL a lease pins nothing: the next load evicts its model, swept or not"""
+    _loaded(ctx, "A")
+    _lease(ctx, "A", "esa:gone", ttl=60.0)
+    ctx.clock.advance(61.0)
+    req = ctx.send("B")
+    wait_quiet(ctx, [], [req])
+    assert req.future.result().status_code == 200 and ctx.run(ctx.router.get_loaded_models()) == {"B"}
+    check_invariants(ctx)
+    check_lease_invariants(ctx)
+
+
+def test_long_poll_returns_on_grant(ctx: InprocRouter) -> None:
+    first = _lease(ctx, "A", "esa:1").lease
+    queued = _lease(ctx, "B", "esa:2", queue=True).lease
+    poll = ctx.loop.create_task(ctx.router.wait_lease(queued.id, 30.0))
+    ctx.settle()
+    assert not poll.done()
+    ctx.router.release_lease(first.id)
+    ctx.run(asyncio.wait_for(poll, 5.0))
+    assert poll.result() is queued and _lease_state(ctx, queued) == "granted"
+
+
+def test_reload_revokes_leases_on_affected_models_only(ctx: InprocRouter) -> None:
+    """A reload revokes the leases on the models it reloads, also when it then rolls back"""
+    _loaded(ctx, "A", "C")
+    on_a = _lease(ctx, "A", "esa:a").lease
+    on_c = _lease(ctx, "C", "esa:c").lease
+    ctx.edit_model("A", lambda d: d["args"].__setitem__("fake-note", 3))
+    op = ctx.reload()
+    wait_quiet(ctx, [op], [])
+    assert op.result().reloaded == ("A",)
+    assert _lease_state(ctx, on_a) == "revoked" and "config reload" in ctx.router.lease_view(on_a)["reason"]
+    assert _lease_state(ctx, on_c) == "granted"
+    again = _lease(ctx, "A", "esa:a2").lease
+    ctx.edit_model("A", lambda d: d["args"].__setitem__("fake-fail", "invalid device: Vulkan5"))
+    op = ctx.reload()
+    wait_quiet(ctx, [op], [])
+    assert op.result().rolled_back
+    assert _lease_state(ctx, again) == "revoked", "a rolled-back reload leaves its revocations"
+    check_invariants(ctx)
+    check_lease_invariants(ctx)
+
+
+def test_stop_revokes_every_lease(ctx: InprocRouter) -> None:
+    lease = _lease(ctx, "A", "esa:a", load=True).lease
+    queued = _lease(ctx, "B", "esa:b", queue=True).lease
+    wait_quiet(ctx, [], [])
+    ctx.run(ctx.router.stop())
+    assert [_lease_state(ctx, l) for l in (lease, queued)] == ["revoked", "revoked"]
+    assert not ctx.world.alive()
+    ctx.run(ctx.router.start())
+
+
+def test_router_snapshot_reports_models_and_the_lease_queue(ctx: InprocRouter) -> None:
+    _loaded(ctx, "A")
+    _lease(ctx, "A", "esa:a")
+    _lease(ctx, "B", "esa:b", queue=True)
+    ctx.world.hold_chat("A")
+    busy = ctx.send("A")
+    ctx.run(ctx.world.chats_parked("A"))
+    snap = ctx.router.model_snapshot()
+    assert set(snap["models"]) == {"A", "B"} # resident or leased
+    a = snap["models"]["A"]
+    assert a["inflight"] == 1 and a["slots"] == 4 and a["queued"] == 0 # np 2 x 2 instances
+    assert isinstance(a["idle_s"], float)
+    assert [(l["holder"], l["state"]) for l in a["leases"]] == [("esa:a", "granted")]
+    assert snap["models"]["B"]["idle_s"] is None and snap["models"]["B"]["inflight"] == 0
+    assert [(q["holder"], q["model"], q["position"]) for q in snap["lease_queue"]] == [("esa:b", "B", 1)]
+    assert snap["lease_queue"][0]["waiting_for"] == ["A"]
+    ctx.world.release_chat("A")
+    wait_quiet(ctx, [], [busy])
+
+
+def test_reload_brings_its_model_back_before_the_lease_queue_moves(ctx: InprocRouter) -> None:
+    """Revoking a reloaded model's lease does not hand its place to a queued lease until the reload ends"""
+    on_b = _lease(ctx, "B", "esa:b").lease
+    waiting = _lease(ctx, "A", "esa:a", queue=True).lease # GPU 0: held back by B's lease
+    _loaded(ctx, "B")
+    ctx.edit_model("B", lambda d: d["args"].__setitem__("fake-note", 4))
+    op = ctx.reload()
+    wait_quiet(ctx, [op], [])
+    result = op.result()
+    assert result.reloaded == ("B",) and not result.rolled_back and not result.leased, result
+    assert _lease_state(ctx, on_b) == "revoked" and _lease_state(ctx, waiting) == "granted"
+    assert "B" in ctx.run(ctx.router.get_loaded_models())
+    check_invariants(ctx)
+    check_lease_invariants(ctx)
+
+
+# P2.7 review: each fix pinned by the sequence that broke it
+
+def test_open_poll_keeps_its_lease_alive(ctx: InprocRouter) -> None:
+    """A long-poll longer than the TTL renews while it waits: the lease is still granted when it returns"""
+    lease = _lease(ctx, "A", "esa:poller", ttl=0.2).lease
+    started = ctx.loop.time()
+    result = ctx.run(ctx.router.wait_lease(lease.id, 0.6))
+    assert ctx.loop.time() - started >= 0.55, "the poll returned early: the lease changed state under it"
+    assert result is lease and _lease_state(ctx, lease) == "granted"
+
+
+def test_cancelled_poll_renews_nothing(ctx: InprocRouter) -> None:
+    """A poll whose client left (cancelled) stops renewing, so its lease expires on time"""
+    lease = _lease(ctx, "A", "esa:gone", ttl=0.3).lease
+    poll = ctx.loop.create_task(ctx.router.wait_lease(lease.id, 5.0))
+    ctx.settle(0.05)
+    poll.cancel()
+    ctx.settle(0.5)
+    assert _lease_state(ctx, lease) == "expired"
+
+
+def test_lease_granted_while_its_model_is_evicted_loads_it_back() -> None:
+    """A load: true lease on a model past the eviction gate (still has replicas) loads it once the eviction ends"""
+    ctx = InprocRouter(settings_overrides={"GRACEFUL_KILL_TIMEOUT": 1.0})
+    try:
+        _loaded(ctx, "A")
+        for pid in _live_pids(ctx, "A"):
+            ctx.world.children[pid].slow_term = 0.2 # its kill takes a while: A sits in state.evicting
+        op = ctx.loop.create_task(ctx.router.load_model("B"))
+        for _ in range(500):
+            ctx.settle(0.002)
+            if "A" in ctx.router.scheduler.state.evicting:
+                break
+        assert "A" in ctx.router.scheduler.state.evicting and "A" in ctx.router.scheduler.state.loaded_models()
+        lease = _lease(ctx, "A", "esa:back", load=True).lease
+        assert ctx.router.lease_view(lease)["model_state"] == "loading"
+        wait_quiet(ctx, [op], [])
+        assert ctx.run(ctx.router.get_loaded_models()) == {"A"}, "the lease's model never loaded back"
+        rows = [(r["model"], r["trigger"], r["outcome"]) for r in ctx.run(ctx.router.get_loads())]
+        assert rows[0] == ("A", "lease", "ok"), rows
+        check_invariants(ctx)
+        check_lease_invariants(ctx)
+    finally:
+        ctx.close()
+
+
+class _PokeOnClear:
+    """The sweeper's poke event, with one clock jump and poke landing at its next clear() (the race)"""
+
+    def __init__(self, ctx: InprocRouter, event: asyncio.Event, jump: float) -> None:
+        self.ctx, self.event, self.jump = ctx, event, jump
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.event, name)
+
+    def clear(self) -> None:
+        if self.jump:
+            self.ctx.clock.advance(self.jump)
+            self.jump = 0.0
+            self.event.set() # the poke that lands while the sweeper is between sweep and nap
+        self.event.clear()
+
+
+def test_sweeper_does_not_lose_a_poke(ctx: InprocRouter) -> None:
+    """A poke that lands around the sweep still has the next sweep run at once, not a whole nap later"""
+    lease = _lease(ctx, "A", "esa:expiring", ttl=60.0).lease
+    sched = ctx.router.scheduler
+    ctx.settle(0.05) # the sweeper is napping
+    sched._lease_poke = _PokeOnClear(ctx, sched._lease_poke, 61.0)
+    sched._lease_poke.event.set() # wake it: its next clear() jumps the clock past the TTL
+    ctx.settle(0.2) # well under LEASE_SWEEP_S
+    assert lease.state.value == "expired", "the sweep after the poke waited out a whole nap"
+
+
+def test_request_in_flight_keeps_its_lease_alive(ctx: InprocRouter) -> None:
+    """A request carrying the header holds its lease past the TTL; the TTL counts again from its end"""
+    lease = _lease(ctx, "A", "esa:streaming", ttl=60.0).lease
+    counted = ctx.router.lease_request_started(lease.id)
+    assert counted
+    ctx.clock.advance(120.0) # a generation twice the TTL
+    ctx.router.scheduler.poke_leases()
+    ctx.settle()
+    assert _lease_state(ctx, lease) == "granted" and "A" in ctx.router.inspect()["pinned"]
+    ctx.router.lease_request_ended(lease.id, counted)
+    ctx.clock.advance(30.0)
+    ctx.settle()
+    assert _lease_state(ctx, lease) == "granted", "the TTL did not restart at the request's end"
+    ctx.clock.advance(31.0)
+    ctx.router.scheduler.poke_leases()
+    ctx.settle()
+    assert _lease_state(ctx, lease) == "expired"
+    check_lease_invariants(ctx)
+
+
+def test_lease_load_drops_once_its_lease_ended(ctx: InprocRouter) -> None:
+    """A lease's load that waited for the GPUs past its lease plans nothing, evicts nothing, records nothing"""
+    _loaded(ctx, "A")
+    ctx.world.hold_chat("A")
+    busy = ctx.send("A")
+    ctx.run(ctx.world.chats_parked("A"))
+    lease = _lease(ctx, "B", "esa:gone", load=True).lease # granted: A is not leased; its load waits for GPU 0
+    assert _lease_state(ctx, lease) == "granted"
+    ctx.router.release_lease(lease.id)
+    ctx.world.release_chat("A")
+    wait_quiet(ctx, [], [busy])
+    assert ctx.run(ctx.router.get_loaded_models()) == {"A"}, "the load ran for a lease that had ended"
+    assert not ctx.run(ctx.router.get_loads(model="B")), "a dropped lease load recorded a row"
+    check_invariants(ctx)
+
+
+def test_views_are_read_only(ctx: InprocRouter) -> None:
+    """GET /router's snapshot and the listing read the clock; neither grants nor marks"""
+    first = _lease(ctx, "A", "esa:1", ttl=60.0).lease
+    queued = _lease(ctx, "B", "esa:2", ttl=600.0, queue=True).lease
+    ctx.clock.advance(61.0) # first is past its TTL; the sweeper has not run yet
+    snap = ctx.router.model_snapshot()
+    listing = {l["holder"]: l["state"] for l in ctx.router.lease_listing()}
+    assert listing == {"esa:1": "expired", "esa:2": "queued"}
+    assert [q["holder"] for q in snap["lease_queue"]] == ["esa:2"] and "A" not in snap["models"]
+    assert first.state.value == "granted" and queued.state.value == "queued", "a read swept the leases"
+    ctx.router.scheduler.poke_leases()
+    ctx.settle()
+    assert first.state.value == "expired" and queued.state.value == "granted"
