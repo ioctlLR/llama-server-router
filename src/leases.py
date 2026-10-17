@@ -45,6 +45,21 @@ class LeaseState(str, Enum):
 LIVE = frozenset({LeaseState.QUEUED, LeaseState.GRANTED})
 
 
+class RevokedBy(str, Enum):
+    """
+    What revoked a lease, for the holder to act on (reason is the prose)
+
+    force: an operator's forced load or unload wanted the GPU (back off);
+    reload: a config reload of its model, or its model removed (take it again);
+    stop: /router/stop or a shutdown (acquire again, as after a restart's 404);
+    conflict: a [router] edit made it conflict with an earlier grant (queue again).
+    """
+    FORCE    = "force"
+    RELOAD   = "reload"
+    STOP     = "stop"
+    CONFLICT = "conflict"
+
+
 @dataclass(eq=False)
 class Lease:
     """
@@ -69,6 +84,7 @@ class Lease:
     granted_at: float | None = None
     ended_at: float | None = None
     reason: str | None = None # why a revoked lease was revoked
+    revoked_by: RevokedBy | None = None # the same, as a code the holder can switch on
     blocked_by: frozenset[str] = frozenset()
     active: int = 0
     load_pending: bool = False
@@ -133,10 +149,13 @@ class LeaseTable:
         """The models live granted leases pin: the planner's hard input."""
         return frozenset(l.model for l in self.granted(now))
 
-    def end(self, lease: Lease, state: LeaseState, now: float, reason: str | None = None) -> None:
+    def end(self, lease: Lease, state: LeaseState, now: float, reason: str | None = None,
+            revoked_by: RevokedBy | None = None) -> None:
+        assert (state is LeaseState.REVOKED) == (revoked_by is not None), "a revoke, and only a revoke, says what did it"
         lease.state = state
         lease.ended_at = now
         lease.reason = reason
+        lease.revoked_by = revoked_by
         lease.blocked_by = frozenset()
         self.bump()
 
