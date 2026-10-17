@@ -193,13 +193,15 @@ class Scheduler:
         record_history (HistorySink | None) : receives (model, request_time, response_time, prompt_n, predicted_n, cache_n)
         record_load (RecordLoadSink | None) : receives one dict per load the scheduler performs
         model_cache_bytes (CacheBytesProvider | None) : model -> (resident, total) page-cache bytes of its files
+        clock (Callable[[], float]) : the wall clock every timestamp and wait is read from (tests advance a fake one)
     """
 
     def __init__(self, config: LoadedConfig, placement: Placement, *,
                  spawner: Spawner = asyncio_spawner, transport: httpx.AsyncBaseTransport | None = None,
                  record_history: HistorySink | None = None,
                  record_load: RecordLoadSink | None = None,
-                 model_cache_bytes: CacheBytesProvider | None = None) -> None:
+                 model_cache_bytes: CacheBytesProvider | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
         self.config = config
         self.settings = config.router
         self.placement = placement
@@ -212,6 +214,7 @@ class Scheduler:
         self._record_history = record_history
         self._record_load = record_load
         self._cache_bytes_of = model_cache_bytes
+        self._clock = clock
         self._queue: list[Pending] = []
         self._wake = asyncio.Event()
         self._request_lock = asyncio.Lock()
@@ -501,13 +504,13 @@ class Scheduler:
             load_s the load POST to ready of the attempt that settled it (None for
             Strata, which loads before it listens, and when no load ever ran).
         """
-        t0 = time.time()
+        t0 = self._clock()
         failure: LoadFailure | None = None
         spawn_s = 0.0
         load_s: float | None = None
         for _attempt in range(self.settings.START_RETRIES):
             started = await self._start_replica(port, model_id)
-            spawn_s = time.time() - t0
+            spawn_s = self._clock() - t0
             if isinstance(started, LoadFailure):
                 failure = started
                 if failure.fatal:
@@ -517,10 +520,10 @@ class Scheduler:
             # Only the llama.cpp arm has a load step: Strata loaded its one model before going healthy,
             # so its spawn window already covers the load and the row's load_s stays null.
             if isinstance(replica, LlamaCppReplica):
-                load_t0 = time.time()
+                load_t0 = self._clock()
                 failure = await replica.load(self.client, self.settings.LOAD_POLL_INTERVAL, self.settings.LOAD_POLL_TIMEOUT)
                 # No ready means no load_s: a failed load's window is not a duration-to-ready.
-                load_s = time.time() - load_t0 if failure is None else None
+                load_s = self._clock() - load_t0 if failure is None else None
             else:
                 failure = None
             if failure is None:
@@ -641,7 +644,7 @@ class Scheduler:
         # evict) for a model that is not configured, whatever handed add_request the request.
         if model_id not in self.config.models:
             raise UnknownModel(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.models)}")
-        started = time.time()
+        started = self._clock()
         plan: LoadPlan | None = None
         lease: GpuLease | None = None
         effective = trigger
@@ -655,7 +658,7 @@ class Scheduler:
             plan, lease = await self._lock_for_load(model_id)
             print(f"[ROUTER] initiate loading of model: {model_id} (gpus {list(lease.gpus)})...", flush=True)
             if plan.already_resident:
-                self.state.touch(model_id, time.time())
+                self.state.touch(model_id, self._clock())
                 print(f"[ROUTER] models: {model_id} already present in memory", flush=True)
                 return True
 
@@ -720,7 +723,7 @@ class Scheduler:
             # it, nor consume the crash mark that carries the reload trigger.
             self.reap_dead()
             if model_id in self.state.loaded_models():
-                self.state.mark_loaded(model_id, time.time())
+                self.state.mark_loaded(model_id, self._clock())
             print(f"[LOAD/UNLOAD SUCCESS] Successfully loaded {model_id}", flush=True)
             print(f"[LOAD CONFIRMATION] Loaded models: {self.state.loaded_models()}", flush=True)
             recorded = True
@@ -804,7 +807,7 @@ class Scheduler:
             "evicted": sorted(evicted),
             "spawn_s": spawn_s,
             "load_s": load_s,
-            "total_s": time.time() - started,
+            "total_s": self._clock() - started,
             "cache_resident_bytes": cache[0],
             "cache_total_bytes": cache[1],
         }
@@ -980,7 +983,7 @@ class Scheduler:
             await self.start()
         async with self._request_lock:
             self._queue.append(Pending(request=request, future=future, is_streaming=is_streaming,
-                                       request_time=time.time()))
+                                       request_time=self._clock()))
             self._wake.set()
         return future
 
@@ -1049,7 +1052,7 @@ class Scheduler:
                         head.future.set_exception(UnknownModel(f"The model `{head_model}` does not exist"))
                     self._wake.set()
                     continue
-                head_wait = time.time() - head.request_time
+                head_wait = self._clock() - head.request_time
                 blocked = head_model is not None and head_model not in loaded
                 # Once a blocked head has waited its grace it holds the queue, so later requests
                 # for the resident model stop jumping it. At a grace of 0 arrival order is absolute.
@@ -1100,7 +1103,7 @@ class Scheduler:
                     # finally still runs, so a concurrent unload may forget the model in that
                     # window, and a touch here would resurrect times for a model with no replica.
                     if entry.model in self.state.loaded_models():
-                        self.state.touch(entry.model, time.time())
+                        self.state.touch(entry.model, self._clock())
                     candidates = [r for r in self.state.serving_replicas() if r.model == entry.model]
                 else:
                     # A model-less request goes to any ready replica. Never to one still loading:
@@ -1156,7 +1159,7 @@ class Scheduler:
         try:
             prompt_n, predicted_n, cache_n = _token_counts(data)
             if prompt_n or predicted_n or cache_n:
-                await self._record_history(entry.model or "unknown", entry.request_time, time.time(),
+                await self._record_history(entry.model or "unknown", entry.request_time, self._clock(),
                                            prompt_n, predicted_n, cache_n)
         except Exception:
             pass

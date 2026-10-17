@@ -22,6 +22,7 @@ import contextlib
 import contextvars
 import json
 import signal
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,26 @@ FAST_SETTINGS: dict[str, Any] = {
     "GRACEFUL_KILL_TIMEOUT": 0.0,
     "NUM_GPUS": 2,
 }
+
+
+class FakeClock:
+    """
+    The scheduler's wall clock, which a test can move forward without sleeping
+
+    It reads the real time plus an offset that only grows, so every interval the
+    scheduler measures (a load's total_s, a request's wait) still advances with
+    the loop, and advance() jumps a TTL or a queue timeout at once.
+    """
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def __call__(self) -> float:
+        return time.time() + self.offset
+
+    def advance(self, seconds: float) -> None:
+        assert seconds >= 0, "the clock never goes back"
+        self.offset += seconds
 
 
 def write_inproc_configs(work_dir: Path, models: dict[str, dict[str, Any]],

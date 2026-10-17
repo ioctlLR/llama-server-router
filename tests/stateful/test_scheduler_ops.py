@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from config import load_config
-from core.inproc import FakeWorld, write_inproc_configs
+from core.inproc import FakeClock, FakeWorld, write_inproc_configs
 from replicas import Placement, detect_num_gpus
 from scheduler import Scheduler, Status
 
@@ -39,11 +39,12 @@ class Harness:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.world = FakeWorld()
+        self.clock = FakeClock()
         router_path, models_dir = write_inproc_configs(self.work_dir, models, settings)
         loaded = load_config(str(router_path), str(models_dir))
         placement = Placement.from_config(loaded, detect_num_gpus(loaded))
         self.sched = Scheduler(loaded, placement,
-                               spawner=self.world.spawn, transport=self.world.transport)
+                               spawner=self.world.spawn, transport=self.world.transport, clock=self.clock)
         self.run(self.sched.start())
 
     def run(self, coro: Any) -> Any:

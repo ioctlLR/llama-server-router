@@ -50,7 +50,7 @@ from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, consumes, invariant, rule
 
 from core import tomlw
-from core.inproc import FakeWorld, LoadEventChecks, Snapshot, snapshot, write_inproc_configs, write_inproc_model
+from core.inproc import FakeClock, FakeWorld, LoadEventChecks, Snapshot, snapshot, write_inproc_configs, write_inproc_model
 from config import ConfigError, RestartRequired
 from replicas import llama_command, preset_ini, strata_command
 from router import LLMRouter
@@ -98,11 +98,12 @@ class InprocRouter:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.world = FakeWorld()
+        self.clock = FakeClock()
         self.models = models
         router_path, models_dir = write_inproc_configs(self.work_dir, models, settings_overrides)
         self.router_path, self.models_dir = router_path, models_dir
         self.router = LLMRouter(str(router_path), str(models_dir),
-                                spawner=self.world.spawn, transport=self.world.transport)
+                                spawner=self.world.spawn, transport=self.world.transport, clock=self.clock)
         self.router._history_db_path = str(self.work_dir / "history.db")
         self.run(self.router.start())
 

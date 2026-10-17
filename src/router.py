@@ -17,7 +17,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any, TypedDict, cast
 
 import aiosqlite
@@ -62,10 +62,12 @@ class LLMRouter:
         models_dir (str | None)     : the model files' directory (default: MODELS_DIR, else models/ beside router.toml)
         spawner (Spawner)           : the process factory (tests inject a fake one)
         transport                   : the httpx transport to reach children (tests inject one)
+        clock                       : the scheduler's wall clock (tests inject one they can advance)
     """
 
     def __init__(self, router_config_path: str, models_dir: str | None = None, *,
-                 spawner: Spawner = asyncio_spawner, transport: httpx.AsyncBaseTransport | None = None):
+                 spawner: Spawner = asyncio_spawner, transport: httpx.AsyncBaseTransport | None = None,
+                 clock: Callable[[], float] = time.time):
         # One validated, frozen view of router.toml + models/*.toml; a bad or
         # unknown key raises config.ConfigError here, at startup. The scheduler
         # holds the one copy (config, placement), which a reload swaps.
@@ -84,7 +86,8 @@ class LLMRouter:
                                    spawner=spawner, transport=transport,
                                    record_history=self.record_history,
                                    record_load=self.record_load,
-                                   model_cache_bytes=self.model_cache_bytes)
+                                   model_cache_bytes=self.model_cache_bytes,
+                                   clock=clock)
         self.started_at: float = time.time() # one timestamp behind /v1/models "created" and /api/tags "modified_at"
         self._history_db_path = HISTORY_DB_PATH
         self._history_db_ready = False
