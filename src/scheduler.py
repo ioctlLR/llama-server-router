@@ -86,6 +86,10 @@ class UnknownModel(ValueError):
     """A request or load names a model the current config does not have (never configured, or removed by a reload)."""
 
 
+class LeaseEnded(RuntimeError):
+    """A grant's load dropped under the GPUs' lease: no live lease wants its model any more (no load, no row)."""
+
+
 class ModelLeased(RuntimeError):
     """
     A request, load or unload refused because it would evict a model a live lease pins (409 model_leased)
@@ -262,8 +266,6 @@ class Scheduler:
         self._reload_lock = asyncio.Lock() # one reload at a time, each diffed against the config the last one left
         self.leases = LeaseTable() # P2.7: in memory only
         self._lease_poke = asyncio.Event() # wakes the sweeper (a release, a stop, a test moving the clock)
-        self._evicting: set[str] = set() # models past _clear_to_evict whose kills have not finished
-        self._loading: dict[str, int] = {} # model -> loads in progress (lease loads from their grant)
         self._reload_holds: frozenset[str] = frozenset() # models a reload brings back: the lease queue waits for them
 
     # Plumbing
@@ -409,8 +411,6 @@ class Scheduler:
                 entry.future.set_exception(RouterStopping("Router is stopping"))
         self.state.clear()
         self._queue.clear()
-        self._evicting.clear()
-        self._loading.clear()
         if self._preset_dir is not None:
             self._preset_dir.cleanup()
             self._preset_dir = None
@@ -660,7 +660,8 @@ class Scheduler:
                         affected=self._load_affected_gpus(model_id, loaded), loaded=frozenset(loaded),
                         evict=frozenset(evict), have=have, target=self._model_cfg(model_id).instances)
 
-    async def _lock_for_load(self, model_id: str) -> tuple[LoadPlan, GpuLease]:
+    async def _lock_for_load(self, model_id: str,
+                             still_wanted: Callable[[], bool] | None = None) -> tuple[LoadPlan, GpuLease]:
         """
         Takes the exclusive lease a load needs and returns the plan it was checked against
 
@@ -669,8 +670,12 @@ class Scheduler:
         would free; the precondition is re-checked under the lease and the plan
         rebuilt, a bounded number of times.
 
+        still_wanted, when given, is asked once the lease is held, before any
+        plan: a lease's load whose lease ended while it waited plans nothing.
+
         Raises:
             RuntimeError: If the residents kept changing PLAN_RETRIES times
+            LeaseEnded: If still_wanted answers False
         """
         for _attempt in range(PLAN_RETRIES):
             affected = self._plan_load(model_id).affected
@@ -679,6 +684,9 @@ class Scheduler:
                 # A reload removed the model while this load waited for its GPUs.
                 await lease.release()
                 raise UnknownModel(f"[LOAD/UNLOAD ERROR] Model [{model_id}] is no longer configured")
+            if still_wanted is not None and not still_wanted():
+                await lease.release()
+                raise LeaseEnded(f"no live lease pins {model_id} any more")
             plan = self._plan_load(model_id)
             if set(plan.affected) <= set(lease.gpus):
                 return plan, lease
@@ -696,7 +704,8 @@ class Scheduler:
         """
         return await self._submit(self._load(model_id, "explicit", force=force))
 
-    async def _load(self, model_id: str, trigger: str = "explicit", *, force: bool = False) -> bool:
+    async def _load(self, model_id: str, trigger: str = "explicit", *, force: bool = False,
+                    still_wanted: Callable[[], bool] | None = None) -> bool:
         """
         Loads model_id and records it (one loads row) through the record callback
 
@@ -728,9 +737,9 @@ class Scheduler:
         timings: list[tuple[float, float | None, bool]] = []
         evicted_done: list[str] = [] # the evictions as they complete, not the plan (a cancel may land mid-eviction)
         recorded = False # the ok row, once its write has started: a cancel that follows records nothing
-        self._loading[model_id] = self._loading.get(model_id, 0) + 1
+        self.state.begin_loading(model_id)
         try:
-            plan, lease = await self._lock_for_load(model_id)
+            plan, lease = await self._lock_for_load(model_id, still_wanted)
             print(f"[ROUTER] initiate loading of model: {model_id} (gpus {list(lease.gpus)})...", flush=True)
             if plan.already_resident:
                 self.state.touch(model_id, self._clock())
@@ -771,7 +780,7 @@ class Scheduler:
                             for mid in plan.evict:
                                 tg.create_task(evict(mid))
                     finally:
-                        self._evicting.difference_update(plan.evict)
+                        self.state.evicting.difference_update(plan.evict)
 
             # 2) spawn missing replicas, one process per replica
             failures: list[LoadFailure] = []
@@ -821,15 +830,15 @@ class Scheduler:
                                                                "cancelled", None, evicted_done))
             raise
         except Exception as exc:
-            if plan is None and isinstance(exc, UnknownModel):
-                raise # removed by a reload before it planned anything: no load happened, no row
+            if plan is None and isinstance(exc, (UnknownModel, LeaseEnded)):
+                raise # removed by a reload, or no lease wants it, before it planned anything: no load, no row
             if isinstance(exc, ModelLeased):
                 raise # refused before any eviction or spawn: no load happened, no row
             await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
                                                            "failed", str(exc), evicted_done))
             raise
         finally:
-            self._done_loading(model_id)
+            self.state.end_loading(model_id)
             if lease is not None:
                 await asyncio.shield(lease.release())
             self._wake.set()
@@ -859,7 +868,7 @@ class Scheduler:
         A model a live granted lease pins is not evicted: the operation fails as
         ModelLeased, or, forced (an operator's force, a reload), revokes every
         lease on it first (stop() revokes every lease itself, then kills). The
-        models stay in _evicting until the caller's kills end, so a lease granted
+        models stay in state.evicting until the caller's kills end, so a lease granted
         on one meanwhile reserves its place and the model loads back on the
         holder's next request.
 
@@ -872,7 +881,7 @@ class Scheduler:
             if not force:
                 raise self._model_leased("unloading would evict", hit)
             self.revoke_leases(hit, why)
-        self._evicting |= models
+        self.state.evicting |= models
 
     # Load-event recording (the loads table lives in the router's history DB)
 
@@ -984,7 +993,7 @@ class Scheduler:
                         for port in ports:
                             tg.create_task(self._kill_replica(port))
             finally:
-                self._evicting.discard(model_id)
+                self.state.evicting.discard(model_id)
             self.state.forget(model_id)
             print(f"[UNLOAD SUCCESS] Successfully unloaded {model_id}", flush=True)
             print(f"[UNLOAD CONFIRMATION] Currently loaded models: {self.state.loaded_models()}", flush=True)
@@ -1093,7 +1102,7 @@ class Scheduler:
                         for port in ports:
                             tg.create_task(self._kill_replica(port))
             finally:
-                self._evicting.difference_update(models)
+                self.state.evicting.difference_update(models)
             for mid in models:
                 self.state.forget(mid)
             self.config = config
@@ -1161,9 +1170,11 @@ class Scheduler:
 
     def model_state(self, model_id: str) -> str:
         """ready (resident), loading (a load of it runs or waits for its GPUs), else unloaded."""
-        if model_id in self.state.loaded_models() and model_id not in self._evicting:
+        if model_id in self.state.ready_models():
             return "ready"
-        return "loading" if self._loading.get(model_id) else "unloaded"
+        if self.state.loading.get(model_id) or any(l.load_pending for l in self.leases.on({model_id}, self._clock())):
+            return "loading"
+        return "unloaded"
 
     def sweep_leases(self) -> None:
         """
@@ -1198,27 +1209,30 @@ class Scheduler:
         self.leases.bump()
         print(f"[ROUTER] lease granted: {lease.holder} on {lease.model} (ttl {lease.ttl_s:g}s)", flush=True)
         self._wake.set() # a queued request may now conflict with the new pin
-        if lease.load and lease.model not in self.state.loaded_models() and self._tg is not None:
-            self._loading[lease.model] = self._loading.get(lease.model, 0) + 1 # "loading" from the grant on
-            self._tg.create_task(self._lease_load(lease.model))
+        # A model past the eviction gate still has its replicas, but not for long: it is not ready.
+        if lease.load and lease.model not in self.state.ready_models() and self._tg is not None:
+            lease.load_pending = True # "loading" from the grant on, before the task first runs
+            self._tg.create_task(self._lease_load(lease))
 
-    async def _lease_load(self, model_id: str) -> None:
-        """A grant's load, as a task of the owner: recorded with trigger lease; a failure only logs."""
+    async def _lease_load(self, lease: Lease) -> None:
+        """
+        A grant's load, as a task of the owner, recorded with trigger lease; a failure only logs
+
+        It loads only for a lease: once it holds the GPUs it checks that a live
+        granted lease still pins the model (this one may have been released,
+        expired or revoked while it waited), else it plans nothing and records no row.
+        """
+        model_id = lease.model
         try:
-            await self._load(model_id, "lease")
+            await self._load(model_id, "lease", still_wanted=lambda: model_id in self._pinned())
         except asyncio.CancelledError:
             raise
+        except LeaseEnded:
+            print(f"[ROUTER] lease load of {model_id} dropped: no live lease wants it any more", flush=True)
         except Exception as exc:
             print(f"[ROUTER] lease load of {model_id} failed: {exc}", flush=True)
         finally:
-            self._done_loading(model_id)
-
-    def _done_loading(self, model_id: str) -> None:
-        left = self._loading.get(model_id, 0) - 1
-        if left > 0:
-            self._loading[model_id] = left
-        else:
-            self._loading.pop(model_id, None)
+            lease.load_pending = False
 
     def revoke_leases(self, models: Iterable[str], why: str) -> list[Lease]:
         """Revokes every live lease on models (an operator's force, a reload, a stop); the ones it ended."""
@@ -1286,8 +1300,8 @@ class Scheduler:
 
         used marks a request that carried the lease's X-Router-Lease header, the
         moment idle_s counts from; an explicit renew or a poll only keeps it alive.
+        Renewing never grants anything, so it does not sweep.
         """
-        self.sweep_leases()
         lease = self.leases.get(lease_id)
         if lease is None:
             return None
@@ -1298,28 +1312,51 @@ class Scheduler:
                 lease.last_used = now
         return lease
 
+    def lease_request_started(self, lease_id: str) -> bool:
+        """
+        A request carrying the lease's header arrived: renews it and keeps it alive while the request runs
+
+        Returns:
+            True if it counted (the lease is live), so lease_request_ended is owed
+        """
+        lease = self.renew_lease(lease_id, used=True)
+        if lease is None or not lease.live(self._clock()):
+            return False
+        lease.active += 1
+        return True
+
+    def lease_request_ended(self, lease_id: str, counted: bool) -> None:
+        """Its reply ended (or its client left): the TTL counts again from now."""
+        lease = self.renew_lease(lease_id, used=True) # first: it is live while the request still counts
+        if lease is not None and counted:
+            lease.active = max(0, lease.active - 1)
+        self.poke_leases() # its next deadline moved
+
     async def wait_lease(self, lease_id: str, wait: float) -> Lease | None:
         """
-        The long-poll: renews the lease, then returns once its state changes or wait seconds pass
+        The long-poll: returns once the lease's state changes or wait seconds pass
 
         A poll is a sign of life, so it renews like a renew does (a queued lease
-        neither polled nor renewed within its TTL expires), and again as it returns.
+        neither polled nor renewed within its TTL expires): as it starts, at
+        least every half TTL while it waits, and as it returns. A cancelled poll
+        (its client left) renews nothing more.
         """
         lease = self.renew_lease(lease_id)
         if lease is None:
             return None
         before = lease.state
-        deadline = asyncio.get_running_loop().time() + max(0.0, wait)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, wait)
         while lease.state is before:
-            remaining = deadline - asyncio.get_running_loop().time()
+            remaining = deadline - loop.time()
             if remaining <= 0:
                 break
             changed = self.leases.changed
             try:
-                await asyncio.wait_for(changed.wait(), remaining)
+                await asyncio.wait_for(changed.wait(), min(remaining, lease.ttl_s / 2))
             except TimeoutError:
-                break
-            self.sweep_leases()
+                pass
+            self.renew_lease(lease_id)
         return self.renew_lease(lease_id) or lease
 
     def release_lease(self, lease_id: str) -> Lease | None:
@@ -1340,10 +1377,10 @@ class Scheduler:
         One lease as its holder sees it (the id included: the holder has it)
 
         granted adds model_state; queued adds position (1 = next) and ahead
-        (the leases it waits for); revoked adds reason.
+        (the leases it waits for); revoked adds reason. Read-only, on the clock.
         """
         now = self._clock()
-        state = lease.state if lease.state not in LIVE or lease.live(now) else LeaseState.EXPIRED
+        state = lease.view_state(now)
         view: dict[str, Any] = {"id": lease.id, "model": lease.model, "holder": lease.holder, "state": state.value,
                                 "ttl_s": lease.ttl_s, "expires_at": lease.expires_at}
         if state is LeaseState.GRANTED:
@@ -1366,10 +1403,9 @@ class Scheduler:
                 for q in self.leases.queued(now) if lease.model in q.blocked_by]
 
     def lease_listing(self) -> list[dict[str, Any]]:
-        """GET /router/leases: every lease the router still knows, ids redacted (the id is the bearer secret)."""
-        self.sweep_leases()
+        """GET /router/leases: every lease the router still knows, ids redacted (the id is the bearer secret); read-only."""
         now = self._clock()
-        return [{"id": "redacted", "holder": l.holder, "model": l.model, "state": l.state.value,
+        return [{"id": "redacted", "holder": l.holder, "model": l.model, "state": l.view_state(now).value,
                  "age_s": round(l.age_s(now), 3), "idle_s": round(now - l.last_used, 3),
                  "expires_at": l.expires_at, **({"reason": l.reason} if l.reason else {})}
                 for l in sorted(self.leases.by_id.values(), key=lambda l: l.seq)]
@@ -1397,8 +1433,9 @@ class Scheduler:
         waiting in the queue for it), idle_s (since its last request, null if
         none while resident), leases (holder, state, age_s, idle_s). lease_queue
         is the live lease queue, first in first, with what each one waits for.
+        Read-only (GET /router is polled): it reads the leases on the clock and
+        never grants; waiting_for is as the last sweep left it.
         """
-        self.sweep_leases()
         now = self._clock()
         live = self.leases.live(now)
         names = self.state.loaded_models() | {l.model for l in live}
@@ -1421,13 +1458,13 @@ class Scheduler:
     async def _lease_sweeper(self) -> None:
         """The expiry task of the owner's group: sweeps at each lease deadline (at most LEASE_SWEEP_S apart)."""
         while self._running:
+            self._lease_poke.clear() # before the sweep: a poke during it must wake the next nap
             try:
                 self.sweep_leases()
             except Exception as exc: # a task of the group must not raise
                 print(f"[ROUTER] lease sweep failed: {exc}", flush=True)
             deadline = self.leases.next_deadline()
             nap = LEASE_SWEEP_S if deadline is None else min(max(deadline - self._clock(), 0.01), LEASE_SWEEP_S)
-            self._lease_poke.clear()
             try:
                 await asyncio.wait_for(self._lease_poke.wait(), nap)
             except TimeoutError:
@@ -1743,9 +1780,10 @@ class Scheduler:
             # P2.7: every lease (ids included: the tests' view, not a listing), the pinned set, evictions under way
             "leases": [{"id": l.id, "model": l.model, "holder": l.holder, "state": l.state.value, "seq": l.seq,
                         "live": l.live(self._clock()), "expires_at": l.expires_at, "granted_at": l.granted_at,
+                        "active": l.active,
                         "blocked_by": sorted(l.blocked_by)}
                        for l in sorted(self.leases.by_id.values(), key=lambda l: l.seq)],
             "pinned": sorted(self._pinned()),
-            "evicting": sorted(self._evicting),
+            "evicting": sorted(self.state.evicting),
             "reload_holds": sorted(self._reload_holds),
         }

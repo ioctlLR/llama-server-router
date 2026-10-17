@@ -10,7 +10,9 @@ lifecycle; what conflicts with what is the scheduler's planner
   polls or releases a lease, and listings never show it.
 - Liveness is a TTL on the scheduler's clock. A lease past expires_at is not
   honored whether or not the sweep has marked it yet (live() reads the clock),
-  so an expired lease can never pin a model.
+  so an expired lease can never pin a model. A request carrying the lease's
+  X-Router-Lease header keeps it alive for as long as it is in flight (active),
+  so a generation longer than the TTL does not outlive its own lease.
 - States: queued and granted are live; expired, revoked and released are
   terminal. A terminal lease is kept TERMINAL_RETAIN_S, so its holder's next
   poll or renew reads why it ended, then dropped (unknown ids answer 404).
@@ -51,6 +53,8 @@ class Lease:
     last_used is the last request that carried the lease's X-Router-Lease
     header (idle_s counts from it; renewing is not using). blocked_by is, for a
     queued lease, the models whose leases hold it in the queue at the last sweep.
+    active counts the requests carrying its header that are in flight;
+    load_pending is set from a grant with load until that load settles.
     """
     id: str
     model: str
@@ -66,10 +70,16 @@ class Lease:
     ended_at: float | None = None
     reason: str | None = None # why a revoked lease was revoked
     blocked_by: frozenset[str] = frozenset()
+    active: int = 0
+    load_pending: bool = False
 
     def live(self, now: float) -> bool:
-        """Queued or granted, and inside its TTL (whatever the sweep has marked)."""
-        return self.state in LIVE and self.expires_at > now
+        """Queued or granted, and inside its TTL or with a request of its own in flight (whatever the sweep has marked)."""
+        return self.state in LIVE and (self.active > 0 or self.expires_at > now)
+
+    def view_state(self, now: float) -> LeaseState:
+        """The state as the clock has it: a live state past its TTL reads expired before the sweep marks it."""
+        return self.state if self.state not in LIVE or self.live(now) else LeaseState.EXPIRED
 
     def renew(self, now: float) -> None:
         self.expires_at = now + self.ttl_s
@@ -132,7 +142,7 @@ class LeaseTable:
 
     def expire(self, now: float) -> list[Lease]:
         """Marks every live lease past its TTL expired; the ones it marked."""
-        gone = [l for l in self.by_id.values() if l.state in LIVE and l.expires_at <= now]
+        gone = [l for l in self.by_id.values() if l.state in LIVE and not l.live(now)]
         for lease in gone:
             self.end(lease, LeaseState.EXPIRED, now)
         return gone
@@ -150,7 +160,7 @@ class LeaseTable:
 
     def next_deadline(self) -> float | None:
         """The earliest moment the sweep has something to do: an expiry or a prune."""
-        times = [l.expires_at for l in self.by_id.values() if l.state in LIVE]
+        times = [l.expires_at for l in self.by_id.values() if l.state in LIVE and not l.active]
         times += [l.ended_at + TERMINAL_RETAIN_S for l in self.by_id.values() if l.ended_at is not None]
         return min(times) if times else None
 

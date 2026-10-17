@@ -253,6 +253,14 @@ class LLMRouter:
         """Extends a live lease; used marks a request carrying its X-Router-Lease header. None if unknown."""
         return self.scheduler.renew_lease(lease_id, used=used)
 
+    def lease_request_started(self, lease_id: str) -> bool:
+        """A request carrying X-Router-Lease arrived: renews it and keeps it alive while in flight; True if counted."""
+        return self.scheduler.lease_request_started(lease_id)
+
+    def lease_request_ended(self, lease_id: str, counted: bool) -> None:
+        """That request's reply ended: the lease's TTL counts again from now."""
+        self.scheduler.lease_request_ended(lease_id, counted)
+
     async def wait_lease(self, lease_id: str, wait: float) -> Lease | None:
         """The long-poll: returns once the lease's state changes or wait seconds pass; None if unknown."""
         return await self.scheduler.wait_lease(lease_id, wait)

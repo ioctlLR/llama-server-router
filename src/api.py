@@ -62,8 +62,10 @@ LEASE_HEADER = "x-router-lease"
 
 class LeaseHeaderRenewal:
     """
-    Any request carrying X-Router-Lease: <id> renews that lease, as it arrives and again once its reply ends
+    Any request carrying X-Router-Lease: <id> renews that lease, and keeps it alive until its reply ends
 
+    The lease cannot expire while a request of its own is in flight (a stream
+    longer than the TTL included); its TTL counts again from the reply's end.
     Pure ASGI, so a streamed reply passes through untouched and the
     disconnect watcher still sees the client go. An unknown id is ignored.
     """
@@ -77,23 +79,30 @@ class LeaseHeaderRenewal:
             for key, value in scope.get("headers", ()):
                 if key == LEASE_HEADER.encode():
                     lease_id = value.decode("latin-1").strip()
-        if lease_id and router is not None:
-            router.renew_lease(lease_id, used=True)
+        r = router
+        counted = r.lease_request_started(lease_id) if lease_id and r is not None else False
         try:
             await self.app(scope, receive, send)
         finally:
-            if lease_id and router is not None:
-                router.renew_lease(lease_id, used=True)
+            if lease_id and r is not None:
+                r.lease_request_ended(lease_id, counted)
 
 
 app.add_middleware(LeaseHeaderRenewal)
 
 
-def _model_leased(exc: ModelLeased) -> JSONResponse:
-    """409 model_leased: OpenAI's error shape plus the lease contract's conflicts list (not 429/503, which SDKs retry)"""
-    return JSONResponse(status_code=409, content={"error": {
-        "message": str(exc), "type": "invalid_request_error", "param": "model", "code": "model_leased",
-        "conflicts": exc.conflicts}})
+def _model_leased(message: str, conflicts: list[dict], *, success_field: bool = False) -> JSONResponse:
+    """
+    Every 409 model_leased: OpenAI's error shape plus the lease contract's conflicts list
+
+    409, not 429 or 503, which the SDKs retry. success_field keeps the
+    /models/load and /models/unload replies' "success": false beside it.
+    """
+    body: dict[str, Any] = {"error": {"message": message, "type": "invalid_request_error", "param": "model",
+                                      "code": "model_leased", "conflicts": conflicts}}
+    if success_field:
+        body["success"] = False
+    return JSONResponse(status_code=409, content=body)
 
 
 class ClientGone(Exception):
@@ -287,8 +296,7 @@ async def router_unload(body: ModelActionRequest):
     try:
         await r.unload_model(model_id, force=bool(body.get("force", False)))
     except ModelLeased as e:
-        return JSONResponse(status_code=409, content={
-            "success": False, "error": {"message": str(e), "code": "model_leased", "conflicts": e.conflicts}})
+        return _model_leased(str(e), e.conflicts, success_field=True)
     return {"success": True}
 
 @app.post("/models/load")
@@ -316,8 +324,7 @@ async def router_load(body: ModelActionRequest):
     try:
         result = await r.load_model(model_id, force=bool(body.get("force", False)))
     except ModelLeased as e:
-        return JSONResponse(status_code=409, content={
-            "success": False, "error": {"message": str(e), "code": "model_leased", "conflicts": e.conflicts}})
+        return _model_leased(str(e), e.conflicts, success_field=True)
     except Exception as e:
         return JSONResponse(
             status_code=502,
@@ -380,9 +387,7 @@ async def lease_acquire(request: Request):
         return JSONResponse(status_code=503, content={"error": {"message": str(e), "code": "router_stopping"}})
     if outcome.lease is None:
         holders = ", ".join(sorted({f"{c['holder']} ({c['model']})" for c in outcome.conflicts}))
-        return JSONResponse(status_code=409, content={"error": {
-            "message": f"A lease on {model} conflicts with {holders}", "type": "invalid_request_error",
-            "param": "model", "code": "model_leased", "conflicts": outcome.conflicts}})
+        return _model_leased(f"A lease on {model} conflicts with {holders}", outcome.conflicts)
     view = r.lease_view(outcome.lease)
     return JSONResponse(status_code=202 if view["state"] == "queued" else 200, content={"lease": view})
 
@@ -394,15 +399,28 @@ async def lease_list():
 
 
 @app.get("/router/leases/{lease_id}")
-async def lease_get(lease_id: str, wait: float = 0.0):
+async def lease_get(lease_id: str, request: Request, wait: float = 0.0):
     """
     The lease's state, and a long-poll with ?wait=<s>: returns as soon as the state changes, else after wait
 
-    A poll renews the lease (a queued lease that is neither polled nor renewed
-    within its TTL is dropped). wait is capped at leases.MAX_WAIT_S. 404 for an unknown id.
+    A poll renews the lease while it is open (a queued lease that is neither
+    polled nor renewed within its TTL is dropped); one whose client hangs up
+    ends there and renews nothing more. wait is capped at leases.MAX_WAIT_S.
+    404 for an unknown id.
     """
     r = get_router()
-    lease = await r.wait_lease(lease_id, min(max(wait, 0.0), leases.MAX_WAIT_S))
+    poll = asyncio.ensure_future(r.wait_lease(lease_id, min(max(wait, 0.0), leases.MAX_WAIT_S)))
+    watcher = asyncio.ensure_future(_wait_disconnect(request))
+    try:
+        await asyncio.wait({poll, watcher}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        watcher.cancel()
+        answered = poll.done()
+        if not answered:
+            poll.cancel() # the client left (or this handler was cancelled): no renew after it
+    if not answered:
+        return Response(status_code=499)
+    lease = poll.result()
     if lease is None:
         return _lease_not_found(lease_id)
     return {"lease": r.lease_view(lease)}
@@ -852,7 +870,7 @@ async def router_translate(request: Request):
     except ClientGone:
         return Response(status_code=499)
     except ModelLeased as e:
-        return _model_leased(e)
+        return _model_leased(str(e), e.conflicts)
 
     if is_streaming:
         queue = cast("asyncio.Queue[bytes | Exception | None]", result)
@@ -974,7 +992,7 @@ async def proxy(full_path: str, request: Request):
         return _model_not_found(requested_model)
     except ModelLeased as e:
         # Its load would evict a leased model, decided when the scheduler would have planned it.
-        return _model_leased(e)
+        return _model_leased(str(e), e.conflicts)
     except Exception as e:
         return JSONResponse(
             status_code=502,
