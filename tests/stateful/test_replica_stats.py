@@ -126,3 +126,31 @@ def test_a_replica_still_loading_is_not_read(h: Inproc) -> None:
     assert h.run(asyncio.wait_for(load, 10.0)) is True
     report = h.run(h.router.status_report())
     assert [r["model"] for r in report["replicas"]] == ["A"]
+
+
+def test_metrics_without_a_readable_history_db_keeps_the_gauges(h: Inproc, capsys: pytest.CaptureFixture[str]) -> None:
+    """A DB that cannot be opened drops only the loads and history counters, logged once"""
+    h.run(asyncio.wait_for(h.send("A"), 10.0))
+    h.router._history_db_path = str(h.work_dir) # a directory: sqlite cannot open it
+    h.router._history_db_ready = True
+    capsys.readouterr()
+    first = parse_prometheus(h.run(h.router.metrics_text()))
+    second = parse_prometheus(h.run(h.router.metrics_text()))
+    for fams in (first, second):
+        assert "llama_router_loads_total" not in fams and "llama_router_requests_total" not in fams
+        assert {l["model"]: v for _, l, v in fams["llama_router_model_resident"].samples}["A"] == 1
+        assert "llamacpp:requests_processing" in fams, "the engines' families stay"
+    assert capsys.readouterr().out.count("[ROUTER] /metrics: the history DB cannot be read") == 1
+
+
+def test_status_without_stats_asks_no_replica(h: Inproc) -> None:
+    """stats=False (GET /status?stats=0) lists the models' states and reads nothing from the replicas"""
+    h.run(asyncio.wait_for(h.send("A"), 10.0))
+    calls: list[str] = []
+    orig = h.router.stats._get
+    async def counting(ref):
+        calls.append(ref.model)
+        return await orig(ref)
+    h.router.stats._get = counting
+    report = h.run(h.router.status_report(stats=False))
+    assert report["replicas"] is None and report["models"]["A"]["state"] == "ready" and calls == []

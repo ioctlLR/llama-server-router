@@ -1,6 +1,6 @@
 # Borrowed from Strata's web app
 
-`src/chat/assets/app.js`, `app.css` and `sprite.svg`, and the replica panels in
+`src/chat/assets/app.js`, `history.js`, `app.css` and `sprite.svg`, and the replica panels in
 `src/dash/assets/js/replicas.js` and `src/dash/assets/css/replicas.css`, start
 from Strata's web app (`serve/web/app.js`, `app.css`, `components.css`,
 `tokens.css`, `index.html`, `sprite.svg`), copied on 2026-10-17 from the

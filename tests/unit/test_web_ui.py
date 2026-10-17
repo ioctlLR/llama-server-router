@@ -8,7 +8,10 @@ replica panels start from Strata's MIT web app, so each borrowed file keeps
 its notice and names the version it was copied from.
 """
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -24,7 +27,7 @@ PAGES = {
     "chat": [SRC / "chat" / "index.html", *sorted((SRC / "chat" / "assets").glob("*.js"))],
     "dash": [SRC / "dash" / "index.html", *sorted((SRC / "dash" / "assets" / "js").glob("*.js"))],
 }
-BORROWED = [SRC / "chat" / "assets" / "app.js", SRC / "chat" / "assets" / "app.css",
+BORROWED = [SRC / "chat" / "assets" / "app.js", SRC / "chat" / "assets" / "history.js", SRC / "chat" / "assets" / "app.css",
             SRC / "chat" / "assets" / "sprite.svg", SRC / "dash" / "assets" / "js" / "replicas.js",
             SRC / "dash" / "assets" / "css" / "replicas.css"]
 FETCH = re.compile(r"""(?:fetch|getJson)\(\s*[`'"]([^`'"]*)""")
@@ -78,3 +81,30 @@ def test_borrowed_files_keep_strata_notice() -> None:
         assert "MIT" in head and "0.1.41" in head and "fb58e0db" in head, f.name
     notice = (SRC / "chat" / "assets" / "NOTICE.md").read_text()
     assert "Permission is hereby granted, free of charge" in notice and "fb58e0db" in notice
+
+
+def _history(messages: list[dict], pending: int | None = None) -> list[dict]:
+    """Runs history.js's apiMessages under node (pending: the index of the answer being asked for now)"""
+    script = ("const h = require(process.argv[1]); const d = JSON.parse(process.argv[2]);"
+              "const p = d.pending === null ? null : d.messages[d.pending];"
+              "console.log(JSON.stringify(h.apiMessages(d.messages, p, (m) => m.text)));")
+    out = subprocess.run(["node", "-e", script, str(SRC / "chat" / "assets" / "history.js"),
+                          json.dumps({"messages": messages, "pending": pending})],
+                         capture_output=True, text=True, check=True, timeout=30)
+    return json.loads(out.stdout)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node to run the page's script")
+def test_history_alternates_after_a_failed_reply() -> None:
+    """A failed answer is left out with its question; a stopped one goes back, empty; the pending one is not history"""
+    u = lambda t: {"role": "user", "text": t}
+    msgs = [u("one"), {"role": "assistant", "text": "first"},
+            u("two"), {"role": "assistant", "text": "", "error": "409 model_leased"},
+            u("three"), {"role": "assistant", "text": "", "stopped": True, "reasoning": "hm"},
+            u("four"), {"role": "assistant", "text": ""}]
+    sent = _history(msgs, pending=7)
+    assert [m["role"] for m in sent] == ["user", "assistant", "user", "assistant", "user"]
+    assert [m["content"] for m in sent] == ["one", "first", "three", "", "four"]
+    assert sent[3]["reasoning_content"] == "hm"
+    roles = [m["role"] for m in sent]
+    assert all(a != b for a, b in zip(roles, roles[1:])), "two turns of one role in a row"

@@ -21,7 +21,8 @@
   const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000 ? 0 : 1)}k` : fmt(n));
   const ctxfmt = (n) => (n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
   const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));
-  const pct = (x, d = 0) => (x == null ? "–" : `${fmt(100 * x, d)}%`);
+  const isNum = (x) => typeof x === "number" && isFinite(x);   // an engine's value, before formatting it
+  const pct = (x, d = 0) => (isNum(x) ? `${fmt(100 * x, d)}%` : "–");
 
   const BADGES = [["idle", "Idle", ""], ["reading", "Reading", "rp-badge--reading"],
                   ["generating", "Generating", "rp-badge--generating"], ["queued", "Queued", "rp-badge--queued"]];
@@ -85,9 +86,9 @@
     const all = showAll.has(port);
     const body = rows.slice(0, all ? rows.length : 6).map((r) => {
       const [cls, text] = FINISH[r.finish] || ["", r.finish || "–"];
-      const t = r.time ? new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"}) : "–";
-      const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
-        (r.pcie_share ? ` <span class="muted" title="routed experts read over PCIe or computed by another GPU">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
+      const t = isNum(r.time) ? new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"}) : "–";
+      const hit = !isNum(r.hit_rate) ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
+        (isNum(r.pcie_share) && r.pcie_share > 0 ? ` <span class="muted" title="routed experts read over PCIe or computed by another GPU">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
       return `<tr><td>${esc(t)}</td><td><span class="rp-badge ${cls}">${esc(text)}</span></td><td class="num">${fmt(r.prompt_tokens)}</td>` +
         `<td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>` +
         `<td class="num">${hit}</td><td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
@@ -159,7 +160,10 @@
       box.innerHTML = `<div class="empty">${loading.length ? `Loading ${esc(loading.join(", "))}…` : "No model loaded"}</div>`;
       return;
     }
-    box.innerHTML = reps.map((r) => card(r, (status.models || {})[r.model])).join("");
+    box.innerHTML = reps.map((r) => {
+      try { return card(r, (status.models || {})[r.model]); }   // one replica's odd reply must not blank the rest
+      catch (e) { return `<div class="rp-card"><div class="rp-error">${esc(r.model)}: cannot show its stats (${esc(e.message || e)})</div></div>`; }
+    }).join("");
   }
   box.addEventListener("click", (e) => {
     const b = e.target.closest(".rp-more");

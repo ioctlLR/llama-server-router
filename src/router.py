@@ -30,6 +30,7 @@ from model_meta import MetaCache
 from pagecache import model_files, resident_bytes
 from procs import Spawner, asyncio_spawner
 from replicas import Placement, detect_num_gpus
+from routes import engine_type
 from leases import Lease
 from scheduler import (Envelope, ForwardResult, LeaseOutcome, ReloadResult, RouterStopping, Scheduler, Status,
                        StreamQueue)
@@ -98,6 +99,7 @@ class LLMRouter:
         self._meta = MetaCache()
         # each ready replica's live stats, read with the router's key (P2.8-1: /status, /metrics, /dash)
         self.stats = StatsReader(self.scheduler.client)
+        self._metrics_db_error: str | None = None # the last history-DB error /metrics logged, so it logs once
 
     # Views the API reads (all from the scheduler's one copy, so a reload leaves nothing stale)
 
@@ -625,7 +627,7 @@ class LLMRouter:
             read["gpus"] = list(r.gpus) if r is not None else []
         return reads
 
-    async def status_report(self) -> dict[str, Any]:
+    async def status_report(self, stats: bool = True) -> dict[str, Any]:
         """
         GET /status: the router-wide view, one place
 
@@ -634,6 +636,8 @@ class LLMRouter:
         (model_snapshot's fields for resident or leased models); the request
         queue's depth and the lease queue; each ready replica's live stats.
         Read-only: nothing here waits for a lock, grants a lease or loads.
+        stats=False (GET /status?stats=0, what /chat polls) leaves the replicas
+        out, so a view of the models' states asks no replica anything.
         """
         snapshot = self.model_snapshot()
         queued = self.scheduler.queued_by_model()
@@ -642,7 +646,7 @@ class LLMRouter:
             snap = snapshot["models"].get(mid, {})
             models[mid] = {
                 "state": self.scheduler.model_state(mid),
-                "engine": "strata" if cfg.is_strata else "llama.cpp",
+                "engine": engine_type(cfg),
                 "gpus": list(self.placement.model_gpus.get(mid, ())),
                 "ports": self.model_ports(mid),
                 "inflight": snap.get("inflight", 0),
@@ -659,7 +663,7 @@ class LLMRouter:
             "queue": {"depth": sum(queued.values())},
             "models": models,
             "lease_queue": snapshot["lease_queue"],
-            "replicas": await self.replica_stats(),
+            "replicas": await self.replica_stats() if stats else None,
             "time": round(time.time(), 3),
         }
 
@@ -694,7 +698,10 @@ class LLMRouter:
         state and the lease queue, loads and swaps and their seconds from the
         loads table, requests and tokens from the history (both tables are
         counters a /router/reset_history resets). Then each ready replica's own
-        families (llama.cpp's llamacpp:*, Strata's vllm:* and strata:*).
+        families (llama.cpp's llamacpp:*, Strata's vllm:* and strata:*). The
+        per-model in-flight counts are model_snapshot()'s, the ones /status and
+        /router serve. A history DB that cannot be read leaves only its
+        families out (logged once, until it reads again).
         """
         def fam(name: str, kind: str, help_: str) -> Family:
             return families.setdefault(name, Family(name, kind, help_))
@@ -711,11 +718,12 @@ class LLMRouter:
                     gpu=g, status=state)
         ready = self.ready_replicas()
         loaded = self.scheduler.state.ready_models()
+        snapshot = self.model_snapshot()
         for mid in self.config.models:
             add("llama_router_model_resident", "gauge", "1 while the model has a ready replica.", int(mid in loaded),
                 model=mid)
             add("llama_router_model_inflight", "gauge", "Requests being forwarded to the model's replicas.",
-                self.scheduler._model_inflight(mid), model=mid)
+                snapshot["models"].get(mid, {}).get("inflight", 0), model=mid)
             add("llama_router_model_queued", "gauge", "Requests in the router's queue for the model.",
                 queued.get(mid, 0), model=mid)
             add("llama_router_model_replicas", "gauge", "The model's ready replicas.",
@@ -725,15 +733,23 @@ class LLMRouter:
             add("llama_router_leases", "gauge", "Model leases the router remembers, by state.",
                 sum(1 for l in now_leases if l["state"] == state), state=state)
         add("llama_router_lease_queue_depth", "gauge", "Leases waiting to be granted.",
-            len(self.model_snapshot()["lease_queue"]))
-        for row in await self.load_totals():
+            len(snapshot["lease_queue"]))
+        try:
+            load_rows, history_rows = await self.load_totals(), await self.history_totals()
+            self._metrics_db_error = None
+        except Exception as exc: # a locked, corrupt or missing DB: the gauges and the engines' families still answer
+            load_rows, history_rows = [], []
+            if self._metrics_db_error != str(exc):
+                print(f"[ROUTER] /metrics: the history DB cannot be read ({exc}); its counters are left out", flush=True)
+            self._metrics_db_error = str(exc)
+        for row in load_rows:
             labels = {"model": row["model"], "outcome": row["outcome"], "trigger": row["trigger"]}
             add("llama_router_loads_total", "counter", "Loads the scheduler performed (the loads table).",
                 row["loads"], **labels)
             add("llama_router_swaps_total", "counter", "Loads that evicted another model first.", row["swaps"], **labels)
             add("llama_router_load_seconds_total", "counter", "Seconds those loads took, spawn to ready.",
                 row["total_s"], **labels)
-        for row in await self.history_totals():
+        for row in history_rows:
             m = {"model": row["model"]}
             add("llama_router_requests_total", "counter", "Requests served that reported tokens (the history).",
                 row["requests"], **m)

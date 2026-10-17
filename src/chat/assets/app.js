@@ -119,13 +119,15 @@ $("model").onchange = modelChanged;
 
 async function pollStatus() {
   try {
-    const r = await fetch("/status");
+    // the replicas' stats only while a reply streams (the pill's tok/s); else just the models' states,
+    // which asks no replica anything
+    const r = await fetch(busy ? "/status" : "/status?stats=0");
     if (r.ok) { status = await r.json(); renderState(); }
     else setPill("error", `Router: HTTP ${r.status}`);
   } catch (e) {
     setPill("error", "Router not reachable");
   }
-  setTimeout(pollStatus, document.hidden ? 10000 : busy ? 1000 : 2500);
+  setTimeout(pollStatus, document.hidden ? 15000 : busy ? 1000 : 5000);
 }
 
 function setPill(state, text) {
@@ -335,22 +337,13 @@ $("chat").addEventListener("toggle", (e) => {
   if (d.open && body.dataset.pending) { body.textContent = messages[+d.closest(".st-msg").dataset.i].reasoning; delete body.dataset.pending; }
 }, true);
 
+// the history as the request's messages (history.js: a failed turn is left out with its question)
 function apiMessages() {
-  const out = [];
-  for (const m of messages) {
-    if (m.role === "user") {
-      const imgs = (m.images || []).filter((i) => i.url);
-      const text = userText(m);
-      out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
-    } else if (!(busy && busy.msg === m) && !m.error) {   // the answer being asked for now is not history yet
-      // a turn with no answer text (a stop before the first token) still goes back, so the history alternates
-      const msg = {role: "assistant", content: m.text || ""};
-      if (!m.text && m.reasoning) msg.reasoning_content = m.reasoning;
-      out.push(msg);
-    }
-  }
-  return out;
+  return window.LRChatHistory.apiMessages(messages, busy ? busy.msg : null, (m) => {
+    const imgs = (m.images || []).filter((i) => i.url);
+    const text = userText(m);
+    return imgs.length ? [{type: "text", text}, ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text;
+  });
 }
 
 function setBusy(on) {

@@ -45,8 +45,7 @@ from typing import Any
 
 import httpx
 
-LLAMA_CPP = "llama.cpp"
-STRATA = "strata"
+from routes import LLAMA_CPP, STRATA # the engine types, one spelling (a replica's engine ClassVar matches)
 
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -194,7 +193,10 @@ def _gauge(families: dict[str, Family], name: str) -> float | None:
 # ---------------------------------------------------------------- the one shape
 
 def _num(value: Any) -> float | None:
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    """A finite number, else None (a bool, a string, NaN or an infinity from an engine is not one)"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return value
+    return None
 
 
 def _int(value: Any) -> int | None:
@@ -335,7 +337,8 @@ def strata_stats(metrics: Any, slots: Any) -> dict[str, Any]:
     queued = (_int(live.get("queued")) or 0) + (_int(live.get("waiting")) or 0) if live else None
     prompt_tokens = _int(totals.get("prompt_tokens"))
     reused = _int(totals.get("reused"))
-    rows = [{k: r.get(k) for k in STRATA_REQUEST_KEYS} for r in m.get("requests") or [] if isinstance(r, dict)]
+    rows = [{k: (r.get(k) if k in ("finish",) else _num(r.get(k))) for k in STRATA_REQUEST_KEYS}
+            for r in m.get("requests") or [] if isinstance(r, dict)] # numbers or None, so a page can format them
     return {
         "phase": state,
         "tok_s": _num(live.get("tok_s")),
@@ -380,7 +383,7 @@ class ReplicaRef:
 class _Read:
     at: float
     result: dict[str, Any]
-    metrics_text: str | None = None # llama.cpp's /metrics as read, for the router's /metrics
+    metrics_text: str | None = None # the Prometheus text as read (llama.cpp's /metrics, Strata's ?format=prometheus)
 
 
 class StatsReader:
@@ -390,7 +393,8 @@ class StatsReader:
     The cache is what lets /status, /metrics and every open dashboard poll at
     once without each scrape starting a new llama.cpp throughput window (and
     without one request per viewer reaching the replica). Concurrent reads of
-    one replica share one fetch.
+    one replica share one fetch. Strata's Prometheus text (read only for the
+    router's /metrics) is cached and shared the same way.
 
     Args:
         client (Callable)   : makes the httpx client that reaches a replica (Scheduler.client: the key, the transport)
@@ -405,8 +409,9 @@ class StatsReader:
         self.ttl_s = ttl_s
         self.timeout_s = timeout_s
         self._clock = clock
-        self._cache: dict[ReplicaRef, _Read] = {}
-        self._pending: dict[ReplicaRef, asyncio.Task[_Read]] = {}
+        # keyed (what, replica): "stats" (both endpoints, the adapter's result) or "prom" (Strata's text)
+        self._cache: dict[tuple[str, ReplicaRef], _Read] = {}
+        self._pending: dict[tuple[str, ReplicaRef], asyncio.Task[_Read]] = {}
 
     async def read(self, replicas: Iterable[ReplicaRef]) -> list[dict[str, Any]]:
         """
@@ -417,10 +422,13 @@ class StatsReader:
                 adapter's shape, or None when nothing could be read (error says why)
         """
         refs = list(replicas)
-        for ref in [r for r in self._cache if r not in refs]:
-            del self._cache[ref] # a replica that went away is not kept
+        self._forget_others(refs)
         reads = await asyncio.gather(*(self._get(ref) for ref in refs))
         return [r.result for r in reads]
+
+    def _forget_others(self, refs: list[ReplicaRef]) -> None:
+        for key in [k for k in self._cache if k[1] not in refs]:
+            del self._cache[key] # a replica that went away is not kept
 
     async def prometheus(self, replicas: Iterable[ReplicaRef]) -> dict[str, Family]:
         """
@@ -430,11 +438,12 @@ class StatsReader:
         ?format=prometheus. A replica that cannot be read contributes nothing.
         """
         refs = list(replicas)
+        self._forget_others(refs)
         groups: list[dict[str, Family]] = []
 
         async def one(ref: ReplicaRef) -> dict[str, Family]:
             if ref.engine == STRATA:
-                text = await self._fetch_text(ref, "/metrics", {"format": "prometheus"})
+                text = (await self._cached("prom", ref, self._fetch_prom)).metrics_text
             else:
                 text = (await self._get(ref)).metrics_text
             fams = parse_prometheus(text) if text else {}
@@ -445,24 +454,32 @@ class StatsReader:
         return merge_families(groups)
 
     async def _get(self, ref: ReplicaRef) -> _Read:
-        cached = self._cache.get(ref)
+        return await self._cached("stats", ref, self._fetch)
+
+    async def _cached(self, what: str, ref: ReplicaRef, fetch: Callable[[ReplicaRef], Any]) -> _Read:
+        """A read younger than ttl_s, else one fetch shared by every caller waiting for it"""
+        key = (what, ref)
+        cached = self._cache.get(key)
         if cached is not None and self._clock() - cached.at < self.ttl_s:
             return cached
-        task = self._pending.get(ref)
+        task = self._pending.get(key)
         if task is None:
-            task = self._pending[ref] = asyncio.ensure_future(self._fetch(ref))
-            task.add_done_callback(lambda _t, ref=ref: self._pending.pop(ref, None))
+            task = self._pending[key] = asyncio.ensure_future(fetch(ref))
+            task.add_done_callback(lambda _t, key=key: self._pending.pop(key, None))
         read = await asyncio.shield(task)
-        self._cache[ref] = read
+        self._cache[key] = read
         return read
 
-    async def _fetch_text(self, ref: ReplicaRef, path: str, params: dict[str, str]) -> str | None:
+    async def _fetch_prom(self, ref: ReplicaRef) -> _Read:
+        """Strata's ?format=prometheus text (None when it cannot be read: no families from it)"""
+        text: str | None = None
         try:
             async with self._client(timeout=self.timeout_s) as http:
-                resp = await http.get(f"http://127.0.0.1:{ref.port}{path}", params=params)
-            return resp.text if resp.status_code == 200 else None
+                resp = await http.get(f"http://127.0.0.1:{ref.port}/metrics", params={"format": "prometheus"})
+            text = resp.text if resp.status_code == 200 else None
         except Exception: # an unreadable replica contributes no families
-            return None
+            text = None
+        return _Read(self._clock(), {}, text)
 
     async def _fetch(self, ref: ReplicaRef) -> _Read:
         base = f"http://127.0.0.1:{ref.port}"

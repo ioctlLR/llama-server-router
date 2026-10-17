@@ -73,6 +73,9 @@ def test_status_and_metrics_with_a_replica_up(tmp_path: Path) -> None:
         assert stats["phase"] == "idle" and stats["slots"]["total"] == 2 and stats["slots"]["busy"] == 0
         assert stats["totals"]["predicted_tokens"] == 5 and stats["totals"]["prompt_tokens"] == 11
 
+        light = httpx.get(f"{proc.base_url}/status", params={"stats": "0"}, timeout=10.0).json()
+        assert light["replicas"] is None and light["models"][MODEL]["state"] == "ready", "?stats=0 keeps the models"
+
         text = httpx.get(f"{proc.base_url}/metrics", timeout=10.0).text
         port = str(row["ports"][0])
         assert _samples(text, "llamacpp:tokens_predicted_total") == {(("model", MODEL), ("port", port)): 5}

@@ -180,3 +180,29 @@ def test_reader_caches_one_read_per_ttl_and_sends_model_to_llamacpp() -> None:
     now[0] = 2.0
     asyncio.run(reader.read(refs[:1]))
     assert len(calls) == 8, "past the TTL the replica is read again"
+
+
+def test_strata_rows_and_prometheus_text_are_safe_and_shared() -> None:
+    """Non-numbers in a Strata row become None; its Prometheus text is read once per TTL like the stats"""
+    metrics = json.loads(fixture("strata-metrics.json"))
+    metrics["requests"][0]["hit_rate"] = "0.9"
+    metrics["requests"][1]["pcie_share"] = float("nan")
+    rows = es.strata_stats(metrics, [])["extras"]["requests"]
+    assert rows[0]["hit_rate"] is None and rows[1]["pcie_share"] is None and rows[0]["finish"] == "stop"
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.query.decode())
+        return httpx.Response(200, text=fixture("strata-metrics.prom"))
+
+    reader = es.StatsReader(lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler), **kw),
+                            ttl_s=1.0, clock=lambda: 0.0)
+    ref = es.ReplicaRef(2, "S", es.STRATA)
+
+    async def go():
+        return await asyncio.gather(reader.prometheus([ref]), reader.prometheus([ref]))
+
+    a, b = asyncio.run(go())
+    assert calls == ["format=prometheus"], "two scrapes within the TTL shared one fetch"
+    assert a["vllm:generation_tokens_total"].samples == b["vllm:generation_tokens_total"].samples

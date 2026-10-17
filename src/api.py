@@ -541,16 +541,17 @@ async def chat_page():
 # The router's own read endpoints (P2.8-1): the engines' /status, /metrics and /slots are not served
 
 @app.get("/status")
-async def status():
+async def status(stats: bool = True):
     """
     The router-wide view: per GPU status, per model state and load, the queues, each ready replica's live stats
 
     Replaces the engines' own read endpoints, which the route table does not
     serve. The stats are read from ready replicas only, with the router's key,
     off the queue and the GPU locks, so polling this never loads a model or
-    holds up a swap.
+    holds up a swap. ?stats=0 leaves the replicas out ("replicas": null), for a
+    poller that only wants the models' states (the chat page).
     """
-    return await get_router().status_report()
+    return await get_router().status_report(stats=stats)
 
 @app.get("/metrics")
 async def metrics():
