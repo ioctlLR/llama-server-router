@@ -478,7 +478,8 @@ class LoadEventChecks:
     the state calls that consume the crash mark — and enforces, per row:
 
       accounting  one row per load that planned work; none for an already-resident
-                  no-op, for a refused submit or for a load of an unconfigured model
+                  no-op, for a refused submit, for a load of an unconfigured model or
+                  for one a lease refused (ModelLeased, before any work)
       trigger     "reload_after_crash" only for a model whose last ready replica died
                   a death the router did not signal (a crash), unconsumed since: a
                   settled reload, an eviction, an unload and a stop all consume it
@@ -516,12 +517,12 @@ class LoadEventChecks:
         sched = self.router.scheduler
         orig_load = sched._load
 
-        async def load(model_id: str, trigger: str = "explicit") -> bool:
+        async def load(model_id: str, trigger: str = "explicit", **kwargs: Any) -> bool:
             facts = LoadFacts(model=model_id, caller=trigger)
             self.loads.append(facts)
             token = _current_load.set(facts)
             try:
-                result = await orig_load(model_id, trigger)
+                result = await orig_load(model_id, trigger, **kwargs)
                 facts.result = "ok"
                 return result
             except asyncio.CancelledError:
@@ -694,8 +695,10 @@ class LoadEventChecks:
             if facts.result is None:
                 continue  # still running: its row has not been written
             planned = facts.plan is not None and not facts.plan.already_resident
-            if facts.result == "raised ValueError":
+            if facts.result in ("raised ValueError", "raised UnknownModel"):
                 planned = False  # an unconfigured model plans nothing and records nothing
+            if facts.result == "raised ModelLeased":
+                planned = False  # refused by a lease before any eviction or spawn: no load, no row
             if planned and facts.rows != 1:
                 self.bad(f"{model_name(facts)}: recorded {facts.rows} rows for a load that planned work")
             if not planned and facts.rows != 0:
