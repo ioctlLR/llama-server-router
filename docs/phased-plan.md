@@ -812,6 +812,80 @@ above left a choice open:
   state change; header renewal; a non-holder's 409 with `conflicts`;
   `force` revokes; ids redacted in the listing.
 
+## P2.8 — The router owns its endpoints and its UI (decided 2026-10-17)
+
+Done on `amd-monitoring-param-tags`, not deployed:
+
+- **Route table** (`61c8043`). The catch-all forwarded any path to whichever
+  replica was resident: an unknown path loaded its model before the engine's
+  404, a request naming no model was answered by whatever model was resident,
+  and llama-server's admin routes reached replicas the router owns. Now only
+  `routes.INFERENCE` is served (POST, model required, the model's engine must
+  serve the path), from the paths clients actually sent (router log, 05-16 Oct).
+  Everything else is a 404 before the scheduler sees it. `GET /props?model=X` is
+  built from files like `/v1/models` and never loads. `/health` is the router's.
+- **Only the router reaches a replica** (`8cc8317`). llama.cpp replicas listened
+  on `0.0.0.0` with no auth. Now every replica is on loopback and wants a key
+  the scheduler draws at start (handed over in its environment, never on a
+  command line). A client's `Authorization` and `id_slot` are not forwarded.
+  `soak-exercise.py`'s `key` step checks this on the real binaries.
+- **`/instance/{port}/` forwards reads and the UIs' chat only** (`e5424c3`).
+  It carries the router's key, so other writes (the embedded UI's own model
+  load/unload, slot actions, Strata's `/config` and `/settings`) are a 403.
+
+Then three steps, in this order:
+
+**P2.8-1 — A router-owned chat UI and dashboard; the router's `/metrics` and
+`/status`.** `/chat` stops embedding the engines' web UIs. It talks to the
+router's own API, so chat goes through the queue and the leases like any
+client, and works the same on both engines. The engine-native read endpoints
+the route table now 404s get router equivalents:
+
+- **Per-replica live stats, read by the router.** A small adapter per engine
+  turns what each one reports into one shape: llama.cpp's Prometheus `/metrics`
+  (`--metrics` is on) plus `/slots?model=`; Strata's JSON `/metrics` (live
+  phase, tok/s now and mean, prefill tok/s, queued, the recent-request table
+  with VRAM expert hit rate, conversation cache) plus `/slots`. The router
+  fetches with its key, off the queue and the GPU locks (reads, like the
+  `/instance` polling today), and only from ready replicas, so it never loads.
+- **`GET /status`**: the router-wide view the fleet asked for (see
+  "Unplanned"; `model_snapshot()` was built for it): per GPU status, per model
+  residency, in-flight, slots, queue, leases, plus the live stats of each ready
+  replica. It replaces Strata's engine-native `/status`, which a client probed
+  four times in the log.
+- **`GET /metrics`**: Prometheus text for scrapers: the router's own counters
+  (queue depth, swaps and load durations, lease counts, requests and tokens
+  from the history) and the replicas' engine metrics relabeled with `model`.
+- **The dashboard** gains a live panel per ready replica from the same stats:
+  slot occupancy, tok/s, phase, queue, and the engine's extras (Strata's
+  request table and expert hit rate, llama.cpp's KV usage and draft acceptance).
+- **The chat UI**: any configured model, streamed through `/v1/chat/completions`,
+  showing reasoning, tok/s and prompt/cached counts from the reply's `timings`,
+  with a stop that ends the request (a dropped stream cancels it). Images for a
+  model whose row lists image input. History stays in the browser.
+- **Not carried over** from Strata's dashboard: its settings and config editing
+  (the router owns the config) and its MCP panel.
+
+Exit: `/chat` and `/dash` make no `/instance` request; the stats adapters are
+pinned against recorded llama.cpp and Strata replies; contract tests for
+`/status` and `/metrics` with nothing loaded and with a replica up.
+
+**P2.8-2 — `/instance` retired.** Only the test tooling still uses it
+(`soak-exercise.py` and the GPU harness read `/slots` through it). Move both to
+the P2.8-1 stats, then delete `instance_proxy`, its injected shim and
+`INSTANCE_WRITES`. Strata's own dashboard is no longer reachable through the
+router (accepted: P2.8-1 carries over what it showed). Exit: no `/instance`
+route; soak passes on the deployed code.
+
+**P2.8-3 — Router API keys and web UI auth.** Named keys (several, so one client
+can be revoked without rotating the others) in a 0600 file that `router.toml`
+points at, applied on reload; `Authorization: Bearer` or `X-Api-Key`; `/health`
+exempt. The browser cannot attach a header to page loads and SSE, so the UI
+gets a login page that sets an HttpOnly, SameSite=Strict session cookie. The key
+name is recorded with each history row and becomes a lease's holder.
+Alternative to weigh then: the reverse proxy's auth for the UI, router keys
+for the API only.
+
 ## P3 — Footprint, advisory only
 
 Nothing in this phase changes a decision. Its whole job is to be wrong
@@ -1220,6 +1294,9 @@ being empty.
 | P2.5 one model, one file | mid (config format, idle supervisor removed) | one place per model; metadata for every model | P2.6, P3-4 |
 | P2.6 config hot reload | mid (an owner op over live replicas) | config edits without a restart | — |
 | P2.7 model leases | mid (new scheduling constraint, clock seam) | external-subagents and fleetd can hold a model | P4 (planner input) |
+| P2.8-1 router chat UI, dashboard, `/status`, `/metrics` | low (new read paths, UI) | one UI for both engines; the fleet's `/status` | P2.8-2 |
+| P2.8-2 `/instance` retired | low | no pass-through to a replica left | P2.8-3 |
+| P2.8-3 router API keys, UI auth | mid (every route, a login) | clients identified and revocable | — |
 | P3 footprint, advisory | low | earns the confidence P4 needs | P4 |
 | P3.5 reload cost | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | high | the actual feature | P5 |
