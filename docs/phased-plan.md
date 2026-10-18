@@ -1139,7 +1139,7 @@ replicas.
 | What starts it | Only a swap: an eviction the planner made for another model's load. Not `/models/unload`, a config reload, or a crash |
 | The window | A reload counts only within `EVICTION_COOLDOWN` seconds of its eviction, so a model evicted long ago gets no protection when it comes back |
 | Demand | Requests queued for the model, and requests in flight on it (prefill or generation) |
-| Strength | **Soft:** protected models are the last eviction candidates (after unprotected ones, before leased models, which are never candidates). Some models can share a GPU, so with `MAX_MODELS_PER_GPU` ≥ 2 the planner evicts an unprotected resident first. **To confirm:** when the protected model is the only resident that frees the room (always the case at `MAX_MODELS_PER_GPU = 1`, the two-large-models case), soft alone protects nothing. The intended reading is that the load then waits until the protection ends, with the overrides below as the way past it |
+| Strength | **Its resources are held.** A load that would need a protected model's room waits until the protection ends; a load that fits beside it goes ahead. Under the count cap the room is the GPU's slot; under P4's byte budget (and P5's placement), it is the model's VRAM and RAM. When the planner has a choice, it evicts unprotected residents first (with `MAX_MODELS_PER_GPU` ≥ 2, or once models share a GPU by fit). Decided 2026-10-18 (Andrew), planning ahead for co-resident models |
 | Arrival order | The cooldown wins over arrival order (`QUEUE_HEAD_GRACE = 0`): the protected model's queue drains as a batch while the other model's requests wait |
 | Overrides | An explicit `/models/unload`, the dashboard's button included; an admin's `force` on `/models/load`; `QUEUE_FORCE_LOAD_TIMEOUT` as the last resort |
 | Leases | A lease with `load` for a model whose load the protection blocks is **queued**, with the cooldown named as what it waits for. It is not refused: the protection isn't a lease |
@@ -1523,7 +1523,9 @@ table shows so far (successful loads):
   an explicit tier with a stated reason.
 - Eviction cooldown against thrash: **P2.9** (decided 2026-10-18), built
   before P4 on the count cap. P4's byte planner keeps its candidate order
-  (pinned, protected, queued, age) and its overrides.
+  (pinned, protected, queued, age) and its overrides. A protected model's
+  bytes are held: a load that needs them waits, and one that fits beside it
+  does not.
 - The plan is a typed value with a per-eviction reason. `LoadPlan` (target
   GPUs, affected GPUs, evictions, spawns) is the value to extend with bytes and
   reasons. It is surfaced where clients look now: `/status` (the dashboard
@@ -1584,7 +1586,9 @@ ordering rule on one card.
   would spawn it with" must become "what the current placement would spawn it
   with". It also touches the leases: a placement is planned with the pinned
   set as input, like evictions, and `lease_conflicts` must answer for the
-  placement the plan would choose.
+  placement the plan would choose. A model under P2.9's eviction cooldown
+  holds its VRAM and RAM the same way: a placement may go beside it, never
+  into its room.
 - Ordering rules enforced: resident-first claim, and a self-sizing engine is first
   on a GPU that must host others only when its spawn carries a reservation —
   `--vram-reserve-mib` for Strata, the `--fit-*` family for llama.cpp.
@@ -1844,7 +1848,7 @@ Answered since (2026-10-17/18):
 Still open:
 
 - Reuse value per model or per model-per-GPU (P4).
-- Cooldown default for `EVICTION_COOLDOWN` (P2.9, from the thrash test), and whether a protected model that is the only way to free the room defers the load (P2.9, to confirm).
+- Cooldown default for `EVICTION_COOLDOWN` (P2.9, from the thrash test).
 - n-gram table page-cache protection (`mlock` / `vmtouch`) — deferred.
 - `pagecache._strata_model_files` misses a split `--native` GGUF's later shards
   (P3.5 Scope).
