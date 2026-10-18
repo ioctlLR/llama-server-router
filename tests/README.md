@@ -35,6 +35,12 @@ collects them and filters them out, so nothing touches the GPU by accident. Sing
 cases take the usual selectors, for example
 `python -m pytest tests -m gpu -s -k u4-p2`.
 
+`test_concurrent_request.py`'s speedup check is model dependent: how much P
+batched streams beat one is up to the engine, the model and the card, and the
+bars in `configs.toml` were set on other weights. Take a speedup failure lightly
+until the previous branch, run with the same model and parameters, passes where
+this one fails. Its overlap, slot and first-token checks are the router's.
+
 The `contract/`, `unit/` and `fake/` tiers need no GPU, weights, or llama.cpp
 build: they boot the real router against `fake/llama_server.py`, a FastAPI stub
 of llama.cpp's server API. `pytest tests` runs exactly that tier (pytest.ini

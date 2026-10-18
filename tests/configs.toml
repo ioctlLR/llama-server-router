@@ -79,7 +79,10 @@ expanded_sequence = [0, 1, 0, 1, 0]
 # min_speedup compares the batch's wall clock against running the same users one at a time,
 # so a scheduler that takes turns scores 1.0 no matter how fast the model is. One stream of
 # this model already saturates a 3090's bandwidth, so the measured ceiling is 1.50 at two
-# slots and 1.72 at four, and the bars sit under those.
+# slots and 1.72 at four, and the bars sit under those. The speedup is model dependent
+# (on the R9700, gemma-4-26B-A4B measured 1.61 at two slots, gpt-oss-20b 1.36), so a
+# speedup failure is a regression only once the previous branch passes with the same
+# model and parameters. The overlap and slot checks are the router's and model independent.
 [Concurrency]
 max_tokens = 2700
 min_tokens = 2000
