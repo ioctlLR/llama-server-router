@@ -8,9 +8,11 @@ them, and the rules every build session carries.
 - P3.5-1 and P3.5-2, the recorders;
 - P3-0, the fdinfo gate, passed on all three engines;
 - P3-1, P3-2 and P3-3;
-- P3-4, the estimator, merged 2026-10-16.
+- P3-4, the estimator, merged 2026-10-16;
+- P3-5, the engine-reported terms and log parsers, merged 2026-10-18 (not
+  deployed; nothing calls them until P3-6).
 
-Open: P3-5 to P3-8. Their cards below were rewritten on 2026-10-18 against the
+Open: P3-6 to P3-8. Their cards below were rewritten on 2026-10-18 against the
 code as it is after P2.5 to P2.8. The cards for the finished work are kept as
 the specs they were built from.
 
@@ -97,7 +99,7 @@ Recorders first, so every later swap and load is data.
 | 5 | P3-2 footprint sampler | done, deployed 2026-10-10 |
 | 6 | P3-3 GGUF reader | done |
 | 7 | P3-4 estimator | done, merged 2026-10-16 (`4b05e65`), implemented by the 27B |
-| 8 | P3-5 engine-reported terms + log parsers | open: needs one fixture capture first (see the card) |
+| 8 | P3-5 engine-reported terms + log parsers | done, merged 2026-10-18; tests and implementation by the 27B, one review round (4 defects fixed) |
 | 9 | P3-6 footprint in `/status`, `/metrics` and `GET /router/footprint` | open |
 | 10 | P3-7 fit-oracle diff | open; its **run** is a hardware step (fresh fits for the deployed files) |
 | 11 | P3-8 dashboard + docs | open |
@@ -266,10 +268,10 @@ most of the original Strata log parser is gone. What is left:
   `context`, each `None` when absent (an older engine, the tier off). No new
   fetch, and no reader of the GPU locks. The committed fixture
   (`tests/fixtures/engine_stats/strata-metrics.json`) carries `expert_slots`
-  and `expert_cache_mib` but not `vram_free_mib` or `arena_mib`. **Before the
-  tests:** re-record it from the deployed replica (Andrew or the parent:
-  `GET /status` with Flash-Next resident) and diff it against the
-  serializer-built one, as P2.8-1 asked.
+  and `expert_cache_mib` but not `vram_free_mib` or `arena_mib`. *(Done
+  2026-10-18: its `engine` block is now the deployed replica's, from `GET
+  /status`, with the whole INFO line; `tests/fixtures/README.md` has the
+  diff.)*
 - **Strata, from its log.** `footprint/strata_log.py`,
   `sizing(log_path) -> Sizing | None`, reading the log the model's JSON names
   (`StrataRef.log`). The log is appended across starts, so it reads only after
@@ -290,7 +292,12 @@ most of the original Strata log parser is gone. What is left:
   first pipe buffer. Fixture lines are copied out of
   `/opt/strata/strata-swift-iq3_s.log` into `tests/fixtures/strata_log/` by the
   parent (a `/opt` read), at least two starts' worth, so the marker logic is
-  tested. The `[strata] note: ... MiB of VRAM free` line is not parsed: it is
+  tested. *(Done 2026-10-18, `tests/fixtures/strata_log/`: the deployed log
+  has no `LOW` or `WARNING` start, so those fixtures are written by hand from
+  the deployed engine's format strings. Both are variants of the engine's
+  `strata serve: N MiB of VRAM free with everything loaded` line, which every
+  start prints, so the free figure after loading is parsed from it too.)*
+  The `[strata] note: ... MiB of VRAM free` line is not parsed: it is
   serve's stdout (it lands in the router's log), conditional, and repeats
   `vram_free_mib`.
 - **llama.cpp.** `footprint/fit_parse.py` parses `llama-fit-params` output

@@ -37,10 +37,10 @@ router's own chat UI, `341417a`) and P2.8-2 (`/instance` retired, `20eec36`)
 merged and **deployed to `/opt` 2026-10-17** (soak 31/31, GPU tier 6/6; see
 P2.8). The dashboard's live model rows (rolling decode/prefill rates from the
 history's new `prompt_ms`/`predicted_ms`, `8bf735b`) were fast-forwarded into
-`/opt` 2026-10-18; the router was left stopped. **Next: P2.8-3** (router API
-keys, decided 2026-10-18: before autonomous non-Anthropic agents use the
-router much), **then P3-5 and P2.9** (the eviction cooldown, decided
-2026-10-18, before P4). The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
+`/opt` 2026-10-18; the router was left stopped. P2.8-3 (router API keys)
+merged 2026-10-18 (`4a918ed`, not deployed), and **P3-5 merged 2026-10-18**
+(the engine-reported terms and log parsers; see P3). **Next: P2.9** (the
+eviction cooldown, decided 2026-10-18, before P4) **and P3-6**. The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
 P4, P5) were re-checked against the code on 2026-10-18 and their sections
 rewritten where the recent work moved their assumptions; each says what
 changed.
@@ -1184,9 +1184,16 @@ visibly.
 - P3-2, the sampler (`footprint/sampler.py`, wired in `main.py`'s monitor loop
   every 5 s, a 2-hour window in memory, read by nothing yet);
 - P3-3, the GGUF reader;
-- P3-4, the estimator.
+- P3-4, the estimator;
+- P3-5, the engine-reported terms (`footprint/engine_reported.py`, from the
+  `engine` block `/status` already reads), Strata's sizing lines from its log
+  (`footprint/strata_log.py`, the last start only) and the `llama-fit-params`
+  parser (`footprint/fit_parse.py`), merged 2026-10-18, called by nothing
+  until P3-6. Fixtures captured from `/opt` the same day
+  (`tests/fixtures/README.md`): the deployed log has no `LOW` or `WARNING`
+  start, so those two are written by hand from the engine's format strings.
 
-Open: P3-5 to P3-8 and the exit checks. Several assumptions below moved with
+Open: P3-6 to P3-8 and the exit checks. Several assumptions below moved with
 P2.5 to P2.8, and each bullet now says what holds today.
 
 **Scope**
@@ -1730,7 +1737,7 @@ being empty.
 | P2.8-2 `/instance` retired | deployed | low | no pass-through to a replica left | P2.8-3 |
 | P2.8-3 router API keys, two scopes, UI behind a proxy | **next** | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
 | P2.9 eviction cooldown | decided, not started | mid (a new deferral in the planner) | two alternating users stop thrashing | — (P4 inherits it) |
-| P3 footprint, advisory | P3-0 to P3-4 deployed; P3-5 to P3-8 open | low | earns the confidence P4 needs | P4 |
+| P3 footprint, advisory | P3-0 to P3-4 deployed; P3-5 merged; P3-6 to P3-8 open | low | earns the confidence P4 needs | P4 |
 | P3.5 reload cost | recorders deployed; gaps and the cost table open | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | not started | high | the actual feature | P5 |
 | P5 dynamic placement | not started | high | removes fixed GPU allocation | — |

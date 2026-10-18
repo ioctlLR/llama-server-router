@@ -99,7 +99,7 @@ def test_strata_stats() -> None:
     assert [r["hit_rate"] for r in x["requests"]] == [0.912, 0.874]
     assert x["requests"][1]["pcie_share"] == 0.041 and set(x["requests"][0]) == set(es.STRATA_REQUEST_KEYS)
     assert x["conversation_cache"]["parked"] == 2 and x["conversation_cache"]["enabled"] is True
-    assert x["engine"]["expert_slots"] == 2304 and x["engine"]["version"] == "0.1.41"
+    assert x["engine"]["expert_slots"] == 13215 and x["engine"]["version"] == "0.1.41"
     assert "hardware" not in s and "hardware" not in x, "the router's own GPU monitor covers the hardware"
 
 
