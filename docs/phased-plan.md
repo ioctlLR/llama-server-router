@@ -954,7 +954,11 @@ deployed; the soak half of the exit is still open.*
   commits (backup `~/backups/llama-server-router-opt-2026-10-17.tar.gz`), no
   new dependencies, the configs unchanged. Started under `run.sh | tee`:
   `/health`, `/status`, `/metrics`, `/chat` and `/dash` answer, `/instance/...`
-  is a 404. The soak on the deployed code (the exit's second half) is not run.
+  is a 404. Soak on the deployed code: `soak-exercise.py --card card0 --llama
+  Qwen3.8-27B --strata Qwen3.8-Flash-Next --log router.log --stop` passed
+  31/31 (drop: slot free 1.03 s after the disconnect; unload 0.3 s under 236
+  `/status` polls; SIGTERM exit in 3.0 s, card back at 57 MiB). **P2.8-2's
+  exit is met.**
 
 **P2.8-3 — Router API keys and web UI auth.** Named keys (several, so one client
 can be revoked without rotating the others) in a 0600 file that `router.toml`
