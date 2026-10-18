@@ -7,11 +7,19 @@ beside the model's engine ``llama-server``) with the same argv and env a
 replica would be spawned with (the merged preset keys, minus the ones
 llama-fit-params does not accept, and the replica's GPU mask), parses its
 ``memory breakdown`` (``footprint.fit_parse``) and diffs it against
-``footprint.estimate``'s terms, tier by tier: the first device row's
+``footprint.estimate``'s terms, tier by tier: the device rows'
 weights/kv/compute against the estimate's vram tier, the Host row against
-the host tier. The "mapped" tier is not compared (the oracle has no row for
-it); estimate terms the oracle cannot see (mapped, misc, ngram_table, and
-terms with no number) are listed as ``est-only``.
+the host tier (the fit's Host model column is the host-side weights
+whether mmap'd or read in, so the host row sums the estimate's "host" AND
+"mapped" tiers). Estimate terms the oracle cannot see (mapped, misc,
+ngram_table, terms with no number, and the terms of keys the fit was not
+given) are listed as ``est-only``.
+
+The argv is decided by OPTION against ``FIT_OPTIONS`` (the options
+llama-fit-params accepts): a merged key matched by its bare name against a
+row's spellings and negation spellings is rendered with the table's own
+dashes (a flag with no argument when truthy), and a key that matches
+nothing is dropped and reported in ``skipped``.
 
 RUNNING this script takes the GPU for the duration of every fit (each one
 loads the weights' metadata and projects a fit), so it is a hardware step
@@ -35,30 +43,156 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from config import ConfigError, LoadedConfig, load_config  # noqa: E402
+from config import ConfigError, LoadedConfig, PRESET_KEYS, load_config  # noqa: E402
 from footprint.estimate import Estimate, estimate  # noqa: E402
 from footprint.fit_parse import Fit, parse  # noqa: E402
-from replicas import Placement  # noqa: E402
+from replicas import Placement, detect_num_gpus  # noqa: E402
 
 # The keys llama-fit-params does not accept, from the committed
 # tests/fixtures/fit/*.skipped. mmproj and the MTP draft model do take VRAM,
 # so a fit that skips them undercounts (the fixtures' README says so).
+# Kept as documentation of what the fixtures showed rejected; the table
+# below decides what is dropped.
 FIT_UNSUPPORTED = frozenset({
     "cache-ram", "jinja", "kv-unified", "kv-unified-per-slot", "md", "mmproj",
     "spec-draft-n-max", "spec-draft-sampling", "spec-type",
 })
 
+# The options llama-fit-params accepts: (spellings, negation spellings,
+# is_flag), extracted from llama.cpp 27c7a769d common/arg.cpp, the options
+# of LLAMA_EXAMPLE_FIT_PARAMS or LLAMA_EXAMPLE_COMMON not excluded from
+# fit-params; re-extract when the build moves. A flag takes no argument.
+FIT_OPTIONS: tuple[tuple[tuple[str, ...], tuple[str, ...], bool], ...] = (
+    (("-h", "--help", "--usage"), (), True),
+    (("--version",), (), True),
+    (("-cl", "--cache-list"), (), True),
+    (("--completion-bash",), (), True),
+    (("-t", "--threads"), (), False),
+    (("-tb", "--threads-batch"), (), False),
+    (("-C", "--cpu-mask"), (), False),
+    (("-Cr", "--cpu-range"), (), False),
+    (("--cpu-strict",), (), False),
+    (("--prio",), (), False),
+    (("--poll",), (), False),
+    (("-Cb", "--cpu-mask-batch"), (), False),
+    (("-Crb", "--cpu-range-batch"), (), False),
+    (("--cpu-strict-batch",), (), False),
+    (("--prio-batch",), (), False),
+    (("--poll-batch",), (), False),
+    (("-c", "--ctx-size"), (), False),
+    (("-n", "--predict", "--n-predict"), (), False),
+    (("-b", "--batch-size"), (), False),
+    (("-ub", "--ubatch-size"), (), False),
+    (("--keep",), (), False),
+    (("--swa-full",), (), True),
+    (("-fa", "--flash-attn"), (), False),
+    (("-p", "--prompt"), (), False),
+    (("--perf",), ("--no-perf",), True),
+    (("-f", "--file"), (), False),
+    (("-bf", "--binary-file"), (), False),
+    (("-e", "--escape"), ("--no-escape",), True),
+    (("--samplers",), (), False),
+    (("-s", "--seed"), (), False),
+    (("--sampler-seq", "--sampling-seq"), (), False),
+    (("--ignore-eos",), (), True),
+    (("--temp", "--temperature"), (), False),
+    (("--top-k",), (), False),
+    (("--top-p",), (), False),
+    (("--min-p",), (), False),
+    (("--top-nsigma", "--top-n-sigma"), (), False),
+    (("--xtc-probability",), (), False),
+    (("--xtc-threshold",), (), False),
+    (("--typical", "--typical-p"), (), False),
+    (("--repeat-last-n",), (), False),
+    (("--repeat-penalty",), (), False),
+    (("--presence-penalty",), (), False),
+    (("--frequency-penalty",), (), False),
+    (("--dry-multiplier",), (), False),
+    (("--dry-base",), (), False),
+    (("--dry-allowed-length",), (), False),
+    (("--dry-penalty-last-n",), (), False),
+    (("--dry-sequence-breaker",), (), False),
+    (("--adaptive-target",), (), False),
+    (("--adaptive-decay",), (), False),
+    (("--dynatemp-range",), (), False),
+    (("--dynatemp-exp",), (), False),
+    (("--mirostat",), (), False),
+    (("--mirostat-lr",), (), False),
+    (("--mirostat-ent",), (), False),
+    (("-l", "--logit-bias"), (), False),
+    (("--grammar",), (), False),
+    (("--grammar-file",), (), False),
+    (("-j", "--json-schema"), (), False),
+    (("-jf", "--json-schema-file"), (), False),
+    (("-bs", "--backend-sampling"), (), True),
+    (("--rope-scaling",), (), False),
+    (("--rope-scale",), (), False),
+    (("--rope-freq-base",), (), False),
+    (("--rope-freq-scale",), (), False),
+    (("--yarn-orig-ctx",), (), False),
+    (("--yarn-ext-factor",), (), False),
+    (("--yarn-attn-factor",), (), False),
+    (("--yarn-beta-slow",), (), False),
+    (("--yarn-beta-fast",), (), False),
+    (("-kvo", "--kv-offload"), ("-nkvo", "--no-kv-offload"), True),
+    (("--repack",), ("-nr", "--no-repack"), True),
+    (("--no-host",), (), True),
+    (("-ctk", "--cache-type-k"), (), False),
+    (("-ctv", "--cache-type-v"), (), False),
+    (("-dt", "--defrag-thold"), (), False),
+    (("-np", "--parallel"), (), False),
+    (("--rpc",), (), False),
+    (("-lm", "--load-mode"), (), False),
+    (("-lzm", "--lazy-mode"), (), False),
+    (("--numa",), (), False),
+    (("-dev", "--device"), (), False),
+    (("--list-devices",), (), True),
+    (("-ot", "--override-tensor"), (), False),
+    (("-cmoe", "--cpu-moe"), (), True),
+    (("-ncmoe", "--n-cpu-moe"), (), False),
+    (("--moe-cache-mib",), (), False),
+    (("-ncffn", "--n-cpu-ffn"), (), False),
+    (("-ngl", "--gpu-layers", "--n-gpu-layers"), (), False),
+    (("-sm", "--split-mode"), (), False),
+    (("-ts", "--tensor-split"), (), False),
+    (("-mg", "--main-gpu"), (), False),
+    (("-fit", "--fit"), (), False),
+    (("-fitp", "--fit-print"), (), False),
+    (("-fitt", "--fit-target"), (), False),
+    (("-fitc", "--fit-ctx"), (), False),
+    (("--check-tensors",), (), True),
+    (("--override-kv",), (), False),
+    (("--op-offload",), ("--no-op-offload",), True),
+    (("--lora",), (), False),
+    (("--lora-scaled",), (), False),
+    (("--control-vector",), (), False),
+    (("--control-vector-scaled",), (), False),
+    (("--control-vector-layer-range",), (), False),
+    (("-m", "--model"), (), False),
+    (("-mu", "--model-url"), (), False),
+    (("-dr", "--docker-repo"), (), False),
+    (("-hf", "-hfr", "--hf-repo"), (), False),
+    (("-hff", "--hf-file"), (), False),
+    (("-hft", "--hf-token"), (), False),
+    (("--log-disable",), (), True),
+    (("--log-file",), (), False),
+    (("--log-jsonl",), ("--no-log-jsonl",), True),
+    (("--log-colors",), (), False),
+    (("-v", "--verbose", "--log-verbose"), (), True),
+    (("--offline",), (), True),
+    (("-lv", "--verbosity", "--log-verbosity"), (), False),
+    (("--log-prefix",), ("--no-log-prefix",), True),
+    (("--log-timestamps",), ("--no-log-timestamps",), True),
+    (("--spec-draft-type-k", "-ctkd", "--cache-type-k-draft"), (), False),
+    (("--spec-draft-type-v", "-ctvd", "--cache-type-v-draft"), (), False),
+)
+
 # The ngl key and every spelling of it: the fit decides the layer split
 # itself, so a preset that pins layers makes it abort ("no oracle").
 _NGL_KEYS = frozenset({"ngl", "n-gpu-layers", "gpu-layers"})
 
-# Single-dash keys. Heuristic from llama.cpp's common/arg.cpp at 27c7a769d
-# and the committed fixtures' commands, to be confirmed on the hardware run.
-_SINGLE_DASH = frozenset({
-    "fa", "np", "ctk", "ctv", "ctkd", "ctvd", "ub", "md", "lm", "lv", "dev",
-    "ts", "sm", "mg", "ot", "cram", "fit", "fitc", "fitp", "fitt", "kvu",
-    "ncmoe", "cmoe",
-})
+# A flag's falsey values (case-insensitive).
+_FALSEY = frozenset({"0", "false", "off", "no", "disabled"})
 
 Runner = Callable[[list[str], dict[str, str]], str]
 
@@ -90,6 +224,7 @@ class ModelDiff:
     skipped: list[str]
     error: str | None
     estimate: Estimate | None
+    left_out: frozenset[str] = frozenset()
 
 
 def fit_binary(engine_binary: str) -> str:
@@ -105,11 +240,11 @@ def fit_binary(engine_binary: str) -> str:
     return str(Path(engine_binary).with_name("llama-fit-params"))
 
 
-def _option(key: str) -> str:
-    """The option spelling: a key already dashed is kept, else the dash heuristic."""
-    if key.startswith("-"):
-        return key
-    return f"-{key}" if len(key) <= 2 or key in _SINGLE_DASH else f"--{key}"
+def _truthy(value: Any) -> bool:
+    """A flag's truthiness: bool True, or a string that is not falsey."""
+    if isinstance(value, bool):
+        return value
+    return str(value).lower() not in _FALSEY
 
 
 def _value(value: Any) -> str:
@@ -131,9 +266,9 @@ def fit_argv(model_id: str, config: LoadedConfig) -> tuple[list[str], list[str]]
 
     Returns:
         tuple[list[str], list[str]]: the argv (binary, the merged preset
-        options, ``-lv 4``) and the FIT_UNSUPPORTED keys, in merged order.
-        ``ngl`` and its spellings are dropped without being reported: the fit
-        decides the split itself.
+        options, ``-lv 4``) and the keys llama-fit-params does not accept,
+        in merged order. ``ngl`` and its spellings are dropped without being
+        reported: the fit decides the split itself.
     """
     mcfg = config.models[model_id]
     argv = [fit_binary(mcfg.engine_cfg.binary)]
@@ -142,10 +277,18 @@ def fit_argv(model_id: str, config: LoadedConfig) -> tuple[list[str], list[str]]
         bare = key.lstrip("-")
         if bare in _NGL_KEYS:
             continue
-        if bare in FIT_UNSUPPORTED:
+        row = next((r for r in FIT_OPTIONS
+                    if bare in tuple(s.lstrip("-") for s in r[0] + r[1])), None)
+        if row is None:
             skipped.append(bare)
             continue
-        argv += [_option(key), _value(value)]
+        spellings, negations, is_flag = row
+        spelling = next(s for s in spellings + negations if s.lstrip("-") == bare)
+        if is_flag:
+            if _truthy(value):
+                argv.append(spelling)
+        else:
+            argv += [spelling, _value(value)]
     argv += ["-lv", "4"]
     return argv, skipped
 
@@ -164,9 +307,31 @@ def fit_env(model_id: str, placement: Placement) -> dict[str, str]:
     return placement.replica_env(model_id)
 
 
-def _est_sum(est: Estimate, tier: str, names: tuple[str, ...]) -> float:
-    """The estimate's sum for an oracle row: the named terms on the tier, None counting 0."""
-    return sum(t.mib for t in est.terms if t.tier == tier and t.name in names and t.mib is not None)
+def _left_out(skipped: list[str]) -> frozenset[str]:
+    """
+    The estimate terms of keys the fit was not given
+
+    Args:
+        skipped (list[str]): the keys llama-fit-params does not accept
+
+    Returns:
+        frozenset[str]: ``mmproj`` when an mmproj key was skipped, ``mtp``
+        and ``kv_draft`` when a spec-type or draft-model key was skipped.
+    """
+    out: set[str] = set()
+    if any(k in PRESET_KEYS["mmproj"] for k in skipped):
+        out.add("mmproj")
+    if any(k in PRESET_KEYS["spec_type"] + PRESET_KEYS["model_draft"] for k in skipped):
+        out |= {"mtp", "kv_draft"}
+    return frozenset(out)
+
+
+def _est_sum(est: Estimate, tiers: tuple[str, ...], names: tuple[str, ...],
+             left_out: frozenset[str]) -> float:
+    """The estimate's sum for an oracle row: the named terms on the tiers, None counting 0."""
+    return sum(t.mib for t in est.terms
+               if t.tier in tiers and t.name in names and t.name not in left_out
+               and t.mib is not None)
 
 
 def diff_model(model_id: str, config: LoadedConfig, placement: Placement, runner: Runner,
@@ -182,43 +347,53 @@ def diff_model(model_id: str, config: LoadedConfig, placement: Placement, runner
         estimate_fn: (model_id, config) -> the estimate (injected in tests)
 
     Returns:
-        ModelDiff: rows for the vram tier (the fit's first device row) and
-        the host tier; ``skipped`` the keys the fit was not given; ``error``
+        ModelDiff: rows for the vram tier (the fit's device rows) and the
+        host tier; ``skipped`` the keys the fit was not given; ``error``
         (one line, class and message) when the runner or the estimate
-        failed, with no rows; a Strata model is not run at all.
+        failed, or the fit printed no table, with no rows; a Strata model
+        is not run at all.
     """
     mcfg = config.models[model_id]
     if mcfg.is_strata:
         return ModelDiff(model=model_id, fit=None, rows=[], skipped=[], error=None, estimate=None)
     argv, skipped = fit_argv(model_id, config)
+    left_out = _left_out(skipped)
     try:
         est = estimate_fn(model_id, config)
     except (OSError, ValueError, KeyError) as exc:
         return ModelDiff(model=model_id, fit=None, rows=[], skipped=list(skipped),
-                         error=f"{type(exc).__name__}: {exc}", estimate=None)
+                         error=f"{type(exc).__name__}: {exc}", estimate=None,
+                         left_out=left_out)
     try:
         text = runner(argv, fit_env(model_id, placement))
     except (OSError, RuntimeError) as exc:
         return ModelDiff(model=model_id, fit=None, rows=[], skipped=list(skipped),
-                         error=f"{type(exc).__name__}: {exc}", estimate=est)
+                         error=f"{type(exc).__name__}: {exc}", estimate=est,
+                         left_out=left_out)
     fit = parse(text)
     if fit.no_oracle:
+        if fit.reason is None:
+            last = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()),
+                        "no output")
+            return ModelDiff(model=model_id, fit=fit, rows=[], skipped=list(skipped),
+                             error=f"llama-fit-params printed no memory table: {last}",
+                             estimate=est, left_out=left_out)
         return ModelDiff(model=model_id, fit=fit, rows=[], skipped=list(skipped),
-                         error=None, estimate=est)
+                         error=None, estimate=est, left_out=left_out)
     rows: list[DiffRow] = []
     if fit.devices:
-        dev = fit.devices[0]
         for term, names in (("weights", _WEIGHTS), ("kv", _KV), ("compute", _COMPUTE)):
-            fit_mib = dev.terms.get(term, 0)
-            est_mib = _est_sum(est, "vram", names)
+            fit_mib = sum(dev.terms.get(term, 0) for dev in fit.devices)
+            est_mib = _est_sum(est, ("vram",), names, left_out)
             rows.append(DiffRow("vram", term, fit_mib, est_mib, est_mib - fit_mib))
     if fit.host is not None:
         for term, names in (("weights", _WEIGHTS), ("kv", _KV), ("compute", _COMPUTE)):
             fit_mib = fit.host.get(term, 0)
-            est_mib = _est_sum(est, "host", names)
+            est_mib = _est_sum(est, ("host", "mapped"), names, left_out)
             rows.append(DiffRow("host", term, fit_mib, est_mib, est_mib - fit_mib))
     return ModelDiff(model=model_id, fit=fit, rows=rows,
-                     skipped=list(skipped), error=None, estimate=est)
+                     skipped=list(skipped), error=None, estimate=est,
+                     left_out=left_out)
 
 
 def render(diffs: list[ModelDiff], free_vram_note: bool = False) -> str:
@@ -240,7 +415,7 @@ def render(diffs: list[ModelDiff], free_vram_note: bool = False) -> str:
         lines.append(f"== {md.model} ==")
         if md.fit is None and md.error is None:
             lines.append("skipped: Strata model (no llama-fit-params oracle)")
-        if md.fit is not None and md.fit.no_oracle:
+        if md.fit is not None and md.fit.no_oracle and md.fit.reason is not None:
             lines.append(f"no oracle: {md.fit.reason}")
         if md.error is not None:
             lines.append(f"error: {md.error}")
@@ -261,7 +436,8 @@ def render(diffs: list[ModelDiff], free_vram_note: bool = False) -> str:
             lines.append(f"{tier:<5} {term:<8} {fit_mib:>8.0f} {est_mib:>8.0f} {delta:>+9.0f}")
         if md.estimate is not None:
             for t in md.estimate.terms:
-                if t.tier == "mapped" or t.name in ("misc", "ngram_table") or t.mib is None:
+                if (t.tier == "mapped" or t.name in ("misc", "ngram_table")
+                        or t.mib is None or t.name in md.left_out):
                     mib = "n/a" if t.mib is None else f"{t.mib:.0f}"
                     lines.append(f"est-only {t.tier} {t.name} {mib}")
     return "\n".join(lines) + "\n"
@@ -288,29 +464,6 @@ def run_fit_params(argv: list[str], env: dict[str, str]) -> str:
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"llama-fit-params timed out after 600 s: {exc}") from exc
     return proc.stdout + proc.stderr
-
-
-def _num_gpus(config: LoadedConfig) -> int:
-    """
-    The GPU count for the placement: the max pinned id over all models + 1
-
-    A model with ``gpus = "all"`` / -1 names no id, so it counts as 1 when
-    nothing else says more (kept simple: the fit's mask only needs the pins
-    to resolve, and the box's real count is what the router detects).
-    """
-    max_pin = 0
-    for mcfg in config.models.values():
-        raw = mcfg.gpus
-        for v in raw if isinstance(raw, list) else [raw]:
-            if isinstance(v, str) and v.strip().lower() in ("all", "*", "-1"):
-                continue
-            try:
-                i = int(v)
-            except (TypeError, ValueError):
-                continue
-            if i >= 0:
-                max_pin = max(max_pin, i)
-    return max_pin + 1
 
 
 def main(argv: list[str] | None = None, *, runner: Runner = run_fit_params,
@@ -344,7 +497,7 @@ def main(argv: list[str] | None = None, *, runner: Runner = run_fit_params,
         for mid in unknown:
             print(f"[fit-diff] unknown model id: {mid}", file=sys.stderr)
         return 2
-    placement = Placement.from_config(config, _num_gpus(config))
+    placement = Placement.from_config(config, detect_num_gpus(config))
     diffs = [diff_model(mid, config, placement, runner, estimate_fn=estimate_fn) for mid in ids]
     print(render(diffs), end="")
     return 1 if any(d.error is not None for d in diffs) else 0
