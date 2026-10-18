@@ -75,23 +75,17 @@ def test_missing_file() -> None:
     assert sizing(FIXTURES / "no-such.log") is None
 
 
-def test_empty_file() -> None:
-    p = Path("/tmp/empty-strata-log")
+def test_empty_file(tmp_path: Path) -> None:
+    p = tmp_path / "empty.log"
     p.write_text("")
-    try:
-        assert sizing(p) is None
-    finally:
-        p.unlink()
+    assert sizing(p) is None
 
 
-def test_sizing_lines_without_marker() -> None:
+def test_sizing_lines_without_marker(tmp_path: Path) -> None:
     """Sizing lines before any start marker count for no start"""
-    p = Path("/tmp/unmarked-strata-log")
+    p = tmp_path / "unmarked.log"
     p.write_text("\n".join([AUTO, SLOTS, FREE]) + "\n")
-    try:
-        assert sizing(p) is None
-    finally:
-        p.unlink()
+    assert sizing(p) is None
 
 
 def test_large_log_reads_from_the_end(tmp_path: Path) -> None:
