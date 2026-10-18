@@ -343,3 +343,144 @@ def test_default_runner_exists_and_is_not_called_when_injected(tmp_path: Path) -
                        runner=lambda a, e: (calls.append(a), FIT_TEXT)[1],
                        estimate_fn=lambda mid, c: hand_estimate(mid, qwen_terms()))
     assert rc == 0 and len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# P3-7 review 1: each test pins one defect (the option facts are llama.cpp's
+# common/arg.cpp and common/preset.cpp at 27c7a769d; see
+# docs/reviews/p3-7-review-1.md)
+# ---------------------------------------------------------------------------
+
+
+def _bare(argv: list[str]) -> list[str]:
+    return [a.lstrip("-") for a in argv[1:]]
+
+
+@pytest.mark.parametrize("key, value", [
+    ("cram", 8192),                   # examples/router.toml's engine defaults spell it so
+    ("mm", "/m.mmproj"),
+    ("kvu", True),
+    ("model-draft", "/d.gguf"),
+    ("spec-draft-model", "/d.gguf"),
+])
+def test_an_unsupported_option_is_dropped_by_every_spelling(tmp_path: Path, key: str, value: Any) -> None:
+    """llama-fit-params rejects the option, not a spelling: `-cram 8192` is 'error: invalid argument: -cram'."""
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m")}, defaults={key: value})
+    argv, skipped = fit_diff.fit_argv("m", config)
+    assert key not in _bare(argv)
+    assert len(skipped) == 1
+
+
+@pytest.mark.parametrize("key, value", [
+    ("chat-template", "chatml"),
+    ("chat-template-file", "/t.jinja"),
+    ("no-jinja", True),
+    ("no-mmproj-offload", True),
+    ("mmproj-offload", False),
+    ("no-kv-unified", True),
+])
+def test_every_preset_key_fit_params_rejects_is_dropped(tmp_path: Path, key: str, value: Any) -> None:
+    """Router preset keys outside llama-fit-params' option table (mmproj_examples, server-only) never reach its argv."""
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m", **{key: value})})
+    argv, skipped = fit_diff.fit_argv("m", config)
+    assert key not in _bare(argv)
+    assert skipped == [key]
+
+
+@pytest.mark.parametrize("key, value, spellings", [
+    ("swa-full", True, ("--swa-full",)),
+    ("cmoe", True, ("-cmoe", "--cpu-moe")),
+    ("swa-full", False, ()),
+])
+def test_a_flag_option_takes_no_value(tmp_path: Path, key: str, value: bool, spellings: tuple[str, ...]) -> None:
+    """A flag consumes no argument (arg.cpp handler_void): `--swa-full on` makes 'on' an invalid argument.
+    preset.cpp's to_args: truthy -> the flag alone; falsey -> its negation, else nothing."""
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m", **{key: value})})
+    argv, _ = fit_diff.fit_argv("m", config)
+    assert "on" not in argv and "off" not in argv
+    assert any(a in spellings for a in argv) == bool(spellings)
+
+
+def test_a_single_dash_option_outside_the_list_is_spelled_as_llama_cpp_accepts(tmp_path: Path) -> None:
+    """arg.cpp has `-ncffn` / `--n-cpu-ffn`; `--ncffn` is 'error: invalid argument: --ncffn'."""
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m", ncffn=4)})
+    argv, _ = fit_diff.fit_argv("m", config)
+    assert "--ncffn" not in argv
+    assert "-ncffn" in argv or "--n-cpu-ffn" in argv
+
+
+def test_the_host_row_counts_mapped_weights(tmp_path: Path) -> None:
+    """The fit's Host model column is the host-side weights whether mmap'd or read in (P3-4 compares it to
+    host + mapped: test_footprint_estimate.host_side); under the default load mode they are 'mapped'."""
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m")})
+    terms = [
+        term("dense_weights", "vram", 10827.0), term("dense_weights", "mapped", 388.0),
+        term("kv_full", "vram", 13000.0), term("kv_recurrent", "vram", 734.0),
+        term("compute", "vram", 1010.0), term("compute", "host", None),
+    ]
+    md = fit_diff.diff_model("m", config, placement_for(config), lambda a, e: FIT_TEXT,
+                             estimate_fn=lambda mid, cfg: hand_estimate(mid, terms))
+    host_weights = [r for r in md.rows if (r.tier, r.term) == ("host", "weights")][0]
+    assert host_weights.est_mib == 388.0 and host_weights.delta_mib == 0.0
+
+
+def test_terms_of_keys_the_fit_was_not_given_are_not_compared(tmp_path: Path) -> None:
+    """mmproj and spec-type are not passed, so the fit counts neither the mmproj, the MTP blocks nor the
+    draft KV: an estimate row holding them reports their whole size as the estimate's error."""
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m", mmproj="/m.mmproj", **{"spec-type": "draft-mtp"})})
+    terms = qwen_terms() + [term("kv_draft", "vram", 200.0)]
+    md = fit_diff.diff_model("m", config, placement_for(config), lambda a, e: FIT_TEXT,
+                             estimate_fn=lambda mid, cfg: hand_estimate(mid, terms))
+    assert {"mmproj", "spec-type"} <= set(md.skipped)
+    rows = {(r.tier, r.term): r for r in md.rows}
+    assert rows[("vram", "weights")].est_mib == 9000.0   # dense only: not mtp 500, not mmproj 500
+    assert rows[("vram", "kv")].est_mib == 13734.0       # not kv_draft 200
+
+
+def test_every_device_row_is_counted(tmp_path: Path) -> None:
+    """A model pinned to two GPUs is masked to both; the fit prints a row per device and the estimate's vram
+    tier is the model's whole VRAM, so the vram rows must sum the devices, not take the first."""
+    second = ("0.00.267.665 I common_memory_breakdown_print: |   - Vulkan1 (AI PRO R9700 (RADV GFX1201)) "
+              "| 32624 = 32106 + (1000 = 500 + 400 + 100) + -1000 |")
+    lines = FIT_TEXT.splitlines()
+    i = next(n for n, ln in enumerate(lines) if "- Vulkan0" in ln)
+    text = "\n".join(lines[:i + 1] + [second] + lines[i + 1:]) + "\n"
+    assert len(fit_diff.parse(text).devices) == 2
+    config = configure(tmp_path, {"m": {**llama_model(tmp_path, "m"), "gpus": [0, 1]}})
+    md = fit_diff.diff_model("m", config, placement_for(config, num_gpus=2), lambda a, e: text,
+                             estimate_fn=lambda mid, cfg: hand_estimate(mid, qwen_terms()))
+    rows = {(r.tier, r.term): r.fit_mib for r in md.rows}
+    assert rows[("vram", "weights")] == 10827 + 500
+    assert rows[("vram", "kv")] == 13734 + 400
+    assert rows[("vram", "compute")] == 1010 + 100
+
+
+def test_main_counts_gpus_as_the_router_does(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The router's count is [router] NUM_GPUS first (replicas.detect_num_gpus); a gpus = "all" model's mask
+    must be the one its replica gets, not the highest pin + 1."""
+    (tmp_path / "models").mkdir()
+    tomlw.write(tmp_path / "models" / "m.toml", {**llama_model(tmp_path, "m"), "gpus": "all"})
+    tomlw.write(tmp_path / "router.toml", {
+        "router": {"llm_base_port": 30000, "NUM_GPUS": 2},
+        "engines": {"vk": {"type": "llama.cpp", "binary": "/opt/llama/vulkan/bin/llama-server", "defaults": {}}},
+    })
+    envs: list[dict[str, str]] = []
+    rc = fit_diff.main(["--config", str(tmp_path / "router.toml")],
+                       runner=lambda a, e: (envs.append(e), FIT_TEXT)[1],
+                       estimate_fn=lambda mid, c: hand_estimate(mid, qwen_terms()))
+    capsys.readouterr()
+    assert rc == 0 and len(envs) == 1
+    assert envs[0]["CUDA_VISIBLE_DEVICES"] == "0,1"
+
+
+def test_a_run_that_printed_no_table_is_an_error(tmp_path: Path) -> None:
+    """A rejected argv prints the parser's error and no table; parse() calls that no_oracle with no reason,
+    and the diff then reads 'no oracle: None' and exits 0, hiding the binary's own words."""
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m")})
+    failed = "error: invalid argument: -cram\n"
+    md = fit_diff.diff_model("m", config, placement_for(config), lambda a, e: failed,
+                             estimate_fn=lambda mid, cfg: hand_estimate(mid, qwen_terms()))
+    assert md.error is not None
+    text = fit_diff.render([md])
+    assert "no oracle: None" not in text
+    assert "invalid argument: -cram" in text
