@@ -338,3 +338,40 @@ def test_metrics_footprint_compares_a_two_replica_model_like_with_like(h: Inproc
     assert correction == pytest.approx(40.0 / projected)
     assert measured / projected == pytest.approx(correction), (
         f"/metrics exports measured {measured} MiB (both replicas) beside projected {projected:.2f} MiB (one replica)")
+
+
+# ---------------------------------------------------------------------------
+# P3-6 review 4: one test per defect (docs/reviews/p3-6-review-4.md)
+# ---------------------------------------------------------------------------
+
+
+def test_metrics_measured_host_and_mapped_are_per_replica_like_the_projection(h: Inproc) -> None:
+    """Review 4, finding 1: llama_router_footprint_measured_mib is per replica for
+    tier="vram" but the replicas' sum for "host" and "mapped", in one family,
+    beside a projected_mib family that is one replica's on every tier. Each
+    replica's anon memory is its own, so the sum is instances x the projection's
+    unit; and mapped is RssFile per process, so the sum counts the one shared
+    weights file once per replica (more page cache than exists). Every tier of
+    the measured gauge is per replica, as the projection is."""
+    from core.fakeproc import FakeWorld as ProcWorld
+    from footprint.sampler import FootprintSampler
+
+    write_inproc_model(h.work_dir, "A", {**h.models["A"], "instances": 2})
+    h.run(h.router.reload())
+    pw = ProcWorld(h.work_dir / "proc", h.work_dir / "sys")
+    pw.spawn("A", 9001, 500, vram=40 * MiB)
+    pw.spawn("A", 9003, 700, vram=40 * MiB)
+    s = FootprintSampler(proc_root=pw.proc_root, sysfs_root=pw.sysfs_root, on_sample=h.router.footprint_sample)
+    h.router.footprint_sampler = s
+    s.sample(pw.snapshot())
+    window = s.report()["models"]["A"]
+    assert window["replicas"] == 2
+    fams = parse_prometheus(h.run(h.router.metrics_text()))
+    for tier, key in (("vram", "vram_bytes"), ("host", "anon_bytes"), ("mapped", "mapped_bytes")):
+        found = [v for _, l, v in fams["llama_router_footprint_measured_mib"].samples
+                 if l["model"] == "A" and l["tier"] == tier and l["stat"] == "last"]
+        assert len(found) == 1
+        per_replica = window[key]["last"] / 2 / MiB
+        assert found[0] == pytest.approx(per_replica), (
+            f"tier {tier}: the gauge reads {found[0]:.4f} MiB, one replica holds {per_replica:.4f} MiB "
+            f"(the sum is {window[key]['last'] / MiB:.4f})")
