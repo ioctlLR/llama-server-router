@@ -1042,8 +1042,9 @@ proxy over HTTPS serves `/dash` and `/chat` with their buttons and a stream
 working; soak passes with a key.
 
 *P2.8-3 status (2026-10-18): built on `p2-8-3-api-keys` (cut from
-`amd-monitoring-param-tags` at `8bf735b`), the default suite green, not
-reviewed, not merged, not deployed.*
+`amd-monitoring-param-tags` at `8bf735b`), reviewed (`/code-review high`, the
+fixes below), the default suite green (656), not merged, not deployed. The
+setup and the commands are in `docs/keys-proxy-cheatsheet.md`.*
 
 - `src/auth.py` (the middleware, the header parsing), `config.load_api_keys`
   and `LoadedConfig.api_keys`, `api.ROUTE_AUTH` and `route_auth`. No keys file
@@ -1084,14 +1085,37 @@ reviewed, not merged, not deployed.*
   proxy config, and SameSite=Strict blocks CSRF by itself. But the LAN still
   needs the proxy for HTTPS, so the cookie design adds a login page, a session
   secret and session expiry to the router on top of it. The cross-site check
-  closes CSRF for both designs. Kept: the key injected by the proxy, pending
-  Andrew's call.
-- Not done here (the deploy steps):
-  - the router's own user (`llama-router`), owning `/opt`'s checkout and
-    configs;
-  - the proxy on the box (TCP 443);
-  - keys for external-subagents, pi, fleetd and Prometheus;
+  closes CSRF for both designs. **Decided 2026-10-18 (Andrew): keep the key
+  injected by the proxy.**
+- Not done here (the deploy steps, in the cheatsheet's order):
+  - the router's own user (`llama-router`), owning `/opt`'s checkout,
+    configs and `/opt/strata`, with `/opt/llama` root-owned;
+  - Caddy (not installed yet) on TCP 443, its local CA trusted on the LAN's
+    devices, and `router.lan` resolving;
+  - key support in external-subagents (its router client, and its proxy
+    injecting the key for pi's agents) and fleetd. Turning auth on before
+    that breaks them;
   - the soak with a key, run as that user.
+- Not verified anywhere yet: the Caddy example, the dedicated-user start
+  (sudo relaying Ctrl-C and the tab's hangup), browser-based clients such as
+  extensions being refused as cross-site.
+- Consequences to keep in mind:
+  - deploys hand the branch over as a git bundle, since `llama-router` can't
+    read `~the operator`, and pull code from a checkout agents can commit to, so
+    each deploy is reviewed by a person;
+  - a Claude session can no longer deploy, edit `/opt`'s configs, or start
+    the router without the sudo password;
+  - `/srv/ai` (weights, Strata packs) stays as it is, readable by the
+    router's user and fully the operator's (decided 2026-10-18, Andrew). The
+    reasoning: agents can't read the router's configs to learn which files it
+    loads, and model work outside the router happens only in dedicated
+    sessions while it is stopped. Caveat: the files are out of sight, not
+    hidden. `/srv/ai` is world-listable with directories named like the model
+    ids; `GET /props?model=X` returns `model_path` to any client key; and
+    `/proc/<pid>/cmdline` is world-readable, which for the Strata engine
+    lists its pack and GGUF paths;
+  - the operator's user is in the `lxd` group, root-equivalent should LXD ever be
+    installed.
 
 ## P3 — Footprint, advisory only
 
@@ -1385,7 +1409,7 @@ table shows so far (successful loads):
 | Qwen3.8-Flash-Next | Strata | 15.2-27.7 (~19 avg) | ≤ 0.04: not a signal (the engine does not leave its weights in the page cache) |
 | Qwen3-Coder-Next | llama.cpp ROCm, `lm = none` | 12.3-36.3 (~18 avg) | 0.0 on all 14 loads |
 | Qwen3.8-27B | llama.cpp Vulkan | 4.1-10.3 | 0-1.0 |
-| Qwen3.6-35B-A3B | llama.cpp Vulkan | 7.1-12.3 | — |
+| Qwen3.6-35B-A3B | llama.cpp Vulkan | 7.1-12.3 (~9 avg) | 0-0.34 |
 
 **Scope**
 

@@ -34,7 +34,7 @@ A new config key must be declared in `src/config.py` (or the loader rejects it) 
 
 `scripts/benchmark-prompt-cache.py --instance-url <url> --model <id>` measures prompt cache reuse against a running router: a reuse pass (repeat, continuation, eviction, `cache_prompt=false`) and a capacity pass that holds N long conversations and revisits each one. A revisit reporting `cache_n` near zero means the state no longer fits llama.cpp's host-side cache and `--cache-ram` (`cram`) is the knob. It reloads the model to start cold, so it takes the GPU for the duration.
 
-`scripts/soak-exercise.py --llama <id> [--strata <id>] [--log <router log>] [--stop]` is the post-deploy check of the scheduler paths on real weights (swaps, only the router reaching a replica (every socket of its tree on loopback, a keyless request a 401, per engine), a mid-stream drop (slots read from `GET /status`), unload under `GET /status` polling, `kill -9` of a leader per engine, a clean SIGTERM). It also takes the GPU.
+`scripts/soak-exercise.py --llama <id> [--strata <id>] [--log <router log>] [--stop]` is the post-deploy check of the scheduler paths on real weights (swaps, only the router reaching a replica (every socket of its tree on loopback, a keyless request a 401, per engine), a mid-stream drop (slots read from `GET /status`), unload under `GET /status` polling, `kill -9` of a leader per engine, a clean SIGTERM). It also takes the GPU. Once P2.8-3 is deployed it runs as the router's own user with an admin key (`sudo -u llama-router env ROUTER_API_KEY=... scripts/soak-exercise.py ...`), and deploys, config edits and starts go through `sudo -u llama-router` too (`docs/keys-proxy-cheatsheet.md`).
 
 ## Architecture
 
