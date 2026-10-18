@@ -935,8 +935,12 @@ deployed; the soak half of the exit is still open.*
   `/status` instead of `/instance/{port}/props` (a stats read, off the queue
   and the locks, so still the reader-starvation case), `key` no longer checks
   the proxy.
-- Not verified: the soak run and the GPU tier on real weights (both take the
-  GPU); only `pytest -m gpu --collect-only` was run.
+- Soak on this build (worktree code, `/opt`'s configs, its own history DB),
+  2026-10-17: `soak-exercise.py --card card0 --llama Qwen3.8-27B --strata
+  Qwen3.8-Flash-Next --log ... --stop` passed 31/31. The drop step saw the
+  slot freed 1.03 s after the disconnect (through `/status`); the unload took
+  0.3 s under 236 `/status` polls. Not yet on the deployed code (the exit's
+  wording), and the GPU tier is still only collected.
 
 **P2.8-3 — Router API keys and web UI auth.** Named keys (several, so one client
 can be revoked without rotating the others) in a 0600 file that `router.toml`
