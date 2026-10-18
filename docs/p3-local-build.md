@@ -101,7 +101,7 @@ Recorders first, so every later swap and load is data.
 | 7 | P3-4 estimator | done, merged 2026-10-16 (`4b05e65`), implemented by the 27B |
 | 8 | P3-5 engine-reported terms + log parsers | done, merged 2026-10-18; tests and implementation by the 27B, one review round (4 defects fixed) |
 | 9 | P3-6 footprint in `/status`, `/metrics` and `GET /router/footprint` | open |
-| 10 | P3-7 fit-oracle diff | open; its **run** is a hardware step (fresh fits for the deployed files) |
+| 10 | P3-7 fit-oracle diff | script merged 2026-10-18 (`446e760`): tests and implementation by the 27B, four review rounds (12 defects; rounds 2-3 fixed by the Sonnet driver); its **run** is a hardware step still to do (fresh fits for the deployed files, `--save-dir`) |
 | 11 | P3-8 dashboard + docs | open |
 | — | **deploy**, then the exit checks (see "After the build") | |
 
