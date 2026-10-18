@@ -83,6 +83,14 @@ def test_borrowed_files_keep_strata_notice() -> None:
     assert "Permission is hereby granted, free of charge" in notice and "fb58e0db" in notice
 
 
+def test_dash_reads_the_footprint_fields() -> None:
+    """The popover's footprint block reads the /status fields; renderReplicas puts it in both branches"""
+    fp = (SRC / "dash" / "assets" / "js" / "footprint.js").read_text()
+    for field in ("projected_vram_mib", "measured_vram_p95_mib", "correction", "unattributed", "used_mib", "total_mib"):
+        assert field in fp, f"footprint.js does not read {field}"
+    assert "footprintBlock" in (SRC / "dash" / "assets" / "js" / "replicas.js").read_text()
+
+
 def _history(messages: list[dict], pending: int | None = None) -> list[dict]:
     """Runs history.js's apiMessages under node (pending: the index of the answer being asked for now)"""
     script = ("const h = require(process.argv[1]); const d = JSON.parse(process.argv[2]);"
