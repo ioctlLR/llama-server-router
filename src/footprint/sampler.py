@@ -11,6 +11,13 @@ tests run on fixture trees and fake time with no ``main.py`` and no real
 its monitor loop; ``report()`` runs on the event loop while a ``sample()``
 may be running in its thread, so a lock keeps each window whole to both.
 
+``on_sample`` (P3-6) is a hook called, off the lock, after each sample with
+one ``(model, point)`` per model that got a point, *point* ``{t, vram_bytes,
+anon_bytes, mapped_bytes}``; each call is wrapped so one failure cannot stop
+the rest (it prints ``[footprint] on_sample failed: ...``). ``forget(models)``
+drops the named models' windows (a reload that changes their spawn shape
+makes the old points stale).
+
 ``sample(snapshot)`` takes one sample. *snapshot* is ``Scheduler.inspect()``'s
 dict, read on the event loop by the caller: ``replicas[port]`` carries
 ``model``, ``ready``, ``alive``, ``pid`` and ``engine``. Each tree comes from
@@ -110,10 +117,12 @@ class FootprintSampler:
 
     def __init__(self, proc_root: str | Path = PROC_ROOT,
                  sysfs_root: str | Path = SYSFS_ROOT,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 on_sample: Callable[[str, dict], None] | None = None) -> None:
         self._proc_root = Path(proc_root)
         self._sysfs_root = Path(sysfs_root)
         self._clock = clock
+        self._on_sample = on_sample
         # report() (event loop) and sample() (worker thread) both touch the
         # windows, so neither may see the other's half-updated one.
         self._lock = threading.Lock()
@@ -171,6 +180,7 @@ class FootprintSampler:
 
         devices = self._read_sysfs()
 
+        points: list[tuple[str, dict]] = []
         with self._lock:
             for model, trees in models.items():
                 rec = self._models.setdefault(model, _ModelWindow())
@@ -178,6 +188,8 @@ class FootprintSampler:
                 anon = sum(t[2]["anon_bytes"] for t in trees)
                 mapped = sum(t[2]["mapped_bytes"] for t in trees)
                 rec.points.append((now, vram, anon, mapped))
+                points.append((model, {"t": now, "vram_bytes": vram,
+                                       "anon_bytes": anon, "mapped_bytes": mapped}))
                 rec.engine = trees[0][0] or rec.engine
                 # fault rates: per process, (pid, starttime), present in both
                 # samples; a first sighting (recycled pid number, a child that
@@ -215,6 +227,19 @@ class FootprintSampler:
                 self._unattributed.setdefault(pdev, deque()).append(
                     (now, dev["used_bytes"] - attributed))
             self._prune(now)
+        if self._on_sample is not None:
+            for model, point in points:
+                try:
+                    self._on_sample(model, point)
+                except Exception as exc:
+                    print(f"[footprint] on_sample failed: {exc!r}", flush=True)
+
+    def forget(self, models) -> None:
+        """Drop the named models' windows (a reload changed their spawn
+        shape, so their old points describe a process that no longer runs)."""
+        with self._lock:
+            for model in models:
+                self._models.pop(model, None)
 
     # ------------------------------------------------------------------
     # the window as plain data

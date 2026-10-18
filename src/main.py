@@ -20,6 +20,7 @@ ROUTER_CONFIG_PATH  = os.environ.get("ROUTER_CONFIG_PATH",
                                      os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                                   "configs", "router.toml"))
 ROUTER_HOST         = os.environ.get("ROUTER_HOST", "0.0.0.0")
+FOOTPRINT_SYSFS_ROOT = os.environ.get("FOOTPRINT_SYSFS_ROOT", str(footprint_sampler.SYSFS_ROOT))
 
 
 async def _shutdown(router: LLMRouter):
@@ -98,9 +99,11 @@ async def main():
     api.status_timeline = status_timeline
 
     # Footprint sampling (P3-2): one sampler, sampled every INTERVAL_S off the
-    # event loop below; P3-6 serves report() from api.footprint_sampler.
-    footprint = footprint_sampler.FootprintSampler()
+    # event loop below; P3-6 serves it through router.footprint_report(), and
+    # its on_sample hook folds each point into the router's VRAM correction.
+    footprint = footprint_sampler.FootprintSampler(sysfs_root=FOOTPRINT_SYSFS_ROOT, on_sample=router.footprint_sample)
     api.footprint_sampler = footprint
+    router.footprint_sampler = footprint
 
     try:
         translation_service = TranslationService()
