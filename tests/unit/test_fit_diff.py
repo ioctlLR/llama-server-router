@@ -520,3 +520,28 @@ def test_a_mapped_term_counted_in_the_host_row_is_not_est_only(tmp_path: Path) -
     host_weights = [r for r in md.rows if (r.tier, r.term) == ("host", "weights")][0]
     assert host_weights.est_mib == 388.0
     assert not any(ln.startswith("est-only mapped dense_weights") for ln in fit_diff.render([md]).splitlines())
+
+
+# ---------------------------------------------------------------------------
+# P3-7 review 3 (docs/reviews/p3-7-review-3.md)
+# ---------------------------------------------------------------------------
+
+
+def test_a_fit_that_measures_twice_is_not_counted_twice(tmp_path: Path) -> None:
+    """common/fit.cpp prints a whole breakdown table on every measurement (common_get_device_memory_data_impl
+    -> common_memory_breakdown_print, fit.cpp:147): again when c is unset with np > 1 (fit.cpp:276) and on
+    every retry when the initial parameters do not fit (fit.cpp:415, 596, 625). parse() appends every table's
+    device rows, so summing fit.devices counts the one card once per table. Two identical tables of one device:
+    any one table gives the card's 10827 / 13734 / 1010, the sum gives twice that."""
+    lines = FIT_TEXT.splitlines()
+    first = next(n for n, ln in enumerate(lines) if "memory breakdown [MiB]" in ln)
+    table = lines[first:first + 3]                        # header, Vulkan0, Host
+    text = "\n".join(lines[:first + 3] + table + lines[first + 3:]) + "\n"
+    assert len(fit_diff.parse(text).devices) == 2       # one card, two tables
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m")})
+    md = fit_diff.diff_model("m", config, placement_for(config), lambda a, e: text,
+                             estimate_fn=lambda mid, cfg: hand_estimate(mid, qwen_terms()))
+    rows = {(r.tier, r.term): r.fit_mib for r in md.rows}
+    assert rows[("vram", "weights")] == 10827
+    assert rows[("vram", "kv")] == 13734
+    assert rows[("vram", "compute")] == 1010
