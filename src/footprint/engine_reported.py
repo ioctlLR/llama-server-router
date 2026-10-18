@@ -47,7 +47,12 @@ def strata_reported(stats: dict | None) -> EngineReported:
         An ``EngineReported`` with each field ``None`` when the engine block
         is absent or does not serve the fact as an int.
     """
-    engine = (stats or {}).get("extras", {}).get("engine", {})
+    if not isinstance(stats, dict):
+        stats = {}
+    extras = stats.get("extras")
+    if not isinstance(extras, dict):
+        extras = {}
+    engine = extras.get("engine")
     if not isinstance(engine, dict):
         engine = {}
     return EngineReported(

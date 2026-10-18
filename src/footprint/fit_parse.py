@@ -25,13 +25,15 @@ __all__ = ["DeviceFit", "Fit", "parse"]
 _PID = re.compile(r"^\[\d+\] ?")
 _TS = re.compile(r"^\d+\.\d+\.\d+\.\d+ [A-Z] ")
 # The table rows carry the "common_memory_breakdown_print: " prefix, so the
-# match is a search, not anchored at the line start.
+# match is a search, not anchored at the line start. The printer left-pads
+# every number column to its widest cell, so any token boundary is a run of
+# spaces, not a single one.
 _DEVICE = re.compile(
-    r"\|\s+- (.+?)\s*\|\s*(-?\d+) = (-?\d+) \+ \((-?\d+) = (-?\d+) \+\s+(-?\d+)"
-    r" \+\s+(-?\d+)\) \+\s+(-?\d+)\s*\|$")
+    r"\|\s+- (.+?)\s*\|\s*(-?\d+)\s*=\s*(-?\d+)\s*\+\s*\(\s*(-?\d+)\s*=\s*(-?\d+)"
+    r"\s*\+\s*(-?\d+)\s*\+\s*(-?\d+)\s*\)\s*\+\s*(-?\d+)\s*\|$")
 # The Host row's first number is the total, not a term.
 _HOST = re.compile(
-    r"\|\s+- Host\s*\|\s*(-?\d+) =\s+(-?\d+)\s*\+\s+(-?\d+)\s*\+\s+(-?\d+)\s*\|$")
+    r"\|\s+- Host\s*\|\s*(-?\d+)\s*=\s*(-?\d+)\s*\+\s+(-?\d+)\s*\+\s+(-?\d+)\s*\|$")
 _PROJECTED = re.compile(
     r"projected to use (\d+) MiB of device memory vs\. (\d+) MiB of free device memory")
 _ABORT = re.compile(r"failed to fit params to free device memory: (.+)$")

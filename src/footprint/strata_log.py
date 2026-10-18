@@ -30,14 +30,17 @@ __all__ = ["Sizing", "sizing"]
 _BLOCK = 64 * 1024
 
 _MARKER = re.compile(rb"\[strata\] (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) engine started:")
-# A marker can only straddle a block boundary within its own length.
-_TAIL = len(_MARKER.pattern)
+# The marker is fixed length (all digits); a marker can only straddle a block
+# boundary within its own length, so the carried head must be at least this.
+_MARKER_LEN = len(b"[strata] 0000-00-00 00:00:00 engine started:")
 
 _AUTO = re.compile(
     r"expert cache auto: ([\d.]+) GiB free, (\d+) MiB reserved"
     r" \(\+(\d+) MiB for the draft head[^)]*\) -> (\d+) slots")
 _SLOTS = re.compile(r"expert cache (\d+) slots, ([\d.]+) GiB of VRAM")
-_FREE = re.compile(r"(\d+) MiB of VRAM free with everything loaded")
+# Only the primary card's forms: a layer split prints "strata serve: CUDA<n>: N
+# MiB of VRAM free ...", which must not overwrite the primary's figure.
+_FREE = re.compile(r"strata serve: (?:WARNING: )?(\d+) MiB of VRAM free with everything loaded")
 _LOW = re.compile(r"add --vram-reserve-mib (\d+)")
 _ADAPTED = re.compile(r"a (\d+) MiB reserve instead -> (\d+) slots")
 _LOWERED = re.compile(r"lowered to (\d+) MiB")
@@ -66,7 +69,15 @@ def _last_marker(path: Path) -> tuple[str, int] | None:
     The last start marker's timestamp and the offset just past its line.
 
     Reads the file backwards in ``_BLOCK``-sized chunks; the first marker
-    found that way is the last one in the file.
+    found that way is the last one in the file. Blocks are stitched as
+    ``this_block + head`` where ``head`` is the first ``_MARKER_LEN`` bytes of
+    the block read in the previous (later) iteration, so index ``j`` of the
+    buffer is file offset ``pos + j`` and a marker straddling a block boundary
+    is found. Only matches that START inside ``this_block`` count: a match
+    lying wholly in the carried bytes was already examined in the later
+    block. A marker starts a line, so the match must too; at a block's index
+    0 the preceding byte is the last byte of the next-earlier block, which is
+    read on demand.
     """
     try:
         with open(path, "rb") as f:
@@ -74,25 +85,30 @@ def _last_marker(path: Path) -> tuple[str, int] | None:
             if size == 0:
                 return None
             pos = size
-            tail = b""
+            head = b""
             while pos > 0:
                 read = min(_BLOCK, pos)
                 pos -= read
                 f.seek(pos)
-                # The tail is only adjacent to this block when it is not the
-                # file's first one; prepending it there would put the last
-                # block's bytes "before" a marker at offset 0.
-                buf = (tail if pos > 0 else b"") + f.read(read)
+                block = f.read(read)
+                buf = block + head
                 best = None
                 for m in _MARKER.finditer(buf):
-                    # A marker starts a line; the match must too.
-                    if m.start() == 0 or buf[m.start() - 1] == 0x0A:
-                        best = m
+                    if m.start() >= len(block):
+                        continue
+                    if m.start() == 0:
+                        if pos > 0:
+                            f.seek(pos - 1)
+                            if f.read(1) != b"\n":
+                                continue
+                    elif buf[m.start() - 1] != 0x0A:
+                        continue
+                    best = m
                 if best is not None:
                     nl = buf.find(b"\n", best.end())
                     line_end = pos + (nl + 1 if nl != -1 else len(buf))
                     return best.group(1).decode("ascii"), line_end
-                tail = buf[-_TAIL:]
+                head = buf[:_MARKER_LEN]
             return None
     except OSError:
         return None
