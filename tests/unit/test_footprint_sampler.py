@@ -755,7 +755,9 @@ def test_on_sample_gets_each_model_point_once_with_its_bytes(make, clock):
     assert len(calls) == 2
     for model, point in calls:
         m = report["models"][model]
-        assert set(point) == {"t", "vram_bytes", "anon_bytes", "mapped_bytes"}
+        # P3-6 review 1: the point carries its replica count
+        assert set(point) == {"t", "vram_bytes", "anon_bytes", "mapped_bytes", "replicas"}
+        assert point["replicas"] == 1
         assert point["t"] == clock.now
         assert point["vram_bytes"] == m["vram_bytes"]["last"]
         assert point["anon_bytes"] == m["anon_bytes"]["last"]
@@ -804,6 +806,25 @@ def test_forget_drops_the_named_models_windows_only(make, clock):
     clock.advance(5)
     s.sample(snapshot(BOTH))
     assert s.report()["models"]["dense"]["samples"] == 1
+
+
+def test_a_sample_stamped_at_the_cutoff_gets_no_point_or_hook(make, clock):
+    """P3-6 review 1: a sample read before the swap reaches the hook after it.
+    A model whose stamp is at or before ``forget``'s cutoff gets no point and
+    no hook call; the other model's point and hook happen"""
+    calls = []
+    s = make(on_sample=lambda model, point: calls.append((model, point)))
+    s.sample(snapshot(BOTH))
+    s.forget(["dense"])
+    s.sample(snapshot(BOTH))  # the clock did not move: the stamp is the cutoff
+    report = s.report()
+    assert "dense" not in report["models"]
+    assert report["models"]["moe"]["samples"] == 2
+    models = [model for model, _ in calls]
+    assert models.count("dense") == 1
+    assert models.count("moe") == 2
+    assert calls[-1][0] == "moe"
+    assert calls[-1][1]["t"] == clock.now
 
 
 def test_the_published_sampler_global_declares_a_type_that_resolves():

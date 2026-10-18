@@ -124,6 +124,13 @@ async def main():
             if time.monotonic() - last_sample >= footprint_sampler.INTERVAL_S:
                 last_sample = time.monotonic()
                 # A sampler bug must not end the loop the GPU charts depend on.
+                # the hook joins the engine-reported expert cache, so it is at
+                # most one sample old; a failed read keeps the last one and
+                # does not cost the sample
+                try:
+                    await router.refresh_engine_reported()
+                except Exception as exc:
+                    print(f"[footprint] engine-reported read failed: {exc!r}", flush=True)
                 try:
                     snapshot = router.inspect()
                     await asyncio.to_thread(footprint.sample, snapshot)

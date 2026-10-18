@@ -254,6 +254,8 @@ class Scheduler:
         record_load (RecordLoadSink | None) : receives one dict per load the scheduler performs
         model_cache_bytes (CacheBytesProvider | None) : model -> (resident, total) page-cache bytes of its files
         clock (Callable[[], float]) : the wall clock every timestamp and wait is read from (tests advance a fake one)
+        on_swap (Callable[[frozenset[str]], None] | None) : called with the swapped models' set at the config
+            swap itself (after the kills, under the lease), forward and rollback alike
     """
 
     def __init__(self, config: LoadedConfig, placement: Placement, *,
@@ -261,7 +263,8 @@ class Scheduler:
                  record_history: HistorySink | None = None,
                  record_load: RecordLoadSink | None = None,
                  model_cache_bytes: CacheBytesProvider | None = None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 on_swap: Callable[[frozenset[str]], None] | None = None) -> None:
         self.config = config
         self.settings = config.router
         self.placement = placement
@@ -275,6 +278,7 @@ class Scheduler:
         self._record_load = record_load
         self._cache_bytes_of = model_cache_bytes
         self._clock = clock
+        self._on_swap = on_swap
         self._queue: list[Pending] = []
         self._wake = asyncio.Event()
         self._request_lock = asyncio.Lock()
@@ -1143,6 +1147,11 @@ class Scheduler:
             self.settings = config.router
             self.placement = placement
             self.state.placement = placement
+            if self._on_swap is not None:
+                try:
+                    self._on_swap(models)
+                except Exception as exc: # the swap stands; a hook failure only loses the hook's state
+                    print(f"[ROUTER] reload: on_swap failed: {exc!r}", flush=True)
             # A [router] edit (MAX_MODELS_PER_GPU) can make two granted leases conflict: the later goes.
             self._revoke_conflicting_grants()
         finally:
