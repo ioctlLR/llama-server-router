@@ -73,11 +73,28 @@ def _per_replica(measured: dict[str, Any], tier: str) -> dict[str, Any]:
     """
     A measured tier as /status and /metrics set it beside the one-replica projection
 
-    VRAM is the window's per-replica summary (each point's sum over its
-    replicas, divided by their count), so measured / projected is the
-    correction; host and mapped are the sums as measured.
+    Every tier is the window's per-replica summary (each point's sum over its
+    replicas, divided by their count), the projection's unit: for VRAM,
+    measured / projected is the correction; for host, one replica's own anon
+    memory; for mapped, one replica's view of the weights' page cache (the sum
+    would count a file the replicas share once per replica).
     """
-    return measured["vram_per_replica"] if tier == "vram" else measured[tier]
+    return measured[f"{tier}_per_replica"]
+
+
+def _footprint_cards(report: dict[str, Any] | None) -> dict[str, Any]:
+    """
+    The per-card part of the footprint, in MiB, from the sampler's report()
+
+    {"unattributed": {pdev: {last, p95, max}}, "device": {pdev: {used_mib,
+    total_mib}}}: GET /router/footprint's top level and GET /status's
+    "footprint". Both empty with no sampler attached.
+    """
+    unattributed = {pdev: {k: (v / MiB if v is not None else None) for k, v in pts.items()}
+                    for pdev, pts in (report["unattributed"].items() if report else [])}
+    device = {pdev: {"used_mib": dev["used_bytes"] / MiB, "total_mib": dev["total_bytes"] / MiB}
+              for pdev, dev in (report["device"].items() if report else [])}
+    return {"unattributed": unattributed, "device": device}
 
 class LLMRouter:
     """
@@ -823,6 +840,10 @@ class LLMRouter:
                             "vram": {k: (v / MiB if v is not None else None) for k, v in row["vram_bytes"].items()},
                             "vram_per_replica": {k: (v / MiB if v is not None else None)
                                                  for k, v in row["vram_per_replica_bytes"].items()},
+                            "host_per_replica": {k: (v / MiB if v is not None else None)
+                                                 for k, v in row["anon_per_replica_bytes"].items()},
+                            "mapped_per_replica": {k: (v / MiB if v is not None else None)
+                                                   for k, v in row["mapped_per_replica_bytes"].items()},
                             "host": {k: (v / MiB if v is not None else None) for k, v in row["anon_bytes"].items()},
                             "mapped": {k: (v / MiB if v is not None else None) for k, v in row["mapped_bytes"].items()}}
             rows[mid] = {"projected": projected, "projected_error": projected_error,
@@ -847,12 +868,7 @@ class LLMRouter:
                            "measured": row["measured"],
                            "correction": row["correction"],
                            "engine_reported": engine_reported.get(mid) or None}
-        unattributed = {pdev: {k: (v / MiB if v is not None else None) for k, v in pts.items()}
-                        for pdev, pts in (report["unattributed"].items() if report else [])}
-        device = {pdev: {"used_mib": dev["used_bytes"] / MiB, "total_mib": dev["total_bytes"] / MiB}
-                  for pdev, dev in (report["device"].items() if report else [])}
-        return {"window_s": footprint_sampler.WINDOW_S, "models": models,
-                "unattributed": unattributed, "device": device}
+        return {"window_s": footprint_sampler.WINDOW_S, "models": models, **_footprint_cards(report)}
 
     async def status_report(self, stats: bool = True) -> dict[str, Any]:
         """
@@ -865,7 +881,10 @@ class LLMRouter:
         history cannot be read); the request
         queue's depth and the lease queue; each ready replica's live stats.
         The footprint block's measured_vram_p95_mib is per replica, like
-        projected_vram_mib and the correction.
+        projected_vram_mib and the correction. The top-level footprint is the
+        per-card unattributed and device MiB, /router/footprint's shape; like
+        the model blocks it reads the sampler's window only, so it is there
+        with stats=False too.
         Read-only: nothing here waits for a lock, grants a lease or loads.
         stats=False (GET /status?stats=0, what /chat polls) leaves the replicas
         out, so a view of the models' states asks no replica anything.
@@ -874,8 +893,8 @@ class LLMRouter:
         queued = self.scheduler.queued_by_model()
         rates = await self.recent_rates()
         config = self.config
-        fp_rows = await asyncio.to_thread(self._footprint_rows, config, self._footprint_window(),
-                                          self._engine_reported)
+        window = self._footprint_window()
+        fp_rows = await asyncio.to_thread(self._footprint_rows, config, window, self._engine_reported)
         models: dict[str, Any] = {}
         for mid, cfg in config.models.items():
             snap = snapshot["models"].get(mid, {})
@@ -905,6 +924,8 @@ class LLMRouter:
             "queue": {"depth": sum(queued.values())},
             "models": models,
             "lease_queue": snapshot["lease_queue"],
+            # the cards, as /router/footprint's top level has them: the sampler's window only, no replica asked
+            "footprint": _footprint_cards(window),
             "replicas": await self.replica_stats() if stats else None,
             "time": round(time.time(), 3),
         }
@@ -987,8 +1008,8 @@ class LLMRouter:
                 for tier in ("vram", "host", "mapped"):
                     for stat in ("last", "p95", "max"):
                         add("llama_router_footprint_measured_mib", "gauge",
-                            "The sampler's measured footprint of the model, in MiB, per tier and stat "
-                            "(VRAM per replica, like the projection).",
+                            "The sampler's measured footprint of the model, in MiB, per tier and stat, "
+                            "per replica, like the projection.",
                             _per_replica(fp["measured"], tier)[stat], model=mid, tier=tier, stat=stat)
             if fp["correction"] is not None:
                 add("llama_router_footprint_correction", "gauge",

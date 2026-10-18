@@ -288,6 +288,8 @@ class FootprintSampler:
                     "samples": len(rec.points),
                     "vram_bytes": _summary([p[1] for p in rec.points]),
                     "vram_per_replica_bytes": _summary([p[1] / p[4] for p in rec.points]),
+                    "anon_per_replica_bytes": _summary([p[2] / p[4] for p in rec.points]),
+                    "mapped_per_replica_bytes": _summary([p[3] / p[4] for p in rec.points]),
                     "anon_bytes": _summary([p[2] for p in rec.points]),
                     "mapped_bytes": _summary([p[3] for p in rec.points]),
                     "minflt_per_s": _summary([r for _, r in rec.minflt]),
