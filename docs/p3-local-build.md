@@ -8,13 +8,18 @@ them, and the rules every build session carries.
 - P3.5-1 and P3.5-2, the recorders;
 - P3-0, the fdinfo gate, passed on all three engines;
 - P3-1, P3-2 and P3-3;
-- P3-4, the estimator, merged 2026-10-16;
-- P3-5, the engine-reported terms and log parsers, merged 2026-10-18 (not
-  deployed; nothing calls them until P3-6).
+- P3-4, the estimator, merged 2026-10-16.
 
-Open: P3-6 to P3-8. Their cards below were rewritten on 2026-10-18 against the
-code as it is after P2.5 to P2.8. The cards for the finished work are kept as
-the specs they were built from.
+Built, merged 2026-10-18, not deployed:
+- P3-5, the engine-reported terms and log parsers;
+- P3-6, the footprint served (`GET /router/footprint`, `/status`, `/metrics`);
+- P3-7, `scripts/fit-diff.py`;
+- P3-8, the dashboard's footprint and the docs.
+
+Open: the deploy, P3-7's hardware run (fresh fits for the deployed files) and
+the exit checks (see "After the build"). The cards below were rewritten on
+2026-10-18 against the code as it is after P2.5 to P2.8. The cards for the
+finished work are kept as the specs they were built from.
 
 ## How the cards are built (from 2026-10-16)
 
@@ -102,7 +107,7 @@ Recorders first, so every later swap and load is data.
 | 8 | P3-5 engine-reported terms + log parsers | done, merged 2026-10-18; tests and implementation by the 27B, one review round (4 defects fixed) |
 | 9 | P3-6 footprint in `/status`, `/metrics` and `GET /router/footprint` | done, merged 2026-10-18 (`025b009`): shape by Opus, tests and implementation by the 27B, four review rounds (8 defects; the last fixes by the Opus driver); `/status` also carries the top-level `footprint` (`unattributed`, `device`) P3-8 needs |
 | 10 | P3-7 fit-oracle diff | script merged 2026-10-18 (`446e760`): tests and implementation by the 27B, four review rounds (12 defects; rounds 2-3 fixed by the Sonnet driver); its **run** is a hardware step still to do (fresh fits for the deployed files, `--save-dir`) |
-| 11 | P3-8 dashboard + docs | open |
+| 11 | P3-8 dashboard + docs | done: the dashboard by the 27B (one job), the docs by the Opus driver; merged by the parent |
 | — | **deploy**, then the exit checks (see "After the build") | |
 
 P3-5 to P3-8 land after P2.8-3, so P3-6's routes are `client` scope and the

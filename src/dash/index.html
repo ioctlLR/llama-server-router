@@ -97,8 +97,8 @@
           </div>
           <div class="model-list">
             <!-- Line 1 name and load button; line 2 where it runs (GPU, engine, port) and its
-                 queue; line 3 its rolling rates and live slots, every row and every state, so
-                 a load never changes a row's height; the details button opens its replicas. -->
+                 queue; line 3 its rolling rates and live slots, line 4 its VRAM footprint (projected, p95, correction),
+                 every row and every state, so a load never changes a row's height; the details button opens its replicas. -->
             <div v-for="m in rows" :key="m.id" class="model-row"
               :style="{ borderLeftColor: stripColor(m) }">
               <div class="model-line">
@@ -143,6 +143,12 @@
                   @click="openPop(m, $event)" :title="m.replicas ? 'Replica details' : 'Not loaded'">
                   <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
                 </button>
+              </div>
+              <div class="model-line model-stats mono" :class="{ dim: m.footprint.history }"
+                :title="'VRAM per replica. Projected sums the known terms only (an unloaded Strata model leaves out its expert cache, compute and MTP until it loads). p95 is the sampler\'s 2 hour window and the correction an EWMA of measured over projected; both outlive an unload' + (m.footprint.history ? ', so they are history here (the last window)' : '') + '.'">
+                <span class="st"><span class="st-k">vram</span><span class="st-v">{{ m.footprint.projected }}</span><span class="st-k">proj</span></span>
+                <span class="st"><span class="st-v">{{ m.footprint.p95 }}</span><span class="st-k">p95</span></span>
+                <span class="st"><span class="st-v">{{ m.footprint.correction }}</span><span class="st-k">corr</span></span>
               </div>
               <div v-if="m.plainTags.length" class="model-line wrap">
                 <span v-for="(t, i) in m.plainTags" :key="i" class="model-tag" :style="tagStyle(t)">{{ t.text }}</span>

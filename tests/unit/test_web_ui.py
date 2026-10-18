@@ -83,6 +83,47 @@ def test_borrowed_files_keep_strata_notice() -> None:
     assert "Permission is hereby granted, free of charge" in notice and "fb58e0db" in notice
 
 
+def test_dash_reads_the_footprint_fields() -> None:
+    """The popover's footprint block reads the /status fields; renderReplicas puts it in both branches"""
+    fp = (SRC / "dash" / "assets" / "js" / "footprint.js").read_text()
+    for field in ("projected_vram_mib", "measured_vram_p95_mib", "correction", "unattributed", "used_mib", "total_mib"):
+        assert field in fp, f"footprint.js does not read {field}"
+    assert "footprintBlock" in (SRC / "dash" / "assets" / "js" / "replicas.js").read_text()
+
+
+def test_dash_model_rows_show_the_footprint() -> None:
+    """P3-8's card: the model rows show the footprint too, not only the popover
+
+    The popover opens only for a model with replicas (index.html's details
+    button is disabled on `!m.replicas`), so without the footprint on the row
+    an unloaded model's projection, and its measured p95 and correction as
+    history, are never shown (P3-8 review 1)."""
+    app = (SRC / "dash" / "assets" / "js" / "app.js").read_text()
+    rows = app[app.index("const rows = computed("):]
+    rows = rows[:rows.index("\n    });\n")]
+    html = (SRC / "dash" / "index.html").read_text()
+    rows_html = html[html.index('class="model-row'):html.index("rp-pop-backdrop")]
+    assert "footprint" in rows or "footprint" in rows_html.lower(), \
+        "the /dash model rows read no footprint from /status"
+
+
+def test_dash_footprint_line_keeps_its_width_when_unloaded() -> None:
+    """An unloaded row's footprint line is no wider than a loaded one's (P3-8 review 2)
+
+    The model column is 268 px wide. Rendered over the fake, the unloaded
+    line's ' (last window)' suffix overflows it by 10 px with dashes and by
+    58 px with 18.4 GiB / 19.7 GiB / x1.07, so the correction is clipped at
+    the card edge. The dim class and the title already mark the history; the
+    line's text must not grow with it."""
+    html = (SRC / "dash" / "index.html").read_text()
+    start = html.index("m.footprint.history")
+    line = html[html.rindex("<div", 0, start):html.index("</div>", start)]
+    texts = re.findall(r"\{\{(.*?)\}\}", line, re.S)
+    assert texts, "no footprint line found in index.html"
+    for expr in texts:
+        assert "history" not in expr, f"the footprint line's text changes when unloaded: {{{{{expr.strip()}}}}}"
+
+
 def _history(messages: list[dict], pending: int | None = None) -> list[dict]:
     """Runs history.js's apiMessages under node (pending: the index of the answer being asked for now)"""
     script = ("const h = require(process.argv[1]); const d = JSON.parse(process.argv[2]);"

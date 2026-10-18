@@ -11,6 +11,8 @@
 // Not carried over: the hardware cards (the GPU chart above covers them), the MCP panel and settings.
 // Plain DOM in an element Vue renders no children into, so Vue never touches what this draws.
 
+import { footprintBlock } from './footprint.js';
+
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
 const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000 ? 0 : 1)}k` : fmt(n));
@@ -150,10 +152,10 @@ export function renderReplicas(box, status, model) {
   const row = (status.models || {})[model];
   const reps = (status.replicas || []).filter((r) => r.model === model);
   if (!reps.length) {
-    box.innerHTML = `<div class="empty">${row && row.state === "loading" ? "Loading…" : "Not loaded"}</div>`;
+    box.innerHTML = footprintBlock(status, model) + `<div class="empty">${row && row.state === "loading" ? "Loading…" : "Not loaded"}</div>`;
     return;
   }
-  box.innerHTML = reps.map((r) => {
+  box.innerHTML = footprintBlock(status, model) + reps.map((r) => {
     try { return card(r, row); }   // one replica's odd reply must not blank the rest
     catch (e) { return `<div class="rp-card"><div class="rp-error">${esc(r.model)}: cannot show its stats (${esc(e.message || e)})</div></div>`; }
   }).join("");
