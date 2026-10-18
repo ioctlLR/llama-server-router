@@ -215,7 +215,8 @@ def test_none_mib_counts_zero_and_is_est_only(tmp_path: Path) -> None:
     assert vram_compute.est_mib == 0.0 and vram_compute.delta_mib == -1010.0
     text = fit_diff.render([md])
     assert "est-only vram compute n/a" in text.splitlines()
-    assert "est-only mapped dense_weights 100" in text.splitlines()
+    # (review 2: the mapped term is counted in the Host row, so it is no longer est-only;
+    # test_a_mapped_term_counted_in_the_host_row_is_not_est_only pins that)
 
 
 def test_no_oracle_fit_has_no_rows_and_no_error(tmp_path: Path) -> None:
@@ -484,3 +485,38 @@ def test_a_run_that_printed_no_table_is_an_error(tmp_path: Path) -> None:
     text = fit_diff.render([md])
     assert "no oracle: None" not in text
     assert "invalid argument: -cram" in text
+
+
+# ---------------------------------------------------------------------------
+# P3-7 review 2 (docs/reviews/p3-7-review-2.md)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key, negations", [
+    ("kv-offload", ("-nkvo", "--no-kv-offload")),
+    ("kvo", ("-nkvo", "--no-kv-offload")),
+    ("op-offload", ("--no-op-offload",)),
+])
+def test_a_false_flag_with_a_negation_renders_the_negation(tmp_path: Path, key: str,
+                                                           negations: tuple[str, ...]) -> None:
+    """preset.cpp's to_args: a falsey flag becomes its negation when it has one (only a flag without one is
+    left out). `kv-offload = false` puts the replica's KV on the host; a fit without -nkvo projects it on the card."""
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m", **{key: False})})
+    argv, skipped = fit_diff.fit_argv("m", config)
+    assert any(a in negations for a in argv)
+    assert skipped == []
+
+
+def test_a_mapped_term_counted_in_the_host_row_is_not_est_only(tmp_path: Path) -> None:
+    """est-only means the oracle has no row for the term; a mapped weights term is now in the Host row's sum,
+    so listing it again as est-only says the oracle cannot see what it was just compared against."""
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m")})
+    terms = [
+        term("dense_weights", "vram", 10827.0), term("dense_weights", "mapped", 388.0),
+        term("kv_full", "vram", 13734.0), term("compute", "vram", 1010.0), term("compute", "host", 301.0),
+    ]
+    md = fit_diff.diff_model("m", config, placement_for(config), lambda a, e: FIT_TEXT,
+                             estimate_fn=lambda mid, cfg: hand_estimate(mid, terms))
+    host_weights = [r for r in md.rows if (r.tier, r.term) == ("host", "weights")][0]
+    assert host_weights.est_mib == 388.0
+    assert not any(ln.startswith("est-only mapped dense_weights") for ln in fit_diff.render([md]).splitlines())
