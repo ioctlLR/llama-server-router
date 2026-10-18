@@ -1044,8 +1044,10 @@ working; soak passes with a key.
 
 *P2.8-3 status (2026-10-18): built on `p2-8-3-api-keys` (cut from
 `amd-monitoring-param-tags` at `8bf735b`), reviewed (`/code-review high`, the
-fixes below), the default suite green (656), not merged, not deployed. The
-setup and the commands are in `docs/keys-proxy-cheatsheet.md`.*
+fixes below), the default suite green (656). **Merged into
+`amd-monitoring-param-tags` 2026-10-18 (`4a918ed`), the suite green on the
+merged tree; not deployed.** The setup and the commands are in
+`docs/keys-proxy-cheatsheet.md`.*
 
 - `src/auth.py` (the middleware, the header parsing), `config.load_api_keys`
   and `LoadedConfig.api_keys`, `api.ROUTE_AUTH` and `route_auth`. No keys file
