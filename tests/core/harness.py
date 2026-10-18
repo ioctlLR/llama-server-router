@@ -22,6 +22,9 @@ import httpx
 
 from core import tomlw
 
+# The router's API key (P2.8-3), for a router started with a keys file; the GPU tier's own router has none
+ROUTER_HEADERS = {"Authorization": f"Bearer {os.environ['ROUTER_API_KEY']}"} if os.environ.get("ROUTER_API_KEY") else {}
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = REPO_ROOT / "tests" / "configs.toml"
 
@@ -229,12 +232,13 @@ class RouterProcess:
             RuntimeError: If the router exits early or never becomes reachable.
         """
         deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
-        with httpx.Client() as client:
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
             while time.monotonic() < deadline:
                 if self._proc is not None and self._proc.poll() is not None:
                     raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
                 try:
-                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code == 200:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
                         return
                 except httpx.HTTPError:
                     pass
@@ -425,7 +429,7 @@ async def stream_chat(
     record = StreamRecord(index=index, model=model, prompt=prompt)
     record.t_send = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, headers=ROUTER_HEADERS) as client:
             async with client.stream(
                 "POST", f"{base_url}/v1/chat/completions", json=body
             ) as resp:
@@ -455,7 +459,7 @@ async def router_state(base_url: str) -> dict[str, Any]:
     Returns:
         The parsed /router body.
     """
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, headers=ROUTER_HEADERS) as client:
         resp = await client.get(f"{base_url}/router")
         resp.raise_for_status()
         return resp.json()
@@ -473,7 +477,7 @@ async def load_model(base_url: str, model: str, timeout: float) -> None:
     Raises:
         RuntimeError: If the router reports the load failed.
     """
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, headers=ROUTER_HEADERS) as client:
         resp = await client.post(f"{base_url}/models/load", json={"model": model})
     if resp.status_code != 200 or not resp.json().get("success"):
         raise RuntimeError(f"loading {model} failed: HTTP {resp.status_code} {resp.text[:400]}")
@@ -488,7 +492,7 @@ async def unload_model(base_url: str, model: str, timeout: float) -> None:
         model: The model id to evict.
         timeout: Seconds allowed for the unload.
     """
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, headers=ROUTER_HEADERS) as client:
         await client.post(f"{base_url}/models/unload", json={"model": model})
 
 
@@ -571,7 +575,7 @@ async def slot_count(base_url: str, port: int, model: str) -> int | None:
     Returns:
         The slot count, or None when the replica does not report them.
     """
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    async with httpx.AsyncClient(timeout=5.0, headers=ROUTER_HEADERS) as client:
         slots = await slots_snapshot(client, base_url, port, model)
     return len(slots) if slots is not None else None
 
@@ -601,7 +605,7 @@ class SlotMonitor:
         """Polls the replica until the block it guards exits."""
         if self.port is None:
             return
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(headers=ROUTER_HEADERS) as client:
             while True:
                 slots = await slots_snapshot(client, self.base_url, self.port, self.model)
                 if slots is not None:

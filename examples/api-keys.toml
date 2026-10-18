@@ -1,0 +1,18 @@
+# The router's API keys (P2.8-3): one table per client, by name. The name is what
+# history rows, load rows and leases record. Only the key's SHA-256 is stored, so
+# reading this file yields no usable key; scripts/router-key.py add <name>
+# --scope client|admin prints a new key once and appends its entry. The router
+# refuses the file unless it is mode 0600 (this example, as checked in, is not).
+#
+# client: the engine endpoints, model discovery, every read, the lease API.
+# admin: also /router/reload, start/stop/restart, reset_history, /models/load
+# and /models/unload. The reverse proxy in front of the web UIs holds an admin
+# key and adds it to everything it forwards.
+
+[keys."external-subagents"]
+scope = "client"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[keys."proxy-ui"]
+scope = "admin"
+sha256 = "1111111111111111111111111111111111111111111111111111111111111111"

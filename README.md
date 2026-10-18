@@ -227,7 +227,49 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | `ROUTER_HOST`        | `0.0.0.0` (`run.sh`: `127.0.0.1`)    | API bind address                                 |
 | `HISTORY_DB_PATH`    | `/webui/monitor/history.db`          | SQLite request history                           |
 
-The router binds `0.0.0.0` unless told otherwise and has no auth of its own: put a reverse proxy in front of it or scope your firewall before exposing it. Its replicas are reachable only through it: each listens on `127.0.0.1` and wants a key the router draws at every start and keeps in memory (handed over as `LLAMA_API_KEY` / `STRATA_API_KEY` in the replica's environment, so it never shows in `ps`; llama-server's workers inherit it). The router sends it on its own calls (the stats behind `/status` and `/metrics` included); anything else on the host gets a 401 from a replica, except `/health`. `scripts/soak-exercise.py`'s `key` step checks this on the real binaries.
+The router binds `0.0.0.0` unless told otherwise. Without a keys file (below) it has no auth of its own: put a reverse proxy in front of it or scope your firewall before exposing it. Its replicas are reachable only through it: each listens on `127.0.0.1` and wants a key the router draws at every start and keeps in memory (handed over as `LLAMA_API_KEY` / `STRATA_API_KEY` in the replica's environment, so it never shows in `ps`; llama-server's workers inherit it). The router sends it on its own calls (the stats behind `/status` and `/metrics` included); anything else on the host gets a 401 from a replica, except `/health`. `scripts/soak-exercise.py`'s `key` step checks this on the real binaries.
+
+### API keys
+
+`[router] api_keys_file` (relative to `router.toml`) turns on the router's own keys. Without it every route is open, as before. The file holds one table per client, by name, with a scope and the key's SHA-256, never the key itself, so an agent that can read the file (any process running as your user can) learns nothing it can present:
+
+```toml
+[keys."esa"]
+scope = "client"
+sha256 = "99ac02992dc339140df8981627701c6a6671469d9738d54f3013542935744ec8"
+```
+
+`scripts/router-key.py add <name> --scope client|admin` creates a key, prints it once and appends its hash; `remove <name>` and `list` do the rest. The file must be mode 0600 (the router refuses one readable by group or other). It is re-read on every reload (`POST /router/reload`, or SIGHUP without a terminal), so a key is added or revoked without a restart; a file that fails to load is a 400 and the keys in force stay.
+
+A request presents its key as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. A missing or unknown key is a 401 (`invalid_api_key`, OpenAI's error shape); a client key on an admin route is a 403 (`insufficient_scope`). The key's name is recorded in each history row (`key_name`), in each load row an explicit load or a lease triggered, and on each lease (`key`, beside the client's own `holder`).
+
+| Scope | Routes |
+| --- | --- |
+| open (no key) | `/health`, `/v1/health`, the web UIs' static pages and assets (`/`, `/dash`, `/chat`, `/translate`, `/webui/*`, `/dash/assets/*`, `/chat/assets/*`) |
+| `client` | the engine endpoints, `/v1/models`, `/props`, `/api/*`, `/status`, `/metrics`, `/router`, `/router/models`, `/router/gpu`, `/router/history`, `/router/loads`, `/router/status_timeline`, the lease API, translate |
+| `admin` | everything `client` can, plus `/router/reload`, `/router/start`, `/router/stop`, `/router/restart`, `/router/reset_history`, `/models/load`, `/models/unload` |
+
+`api.ROUTE_AUTH` is the table; `tests/unit/test_route_auth.py` fails on a route missing from it. A client that wants a model held or loaded takes a lease (with `load`), which a client key may do; only an admin forces anything.
+
+**The web UIs go behind a reverse proxy.** They call the API themselves (`/dash` polls `/status` and has the load/unload, start/stop and reset buttons; `/chat` streams `/v1/chat/completions`), and a browser cannot add a key to those calls. Keep the router on localhost (`run.sh` binds `127.0.0.1`) and let the proxy authenticate the person, then add an admin key to everything it forwards. For example, Caddy with HTTPS for the LAN:
+
+```caddy
+router.lan {
+	tls internal
+	basic_auth {
+		andrew <hash from `caddy hash-password`>
+	}
+	reverse_proxy 127.0.0.1:11434 {
+		header_up Authorization "Bearer {env.ROUTER_UI_KEY}"  # replaces whatever the browser sent
+		flush_interval -1                                     # SSE streams pass through unbuffered
+		transport http {
+			read_timeout 10m                                  # outlasts a lease long-poll and a long generation
+		}
+	}
+}
+```
+
+The proxy can take TCP 443 on the router's own machine: Caddy's packaged service has `CAP_NET_BIND_SERVICE`, and a hand-run binary needs `sudo setcap cap_net_bind_service=+ep $(which caddy)`. `tls internal` issues from Caddy's own CA, which the LAN's browsers must trust once (`caddy trust` prints where its root is); a real domain with a DNS challenge avoids that. `ROUTER_UI_KEY` comes from the Caddy service's environment file. The proxy's config and that file hold an admin key in plaintext, so they must be unreadable by the user the router's agents run as (e.g. `root:caddy`, mode 0640). Proxied traffic and a local agent's both reach the router from `127.0.0.1`, which is why the UI's own calls need a key rather than an exemption.
 
 ### Engine endpoints
 
@@ -301,7 +343,7 @@ A lease keeps a model resident for a client that will come back to it (an agent 
 | Endpoint | Does |
 | --- | --- |
 | `POST /router/leases` | `{model, holder, ttl_s (default 120, 1 to 86400), queue (default false), load (default false)}`. 200 `{lease}` granted, with `model_state` (`ready`, `loading`, or `unloaded` for a lease taken with `load: false` on a model not loaded); 202 `{lease}` queued (`queue: true`), with `position` (1 = next) and `ahead` (the leases it waits for); 409 `model_leased` with `conflicts: [{holder, model, state, age_s, idle_s, inflight, waiters}]`; 404 `model_not_found`; 422 for a bad body |
-| `GET /router/leases` | `{leases: [{id: "redacted", holder, model, state, age_s, idle_s, expires_at}]}`, every lease the router still knows |
+| `GET /router/leases` | `{leases: [{id: "redacted", holder, model, state, age_s, idle_s, expires_at}]}`, every lease the router still knows (with a keys file, also `key`: the name of the key that took it, as on `{lease}`) |
 | `GET /router/leases/{id}?wait=<s>` | `{lease}`; with `wait` (capped at 120 s) a long-poll that returns as soon as the state changes (`queued` → `granted`, or `expired` / `revoked`), else after `wait` with the state unchanged. 404 for an unknown id |
 | `POST /router/leases/{id}/renew` | `{lease, wanted_by: [{holder, model, queued_s}]}`: the queued leases this one holds back, the signal a holder yields on. A lease that already ended is returned as it is, not renewed |
 | `DELETE /router/leases/{id}` | Releases the lease and forgets its id: 200 `{lease}`, then 404 |
@@ -310,7 +352,7 @@ A lease keeps a model resident for a client that will come back to it (an agent 
 
 `GET /router` adds, beside its existing fields, `models`: one entry per model that is loaded or leased, with `inflight` (requests on its replicas), `slots` (the preset's `np`, or a Strata JSON's `parallel`, times `instances`; null when the engine picks the count: `np` unset or -1), `queued` (requests waiting for it), `idle_s` (since its last request; null if none) and `leases: [{holder, state, age_s, idle_s}]`; and `lease_queue: [{holder, model, state, position, queued_s, waiting_for}]`.
 
-Scheduler settings live in `router.toml`'s `[router]` table beside `api_port` (default 8000) and `llm_base_port` (required): `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), `EVICTION_COOLDOWN` (seconds, default 0 = off; declared now, read by budget eviction later), plus the health-check/load/unload timings shown in `examples/router.toml`.
+Scheduler settings live in `router.toml`'s `[router]` table beside `api_port` (default 8000) and `llm_base_port` (required): `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), `api_keys_file` (path, unset = no auth; see API keys), `EVICTION_COOLDOWN` (seconds, default 0 = off: how long a model reloaded after an eviction cannot be evicted again while requests are queued for it; declared now, read by budget eviction later), plus the health-check/load/unload timings shown in `examples/router.toml`.
 
 ## Design docs
 
@@ -318,6 +360,6 @@ Scheduler settings live in `router.toml`'s `[router]` table beside `api_port` (d
 | --- | --- | --- |
 | `docs/ollama-compat.md` | Ollama discovery endpoints (phase 1) and the native chat translation (phase 2) | phase 1 implemented |
 | `docs/scheduler-budgets.md` | replacing the `MAX_MODELS_PER_GPU` count cap with VRAM/RAM budgets: memory tiers, how each engine claims VRAM, load ordering, reload cost, eviction policy | design agreed |
-| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0-P2, P2.5, P2.6, P2.7 done; P3-4 next |
+| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0 to P2.8-3 and P3-0 to P3-4 done; P3-5 next |
 | `specs/openai-models.yaml` | the vendored OpenAI models API schema; `src/openai_spec.py` mirrors it and `tests/unit/test_openai_spec.py` fails on drift | active |
 

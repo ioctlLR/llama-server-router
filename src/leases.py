@@ -88,6 +88,7 @@ class Lease:
     blocked_by: frozenset[str] = frozenset()
     active: int = 0
     load_pending: bool = False
+    key: str | None = None # the name of the router API key that took it (P2.8-3), beside the client's holder
 
     def live(self, now: float) -> bool:
         """Queued or granted, and inside its TTL or with a request of its own in flight (whatever the sweep has marked)."""
@@ -123,10 +124,10 @@ class LeaseTable:
         old, self.changed = self.changed, asyncio.Event()
         old.set()
 
-    def new(self, model: str, holder: str, ttl_s: float, load: bool, now: float) -> Lease:
+    def new(self, model: str, holder: str, ttl_s: float, load: bool, now: float, key: str | None = None) -> Lease:
         self._seq += 1
         lease = Lease(id=secrets.token_urlsafe(24), model=model, holder=holder, ttl_s=ttl_s, load=load,
-                      seq=self._seq, created=now, expires_at=now + ttl_s, last_used=now)
+                      seq=self._seq, created=now, key=key, expires_at=now + ttl_s, last_used=now)
         self.by_id[lease.id] = lease
         return lease
 

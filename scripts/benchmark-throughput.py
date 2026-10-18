@@ -18,6 +18,9 @@ import statistics
 from datetime import datetime, timezone
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+
+# The router's API key (P2.8-3), sent when it has a keys file
+AUTH = {"Authorization": f"Bearer {os.environ['ROUTER_API_KEY']}"} if os.environ.get("ROUTER_API_KEY") else {}
 from concurrent.futures import ThreadPoolExecutor
 
 TG_TOKENS = 1024
@@ -62,7 +65,7 @@ def httpJson(url: str, payload: dict, timeout: int) -> dict:
         urllib.error.URLError: If the request fails at the transport layer
     """
     body = json.dumps(payload).encode() if payload else None
-    req = Request(url, data=body, headers={"Content-Type": "application/json"})
+    req = Request(url, data=body, headers={"Content-Type": "application/json", **AUTH})
     ctx = ssl._create_unverified_context() if url.startswith("https") else None
     with urlopen(req, timeout=timeout, context=ctx) as resp:
         return json.loads(resp.read())

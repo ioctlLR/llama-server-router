@@ -22,6 +22,10 @@ LOAD_POLL_TIMEOUT = 120.0
 START_RETRIES = 3
 GRACEFUL_KILL_TIMEOUT = 5.0
 STRICT_OPENAI_MODELS = false
+# The clients' API keys (P2.8-3), relative to this file: names, scopes (client
+# or admin) and SHA-256 digests, written by scripts/router-key.py, mode 0600.
+# Unset, every route is open. Re-read on every reload. See examples/api-keys.toml.
+# api_keys_file = "api-keys.toml"
 
 # An engine is a llama-server build (type = "llama.cpp") or a Strata install
 # (type = "strata"). A model names its engine; a llama.cpp model's [args] are

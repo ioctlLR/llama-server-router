@@ -72,11 +72,12 @@ class RouterSettings(_Strict):
     GRACEFUL_KILL_TIMEOUT: NonNegativeFloat = 5.0 # seconds to wait after SIGTERM before SIGKILL
     MAX_MODELS_PER_GPU: PositiveInt = 1 # resident-model cap PER GPU (not global)
     EVICTION_POLICY: Literal["lru", "fifo"] = "lru" # "lru" (last request) or "fifo" (load time)
-    EVICTION_COOLDOWN: NonNegativeFloat = 0.0 # seconds a freshly loaded model is protected from eviction (0 disables); read from P4 on
+    EVICTION_COOLDOWN: NonNegativeFloat = 0.0 # seconds a model reloaded after an eviction is not evicted again while requests queue for it (0 disables); read from P4 on
     QUEUE_FORCE_LOAD_TIMEOUT: NonNegativeFloat = 300.0 # seconds a queued request may starve before its model is force-loaded
     QUEUE_HEAD_GRACE: NonNegativeFloat = 0.0 # seconds a blocked head tolerates cache hits jumping it (0 = arrival order is absolute)
     NUM_GPUS: PositiveInt | None = None # override for GPU detection
     STRICT_OPENAI_MODELS: bool = False # public /v1/models rows carry only OpenAI Model fields
+    api_keys_file: str | None = None # the clients' keys (KeysFile), relative to router.toml; unset = no auth
 
     @field_validator("EVICTION_POLICY", mode="before")
     @classmethod
@@ -136,6 +137,94 @@ class RouterFile(_Strict):
     """router.toml: the router settings and the engines, keyed by name."""
     router: RouterSettings
     engines: Annotated[dict[str, Engine], Field(min_length=1)]
+
+
+# ---------------------------------------------------------------------------
+# The API keys file (P2.8-3)
+# ---------------------------------------------------------------------------
+
+KeyScope = Literal["client", "admin"]
+_KEY_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+class ApiKeyEntry(_Strict):
+    """
+    One named client key: its scope and the SHA-256 of the key, never the key
+
+    client: inference, model discovery, every read and the lease API. admin:
+    also the routes that change what runs (reload, start/stop, load/unload,
+    the history reset). Holding only the hash means a reader of the file, an
+    agent running as the same user included, learns nothing it can present.
+    """
+    scope: KeyScope
+    sha256: StrictStr
+
+    @field_validator("sha256")
+    @classmethod
+    def _hex_digest(cls, v: str) -> str:
+        if not _SHA256_HEX.fullmatch(v):
+            raise ValueError("must be the key's SHA-256 as 64 lowercase hex digits (scripts/router-key.py writes it)")
+        return v
+
+
+class KeysFile(_Strict):
+    """The keys file: [keys.<name>] tables, the name being what history rows, load rows and leases record."""
+    keys: dict[str, ApiKeyEntry] = Field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ApiKeys:
+    """The loaded keys, looked up by the presented key's hash (by_hash: sha256 -> (name, scope))."""
+    path: str
+    by_hash: dict[str, tuple[str, KeyScope]]
+
+    def lookup(self, presented: str) -> tuple[str, KeyScope] | None:
+        """The (name, scope) a presented key belongs to, or None."""
+        return self.by_hash.get(hash_api_key(presented))
+
+
+def hash_api_key(key: str) -> str:
+    """The SHA-256 hex digest the keys file stores for key."""
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def keys_path_for(router_path: str, api_keys_file: str) -> str:
+    """api_keys_file resolved against router.toml's directory (an absolute path stays as it is)."""
+    return os.path.join(os.path.dirname(os.path.abspath(router_path)), os.path.expanduser(api_keys_file))
+
+
+def load_api_keys(path: str) -> ApiKeys:
+    """
+    Loads and validates the keys file
+
+    Raises:
+        ConfigError: If the file is unreadable, readable by group or other, malformed, names a key
+            badly, or lists one hash under two names
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except OSError as exc:
+        raise ConfigError(f"{path}: cannot be read: {exc}") from exc
+    if mode & 0o077:
+        raise ConfigError(f"{path}: the keys file is readable or writable by group or other "
+                          f"(mode {mode & 0o777:o}); chmod 600 it")
+    try:
+        kf = KeysFile.model_validate(_read_toml(path))
+    except ValidationError as exc:
+        raise ConfigError(_format_errors(path, exc)) from exc
+    errors: list[str] = []
+    by_hash: dict[str, tuple[str, KeyScope]] = {}
+    for name, entry in kf.keys.items():
+        if not _KEY_NAME.fullmatch(name):
+            errors.append(f"  keys.{name}: a key name may hold only letters, digits, '_', '.' and '-'")
+        elif entry.sha256 in by_hash:
+            errors.append(f"  keys.{name}: the same key as keys.{by_hash[entry.sha256][0]}; give each client its own")
+        else:
+            by_hash[entry.sha256] = (name, entry.scope)
+    if errors:
+        raise ConfigError("\n".join([f"{path}: invalid keys file", *errors]))
+    return ApiKeys(path=path, by_hash=by_hash)
 
 
 # ---------------------------------------------------------------------------
@@ -619,6 +708,7 @@ class LoadedConfig:
     models: dict[str, ModelCfg] # by id, in file-name order
     router_path: str = ""
     models_dir: str = ""
+    api_keys: ApiKeys | None = None # None: no api_keys_file, every route is open
 
     @property
     def warnings(self) -> list[str]:
@@ -863,5 +953,8 @@ def load_config(router_path: str, models_dir: str | None = None) -> LoadedConfig
         raise ConfigError(f"{models_dir}: no models/<id>.toml files")
     # Each engine's vulkan_devices is checked against its models' resolved GPUs in
     # replicas.Placement.from_config, which knows the GPU count.
+    api_keys = None
+    if rf.router.api_keys_file is not None:
+        api_keys = load_api_keys(keys_path_for(router_path, rf.router.api_keys_file))
     return LoadedConfig(router=rf.router, engines=dict(rf.engines), models=models,
-                        router_path=router_path, models_dir=models_dir)
+                        router_path=router_path, models_dir=models_dir, api_keys=api_keys)

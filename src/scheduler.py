@@ -145,6 +145,7 @@ class Envelope(TypedDict):
     # add_request pops is_streaming, and model is set only when known.
     is_streaming: NotRequired[bool]
     model: NotRequired[str]
+    key: NotRequired[str] # the name of the router API key it came with (P2.8-3), recorded in history
 
 
 # Streaming futures resolve with a queue of chunks then a None sentinel, non-streaming with a Response.
@@ -153,7 +154,8 @@ ForwardResult = httpx.Response | StreamQueue
 
 # A client's credentials for the router, never forwarded: the engines take the router's key only.
 CLIENT_AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
-HistorySink = Callable[[str, float, float, int, int, int, float | None, float | None], Awaitable[None]]
+# (model, request_time, response_time, prompt_n, predicted_n, cache_n, prompt_ms, predicted_ms, *, key_name)
+HistorySink = Callable[..., Awaitable[None]]
 RecordLoadSink = Callable[[dict[str, Any]], Awaitable[None]]
 CacheBytesProvider = Callable[[str], tuple[int, int]]
 
@@ -724,19 +726,19 @@ class Scheduler:
             await lease.release()
         raise RuntimeError(f"[LOAD/UNLOAD ERROR] could not settle the GPUs a load of {model_id} must lock")
 
-    async def load_model(self, model_id: str, force: bool = False) -> bool:
+    async def load_model(self, model_id: str, force: bool = False, key: str | None = None) -> bool:
         """
-        Makes model_id resident: evicts per-GPU overflow, spawns its instances
+        Makes model_id resident: evicts per-GPU overflow, spawns its instances; key names the caller's API key in its row
 
         Raises:
             ValueError: If model_id is not configured
             ModelLeased: If the load would evict a leased model and force is not set (force revokes those leases)
             RuntimeError: If no replica could be started
         """
-        return await self._submit(self._load(model_id, "explicit", force=force))
+        return await self._submit(self._load(model_id, "explicit", force=force, key=key))
 
     async def _load(self, model_id: str, trigger: str = "explicit", *, force: bool = False,
-                    still_wanted: Callable[[], bool] | None = None) -> bool:
+                    still_wanted: Callable[[], bool] | None = None, key: str | None = None) -> bool:
         """
         Loads model_id and records it (one loads row) through the record callback
 
@@ -850,7 +852,7 @@ class Scheduler:
             print(f"[LOAD CONFIRMATION] Loaded models: {self.state.loaded_models()}", flush=True)
             recorded = True
             await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
-                                                           "ok", None, evicted_done))
+                                                           "ok", None, evicted_done, key))
             return True
         except asyncio.CancelledError:
             # stop() cancelled this load: the row still lands, before stop() returns — unless the ok
@@ -858,7 +860,7 @@ class Scheduler:
             # settles that write, then the cancel re-raises into this handler).
             if not recorded and model_id in self.config.models:
                 await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
-                                                               "cancelled", None, evicted_done))
+                                                               "cancelled", None, evicted_done, key))
             raise
         except Exception as exc:
             if plan is None and isinstance(exc, (UnknownModel, LeaseEnded)):
@@ -866,7 +868,7 @@ class Scheduler:
             if isinstance(exc, ModelLeased):
                 raise # refused before any eviction or spawn: no load happened, no row
             await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
-                                                           "failed", str(exc), evicted_done))
+                                                           "failed", str(exc), evicted_done, key))
             raise
         finally:
             self.state.end_loading(model_id)
@@ -943,7 +945,7 @@ class Scheduler:
     def _load_event(self, model_id: str, plan: LoadPlan | None, trigger: str,
                     cache: tuple[int, int], started: float,
                     timings: list[tuple[float, float | None, bool]],
-                    outcome: str, error: str | None, evicted: list[str]) -> dict[str, Any]:
+                    outcome: str, error: str | None, evicted: list[str], key: str | None = None) -> dict[str, Any]:
         """
         One loads row: the load's trigger, outcome, timings and starting residency
 
@@ -975,6 +977,7 @@ class Scheduler:
             "total_s": self._clock() - started,
             "cache_resident_bytes": cache[0],
             "cache_total_bytes": cache[1],
+            "key_name": key, # the API key that asked for it: an explicit load's caller, a lease's taker
         }
 
     async def _record_load_event(self, event: dict[str, Any]) -> None:
@@ -1255,7 +1258,7 @@ class Scheduler:
         """
         model_id = lease.model
         try:
-            await self._load(model_id, "lease", still_wanted=lambda: model_id in self._pinned())
+            await self._load(model_id, "lease", still_wanted=lambda: model_id in self._pinned(), key=lease.key)
         except asyncio.CancelledError:
             raise
         except LeaseEnded:
@@ -1289,7 +1292,7 @@ class Scheduler:
         self.sweep_leases()
 
     async def acquire_lease(self, model_id: str, holder: str, ttl_s: float, *,
-                            queue: bool = False, load: bool = False) -> LeaseOutcome:
+                            queue: bool = False, load: bool = False, key: str | None = None) -> LeaseOutcome:
         """
         POST /router/leases: grants a lease on model_id, queues it, or names what is in the way
 
@@ -1320,7 +1323,7 @@ class Scheduler:
                            "inflight": self._model_inflight(m), "waiters": 0}
                           for m in sorted(hit & self._reload_holds - leased)]
             return LeaseOutcome(None, conflicts)
-        lease = self.leases.new(model_id, holder, ttl_s, load, now)
+        lease = self.leases.new(model_id, holder, ttl_s, load, now, key=key)
         print(f"[ROUTER] lease asked: {holder} on {model_id} (ttl {ttl_s:g}s, queue={queue}, load={load})", flush=True)
         self.sweep_leases() # grants it unless something conflicts, else it waits its turn
         return LeaseOutcome(lease)
@@ -1414,6 +1417,8 @@ class Scheduler:
         state = lease.view_state(now)
         view: dict[str, Any] = {"id": lease.id, "model": lease.model, "holder": lease.holder, "state": state.value,
                                 "ttl_s": lease.ttl_s, "expires_at": lease.expires_at}
+        if lease.key is not None:
+            view["key"] = lease.key
         if state is LeaseState.GRANTED:
             view["model_state"] = self.model_state(lease.model)
         elif state is LeaseState.QUEUED:
@@ -1440,7 +1445,8 @@ class Scheduler:
         now = self._clock()
         return [{"id": "redacted", "holder": l.holder, "model": l.model, "state": l.view_state(now).value,
                  "age_s": round(l.age_s(now), 3), "idle_s": round(now - l.last_used, 3),
-                 "expires_at": l.expires_at, **({"reason": l.reason} if l.reason else {}),
+                 "expires_at": l.expires_at, **({"key": l.key} if l.key else {}),
+                 **({"reason": l.reason} if l.reason else {}),
                  **({"revoked_by": l.revoked_by.value} if l.revoked_by else {})}
                 for l in sorted(self.leases.by_id.values(), key=lambda l: l.seq)]
 
@@ -1726,7 +1732,8 @@ class Scheduler:
         try:
             n = _token_counts(data)
             if n.prompt_n or n.predicted_n or n.cache_n:
-                await self._record_history(entry.model or "unknown", entry.request_time, self._clock(), *n)
+                await self._record_history(entry.model or "unknown", entry.request_time, self._clock(), *n,
+                                           key_name=entry.request.get("key"))
         except Exception:
             pass
 
