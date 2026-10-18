@@ -342,8 +342,10 @@ class SchedulerMachine(RuleBasedStateMachine):
         sched = self.ctx.router.scheduler
         orig_gate, orig_kill = sched._clear_to_evict, sched._kill_replica
 
-        def gate(models: Any, *, force: bool, why: str) -> None:
-            orig_gate(models, force=force, why=why)
+        def gate(models: Any, *, force: bool, why: str, **kw: Any) -> None:
+            # **kw: the gate's later keywords (f6dea37's `by`); a TypeError here is swallowed by the
+            # router's load path, so every evicting load failed quietly while this wrapper lagged
+            orig_gate(models, force=force, why=why, **kw)
             pinned = set(models) & sched._pinned()
             if pinned:
                 self.gate_violations.append(f"eviction of {sorted(pinned)} passed the gate while pinned")
