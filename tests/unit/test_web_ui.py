@@ -91,6 +91,22 @@ def test_dash_reads_the_footprint_fields() -> None:
     assert "footprintBlock" in (SRC / "dash" / "assets" / "js" / "replicas.js").read_text()
 
 
+def test_dash_model_rows_show_the_footprint() -> None:
+    """P3-8's card: the model rows show the footprint too, not only the popover
+
+    The popover opens only for a model with replicas (index.html's details
+    button is disabled on `!m.replicas`), so without the footprint on the row
+    an unloaded model's projection, and its measured p95 and correction as
+    history, are never shown (P3-8 review 1)."""
+    app = (SRC / "dash" / "assets" / "js" / "app.js").read_text()
+    rows = app[app.index("const rows = computed("):]
+    rows = rows[:rows.index("\n    });\n")]
+    html = (SRC / "dash" / "index.html").read_text()
+    rows_html = html[html.index('class="model-row'):html.index("rp-pop-backdrop")]
+    assert "footprint" in rows or "footprint" in rows_html.lower(), \
+        "the /dash model rows read no footprint from /status"
+
+
 def _history(messages: list[dict], pending: int | None = None) -> list[dict]:
     """Runs history.js's apiMessages under node (pending: the index of the answer being asked for now)"""
     script = ("const h = require(process.argv[1]); const d = JSON.parse(process.argv[2]);"
