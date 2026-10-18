@@ -8,9 +8,11 @@ them, and the rules every build session carries.
 - P3.5-1 and P3.5-2, the recorders;
 - P3-0, the fdinfo gate, passed on all three engines;
 - P3-1, P3-2 and P3-3;
-- P3-4, the estimator, merged 2026-10-16.
+- P3-4, the estimator, merged 2026-10-16;
+- P3-5, the engine-reported terms and log parsers, merged 2026-10-18 (not
+  deployed; nothing calls them until P3-6).
 
-Open: P3-5 to P3-8. Their cards below were rewritten on 2026-10-18 against the
+Open: P3-6 to P3-8. Their cards below were rewritten on 2026-10-18 against the
 code as it is after P2.5 to P2.8. The cards for the finished work are kept as
 the specs they were built from.
 
@@ -97,7 +99,7 @@ Recorders first, so every later swap and load is data.
 | 5 | P3-2 footprint sampler | done, deployed 2026-10-10 |
 | 6 | P3-3 GGUF reader | done |
 | 7 | P3-4 estimator | done, merged 2026-10-16 (`4b05e65`), implemented by the 27B |
-| 8 | P3-5 engine-reported terms + log parsers | in progress (`p3-5-engine-reported`): fixtures captured 2026-10-18 |
+| 8 | P3-5 engine-reported terms + log parsers | done, merged 2026-10-18; tests and implementation by the 27B, one review round (4 defects fixed) |
 | 9 | P3-6 footprint in `/status`, `/metrics` and `GET /router/footprint` | open |
 | 10 | P3-7 fit-oracle diff | open; its **run** is a hardware step (fresh fits for the deployed files) |
 | 11 | P3-8 dashboard + docs | open |
