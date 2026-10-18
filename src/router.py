@@ -68,6 +68,17 @@ RATE_MIN_PREFILL = 64
 """A request counts toward the prefill rate only with this many prompt tokens processed past the cache."""
 
 
+
+def _per_replica(measured: dict[str, Any], tier: str) -> dict[str, Any]:
+    """
+    A measured tier as /status and /metrics set it beside the one-replica projection
+
+    VRAM is the window's per-replica summary (each point's sum over its
+    replicas, divided by their count), so measured / projected is the
+    correction; host and mapped are the sums as measured.
+    """
+    return measured["vram_per_replica"] if tier == "vram" else measured[tier]
+
 class LLMRouter:
     """
     One llama-server process per loaded model replica
@@ -883,7 +894,7 @@ class LLMRouter:
                 # measured_vram_p95_mib is per replica, like projected_vram_mib
                 # and the correction (the window's per-replica VRAM)
                 "footprint": {"projected_vram_mib": fp["projected"].total("vram") if fp["projected"] is not None else None,
-                              "measured_vram_p95_mib": fp["measured"]["vram_per_replica"]["p95"] if fp["measured"] is not None else None,
+                              "measured_vram_p95_mib": _per_replica(fp["measured"], "vram")["p95"] if fp["measured"] is not None else None,
                               "correction": fp["correction"]["vram"] if fp["correction"] is not None else None},
             }
         return {
@@ -976,8 +987,9 @@ class LLMRouter:
                 for tier in ("vram", "host", "mapped"):
                     for stat in ("last", "p95", "max"):
                         add("llama_router_footprint_measured_mib", "gauge",
-                            "The sampler's measured footprint of the model, in MiB, per tier and stat.",
-                            fp["measured"][tier][stat], model=mid, tier=tier, stat=stat)
+                            "The sampler's measured footprint of the model, in MiB, per tier and stat "
+                            "(VRAM per replica, like the projection).",
+                            _per_replica(fp["measured"], tier)[stat], model=mid, tier=tier, stat=stat)
             if fp["correction"] is not None:
                 add("llama_router_footprint_correction", "gauge",
                     "The EMA of the model's measured/projected VRAM ratio.",
