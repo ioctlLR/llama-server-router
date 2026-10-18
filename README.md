@@ -36,7 +36,7 @@ Three more scripts are not benchmarks and need `httpx` (the router's own venv ha
 
 - **`soak-exercise.py`** is the post-deploy check of the scheduler paths on real weights: swaps through every model, a client dropped mid-stream (GPU and llama.cpp slot freed), an unload while `GET /status` polls, `kill -9` of a llama.cpp and a Strata leader (whole tree gone, next request reloads), and with `--stop` a SIGTERM that leaves no engine process and the card at baseline. It takes the GPU for the duration.
 - **`p3-session.py`** starts one phase of one P3/P3.5 card as a Hermes session on the local models (see `docs/p3-local-build.md`).
-- **`fit-diff.py`** runs `llama-fit-params` for the given models (all of them by default) and prints, per model, the oracle's per-term MiB against the router's own footprint estimate (rows, tier totals, and the estimate-only terms the oracle has no row for). It takes the GPU for the duration, so it is a hardware step, not part of a build.
+- **`fit-diff.py`** runs `llama-fit-params` for the given models (all of them by default) and prints, per model, the oracle's per-term MiB against the router's own footprint estimate (rows, tier totals, and the estimate-only terms the oracle has no row for). `--save-dir DIR` also writes each raw fit as a fixture (`<model>.fit.txt`, headed by its argv and env). Stop the router first (it warns when the card is not empty). It takes the GPU for the duration, so it is a hardware step, not part of a build.
 
 ## Tests
 

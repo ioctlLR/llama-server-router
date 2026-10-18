@@ -27,7 +27,12 @@ done by Andrew on the box, never by a build session. The tests inject a
 runner and never start a binary.
 
 Usage:
-    scripts/fit-diff.py [--config PATH] [MODEL ...]
+    scripts/fit-diff.py [--config PATH] [--save-dir DIR] [MODEL ...]
+
+Stop the router first: the fit projects against the free VRAM of an empty card
+(a warning line says so when the card is not empty). --save-dir writes each
+model's raw output as <model>.fit.txt, headed by its argv and env lines, the
+format of tests/fixtures/fit.
 """
 
 # No ``from __future__ import annotations``: the tests load this module with
@@ -37,13 +42,13 @@ import argparse
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from config import ConfigError, LoadedConfig, PRESET_KEYS, load_config  # noqa: E402
+from config import ConfigError, LoadedConfig, MASK_KEYS, PRESET_KEYS, load_config  # noqa: E402
 from footprint.estimate import Estimate, estimate  # noqa: E402
 from footprint.fit_parse import Fit, parse  # noqa: E402
 from replicas import Placement, detect_num_gpus  # noqa: E402
@@ -225,6 +230,9 @@ class ModelDiff:
     error: str | None
     estimate: Estimate | None
     left_out: frozenset[str] = frozenset()
+    argv: list[str] = field(default_factory=list)  # what the fit was run with
+    env_line: str = ""                             # the masks and engine env of that run, as `K=V ...`
+    raw: str | None = None                        # the run's output text, for --save-dir
 
 
 def fit_binary(engine_binary: str) -> str:
@@ -337,8 +345,68 @@ def _est_sum(est: Estimate, tiers: tuple[str, ...], names: tuple[str, ...],
                and t.mib is not None)
 
 
+# a card with less than this share of its memory free is not empty
+_EMPTY_CARD = 0.9
+_TABLE_HEADER = "memory breakdown [MiB]"
+
+
+def _first_table(text: str) -> str:
+    """
+    The text without the breakdown tables after the first
+
+    llama.cpp prints a whole table on every measurement (again when ``c`` is
+    unset with ``np`` > 1, and on every retry of a fit that did not fit);
+    ``parse`` appends every table's rows, so the rows of the initial
+    parameters' table are the ones to compare.
+    """
+    out: list[str] = []
+    seen = 0
+    skipping = False
+    for line in text.splitlines():
+        if _TABLE_HEADER in line:
+            seen += 1
+            skipping = seen > 1
+        if skipping:
+            if "common_memory_breakdown_print" in line:
+                continue
+            skipping = False
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def _env_line(model_id: str, config: LoadedConfig, env: dict[str, str]) -> str:
+    """The env that matters to the fit, as the fixtures print it: the masks, then the engine's env."""
+    keys = [*MASK_KEYS, "GGML_VK_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", *config.models[model_id].engine_cfg.env]
+    seen: list[str] = []
+    for k in keys:
+        if k in env and k not in seen:
+            seen.append(k)
+    return " ".join(f"{k}={env[k]}" for k in seen)
+
+
 def diff_model(model_id: str, config: LoadedConfig, placement: Placement, runner: Runner,
                *, estimate_fn: Callable[[str, LoadedConfig], Estimate] = estimate) -> ModelDiff:
+    """
+    Diff one model's fit against the estimate (see ``_diff_llama``), keeping what the fit was run with
+
+    A Strata model is not run: no argv, no env, no output.
+    """
+    if config.models[model_id].is_strata:
+        return ModelDiff(model=model_id, fit=None, rows=[], skipped=[], error=None, estimate=None)
+    captured: list[str] = []
+
+    def capture(argv: list[str], env: dict[str, str]) -> str:
+        captured.append(runner(argv, env))
+        return captured[-1]
+
+    md = _diff_llama(model_id, config, placement, capture, estimate_fn=estimate_fn)
+    argv, _ = fit_argv(model_id, config)
+    return replace(md, argv=argv, env_line=_env_line(model_id, config, fit_env(model_id, placement)),
+                   raw=captured[0] if captured else None)
+
+
+def _diff_llama(model_id: str, config: LoadedConfig, placement: Placement, runner: Runner,
+                *, estimate_fn: Callable[[str, LoadedConfig], Estimate] = estimate) -> ModelDiff:
     """
     Run the fit for one model and diff it against the estimate
 
@@ -356,9 +424,6 @@ def diff_model(model_id: str, config: LoadedConfig, placement: Placement, runner
         failed, or the fit printed no table, with no rows; a Strata model
         is not run at all.
     """
-    mcfg = config.models[model_id]
-    if mcfg.is_strata:
-        return ModelDiff(model=model_id, fit=None, rows=[], skipped=[], error=None, estimate=None)
     argv, skipped = fit_argv(model_id, config)
     left_out = _left_out(skipped)
     try:
@@ -373,11 +438,12 @@ def diff_model(model_id: str, config: LoadedConfig, placement: Placement, runner
         return ModelDiff(model=model_id, fit=None, rows=[], skipped=list(skipped),
                          error=f"{type(exc).__name__}: {exc}", estimate=est,
                          left_out=left_out)
-    fit = parse(text)
+    fit = parse(_first_table(text))
     if fit.no_oracle:
         if fit.reason is None:
-            last = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()),
-                        "no output")
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            # the cause is the first error line (a rejected value is followed by the usage text); else the last line
+            last = next((ln for ln in lines if ln.startswith("error")), lines[-1] if lines else "no output")
             return ModelDiff(model=model_id, fit=fit, rows=[], skipped=list(skipped),
                              error=f"llama-fit-params printed no memory table: {last}",
                              estimate=est, left_out=left_out)
@@ -418,6 +484,9 @@ def render(diffs: list[ModelDiff], free_vram_note: bool = False) -> str:
         lines.append(f"== {md.model} ==")
         if md.fit is None and md.error is None:
             lines.append("skipped: Strata model (no llama-fit-params oracle)")
+        if md.argv:
+            lines.append(f"argv: {' '.join(md.argv)}")
+            lines.append(f"env: {md.env_line}")
         if md.fit is not None and md.fit.no_oracle and md.fit.reason is not None:
             lines.append(f"no oracle: {md.fit.reason}")
         if md.error is not None:
@@ -426,6 +495,11 @@ def render(diffs: list[ModelDiff], free_vram_note: bool = False) -> str:
             lines.append(f"not passed to llama-fit-params: {', '.join(md.skipped)}")
         if md.fit is not None and not md.fit.no_oracle and md.fit.projected_mib is not None:
             lines.append(f"fit: projected {md.fit.projected_mib} MiB vs {md.fit.free_mib} MiB free")
+        for dev in (md.fit.devices if md.fit is not None else []):
+            if dev.total_mib and dev.free_mib is not None and dev.free_mib < _EMPTY_CARD * dev.total_mib:
+                lines.append(f"warning: the card is not empty ({dev.name} has {dev.free_mib} of {dev.total_mib} MiB "
+                             "free): stop the router first, the fit projects against what is free")
+                break
         rows = [(r.tier, r.term, r.fit_mib, r.est_mib, r.delta_mib) for r in md.rows]
         out_rows: list[tuple[str, str, float, float, float]] = []
         for tier in ("vram", "host"):
@@ -489,6 +563,8 @@ def main(argv: list[str] | None = None, *, runner: Runner = run_fit_params,
     parser.add_argument("--config",
                         default=os.environ.get("ROUTER_CONFIG_PATH")
                         or str(Path(__file__).resolve().parent.parent / "configs" / "router.toml"))
+    parser.add_argument("--save-dir", default=None,
+                        help="write each model's raw fit as <model>.fit.txt here, in the tests/fixtures/fit format")
     parser.add_argument("models", nargs="*", help="the model ids (default: every configured model)")
     args = parser.parse_args(argv)
     try:
@@ -505,6 +581,13 @@ def main(argv: list[str] | None = None, *, runner: Runner = run_fit_params,
     placement = Placement.from_config(config, detect_num_gpus(config))
     diffs = [diff_model(mid, config, placement, runner, estimate_fn=estimate_fn) for mid in ids]
     print(render(diffs), end="")
+    if args.save_dir:
+        save_dir = Path(args.save_dir)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        for d in diffs:
+            if d.raw is not None:
+                (save_dir / f"{d.model}.fit.txt").write_text(
+                    f"# {' '.join(d.argv)}\n# env: {d.env_line}\n{d.raw}")
     return 1 if any(d.error is not None for d in diffs) else 0
 
 
