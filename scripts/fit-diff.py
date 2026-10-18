@@ -11,9 +11,9 @@ llama-fit-params does not accept, and the replica's GPU mask), parses its
 weights/kv/compute against the estimate's vram tier, the Host row against
 the host tier (the fit's Host model column is the host-side weights
 whether mmap'd or read in, so the host row sums the estimate's "host" AND
-"mapped" tiers). Estimate terms the oracle cannot see (mapped, misc,
+"mapped" tiers). Estimate terms the oracle has no row for (misc,
 ngram_table, terms with no number, and the terms of keys the fit was not
-given) are listed as ``est-only``.
+given) are listed as ``est-only``; a mapped term the Host row counts is not.
 
 The argv is decided by OPTION against ``FIT_OPTIONS`` (the options
 llama-fit-params accepts): a merged key matched by its bare name against a
@@ -287,6 +287,9 @@ def fit_argv(model_id: str, config: LoadedConfig) -> tuple[list[str], list[str]]
         if is_flag:
             if _truthy(value):
                 argv.append(spelling)
+            elif negations and spelling in spellings:
+                # llama.cpp's common_preset::to_args: a falsey flag is its negation (the long form)
+                argv.append(negations[-1])
         else:
             argv += [spelling, _value(value)]
     argv += ["-lv", "4"]
@@ -436,7 +439,9 @@ def render(diffs: list[ModelDiff], free_vram_note: bool = False) -> str:
             lines.append(f"{tier:<5} {term:<8} {fit_mib:>8.0f} {est_mib:>8.0f} {delta:>+9.0f}")
         if md.estimate is not None:
             for t in md.estimate.terms:
-                if (t.tier == "mapped" or t.name in ("misc", "ngram_table")
+                # a mapped term is compared in the Host row like any other, so it is est-only only
+                # when it is not compared (misc, ngram_table, no number, or its key was not passed)
+                if (t.name in ("misc", "ngram_table")
                         or t.mib is None or t.name in md.left_out):
                     mib = "n/a" if t.mib is None else f"{t.mib:.0f}"
                     lines.append(f"est-only {t.tier} {t.name} {mib}")
