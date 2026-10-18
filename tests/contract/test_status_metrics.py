@@ -42,7 +42,8 @@ def test_status_and_metrics_with_nothing_loaded(tmp_path: Path) -> None:
         assert set(body["models"]) == {"FakeModel0-p2", "FakeModel1-p2"}
         row = body["models"][MODEL]
         assert row == {"state": "unloaded", "engine": "llama.cpp", "gpus": [0], "ports": [], "inflight": 0,
-                       "slots": 2, "queued": 0, "idle_s": None, "leases": []}
+                       "slots": 2, "queued": 0, "idle_s": None, "leases": [],
+                       "recent": {"decode_tok_s": None, "decode_n": 0, "prefill_tok_s": None, "prefill_n": 0}}
 
         metrics = httpx.get(f"{proc.base_url}/metrics", timeout=10.0)
         assert metrics.status_code == 200

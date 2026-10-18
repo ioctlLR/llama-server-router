@@ -96,28 +96,57 @@
             </div>
           </div>
           <div class="model-list">
-            <div v-for="m in models" :key="m.id" class="model-row"
+            <!-- Line 1 name and load button; line 2 where it runs (GPU, engine, port) and its
+                 queue; line 3 its rolling rates and live slots, every row and every state, so
+                 a load never changes a row's height; the details button opens its replicas. -->
+            <div v-for="m in rows" :key="m.id" class="model-row"
               :style="{ borderLeftColor: stripColor(m) }">
-              <div class="model-info">
-                <div class="model-line">
-                  <span class="model-name mono" :title="m.id" :style="{ color: modelColor(m.id) }">{{ m.displayName }}</span>
-                  <span v-for="(t, i) in m.paramTags" :key="i" class="model-tag" :style="tagStyle(t)">{{ t.text }}</span>
-                </div>
-                <div class="model-line wrap">
-                  <span class="gpu-group">
-                    <span class="gpu-label mono">GPU</span>
-                    <span v-for="d in gpuDots(m)" :key="d.idx" class="gpu-num mono"
-                      :style="gpuNumStyle(d)"
-                      :title="'GPU ' + d.idx + (d.assigned ? ' - assigned' : '')">{{ d.idx }}</span>
-                  </span>
-                  <span v-for="(t, i) in m.plainTags" :key="i" class="model-tag" :style="tagStyle(t)">{{ t.text }}</span>
-                </div>
+              <div class="model-line">
+                <span class="model-name mono" :title="m.id" :style="{ color: modelColor(m.id) }">{{ m.displayName }}</span>
+                <span v-for="(t, i) in m.paramTags" :key="i" class="model-tag" :style="tagStyle(t)">{{ t.text }}</span>
+                <button class="row-btn" :disabled="m.loading" @click="toggleModel(m)"
+                  :style="m.loading ? {} : { borderColor: modelColor(m.id), color: modelColor(m.id) }">
+                  <span v-if="m.loading" class="spinner"></span>
+                  <span v-else>{{ m.loaded ? 'Unload' : 'Load' }}</span>
+                </button>
               </div>
-              <button class="row-btn" :disabled="m.loading" @click="toggleModel(m)"
-                :style="m.loading ? {} : { borderColor: modelColor(m.id), color: modelColor(m.id) }">
-                <span v-if="m.loading" class="spinner"></span>
-                <span v-else>{{ m.loaded ? 'Unload' : 'Load' }}</span>
-              </button>
+              <div class="model-line">
+                <span class="gpu-group">
+                  <span class="gpu-label mono">GPU</span>
+                  <span v-for="d in m.gpuDots" :key="d.idx" class="gpu-num mono" :class="{ pulse: d.pending }"
+                    :style="{ color: d.color }"
+                    :title="'GPU ' + d.idx + (d.pending ? ' - loading' : '')">{{ d.idx }}</span>
+                  <span v-if="!m.gpuDots.length" class="gpu-num mono gpu-unknown"
+                    title="Not placed: its GPU is chosen when it loads">?</span>
+                </span>
+                <span class="row-fact mono">{{ m.engine }}</span>
+                <span class="row-fact mono" :class="{ dim: !m.loaded }">{{ m.portText }}</span>
+                <span class="row-fact mono" :class="{ hot: m.queued > 0 }">{{ m.queued }} queued</span>
+              </div>
+              <div class="model-line model-stats mono">
+                <span class="st" :class="{ dim: !m.loaded }" :title="m.rateTitle">
+                  <span class="st-k">dec</span><span class="st-v">{{ m.decode }}</span>
+                  <span class="st-k">pre</span><span class="st-v">{{ m.prefill }}</span>
+                  <span class="st-k">tok/s</span>
+                </span>
+                <span class="st slots">
+                  <span class="st-k">slots</span>
+                  <template v-if="m.slots">
+                    <span class="slot-n idle" title="Idle slots">{{ m.slots.idle }}</span>
+                    <span class="slot-n reading" title="Slots reading a prompt">{{ m.slots.reading }}</span>
+                    <span class="slot-n generating" title="Slots generating">{{ m.slots.generating }}</span>
+                  </template>
+                  <span v-else-if="m.state === 'loading'" class="slot-n pulse">loading&hellip;</span>
+                  <span v-else class="slot-n dim">&ndash;</span>
+                </span>
+                <button class="info-btn" :disabled="!m.replicas" :class="{ open: pop && pop.model === m.id }"
+                  @click="openPop(m, $event)" :title="m.replicas ? 'Replica details' : 'Not loaded'">
+                  <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+                </button>
+              </div>
+              <div v-if="m.plainTags.length" class="model-line wrap">
+                <span v-for="(t, i) in m.plainTags" :key="i" class="model-tag" :style="tagStyle(t)">{{ t.text }}</span>
+              </div>
             </div>
             <div v-if="models.length === 0" class="empty">No models</div>
           </div>
@@ -135,16 +164,6 @@
             </div>
           </div>
           <div ref="gpuChart" class="gpu-chart"></div>
-        </div>
-
-        <!-- One live panel per ready replica, drawn by replicas.js from GET /status (borrowed from
-             Strata's Monitor view; see src/chat/assets/NOTICE.md). v-pre: Vue leaves it alone. -->
-        <div class="card replicas-card" v-pre>
-          <div class="card-head">
-            <h2 class="panel-title">Replicas</h2>
-            <span class="replicas-sum" id="replicas-sum"></span>
-          </div>
-          <div class="replica-grid" id="replicas"><div class="empty">Reading the replicas&hellip;</div></div>
         </div>
 
         <div class="card history-card">
@@ -239,9 +258,22 @@
         </div>
       </div>
     </div>
+
+    <!-- One model's replicas (replicas.js draws them into popBody, which Vue gives no children);
+         a click outside, the close button or Esc closes it. -->
+    <div v-if="pop" class="rp-pop-backdrop" @click.self="closePop">
+      <div class="card rp-pop" :style="pop.style" role="dialog" :aria-label="pop.model + ' replicas'">
+        <div class="card-head">
+          <h2 class="panel-title">Replicas &middot; <span class="mono" :style="{ color: modelColor(pop.model) }">{{ pop.model }}</span></h2>
+          <button class="icon-btn" @click="closePop" title="Close">
+            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          </button>
+        </div>
+        <div ref="popBody" class="replica-grid"></div>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/dash/assets/js/app.js"></script>
-  <script type="module" src="/dash/assets/js/replicas.js"></script>
 </body>
 </html>

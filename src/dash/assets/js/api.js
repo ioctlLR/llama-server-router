@@ -2,6 +2,7 @@
 const getJson = async (url) => (await fetch(url)).json();
 
 export const getStatus = () => getJson('/router');
+export const getLive = () => getJson('/status');
 export const getModels = () => getJson('/router/models');
 export const getGpu = () => getJson('/router/gpu');
 export const getHistory = (params) => getJson(`/router/history?${params}`);

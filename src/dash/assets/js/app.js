@@ -4,7 +4,8 @@ import * as api from './api.js';
 import * as charts from './charts.js';
 import { pal, modelColor, gpuColor, statusColors } from './colors.js';
 import { parseModel } from './models.js';
-import { fmtNum, formatTime } from './format.js';
+import { fmtNum, fmtRate, formatTime } from './format.js';
+import { renderReplicas, bindReplicas } from './replicas.js';
 
 const T = window.LRTheme;
 const { createApp, ref, reactive, computed, onMounted, onUnmounted, nextTick } = Vue;
@@ -40,6 +41,11 @@ createApp({
     const historySort = ref({ key: 'request_time', asc: false });
     const historyChartMode = ref('static');
     const loadingModels = reactive({});
+    // GET /status, polled every 2 s: each model's state, ports, queue and
+    // rolling rates, and every ready replica's live stats.
+    const live = ref({ models: {}, replicas: [] });
+    const pop = ref(null);       // the open replica popover: { model, style }
+    const popBody = ref(null);
 
     // How far back to load; null means the whole DB. The chart's zoom slider
     // refines within the loaded window.
@@ -96,23 +102,52 @@ createApp({
       return g ? g.name : '';
     }
 
-    // One dot per physical GPU (falling back to the model's own span when the
-    // total count is unknown), flagging the GPUs the model is pinned to.
-    function gpuDots(m) {
-      const assigned = new Set(m.gpus || []);
-      const total = numGpus.value || gpuLegend.value.length ||
-        ((m.gpus && m.gpus.length) ? Math.max(...m.gpus) + 1 : 0);
-      const out = [];
-      for (let g = 0; g < total; g++) {
-        out.push({ idx: g, assigned: assigned.has(g), color: gpuColor(g) });
-      }
-      return out;
+    // The model's GPUs once it has some: in their colors when ready, pulsing
+    // while it loads. An unloaded model has no place yet (the GPU is chosen
+    // when it loads), so the row shows the unknown glyph instead.
+    function gpuDots(m, state, row) {
+      if (state !== 'ready' && state !== 'loading') return [];
+      const gs = (row && row.gpus && row.gpus.length) ? row.gpus : (m.gpus || []);
+      return gs.map(g => ({ idx: g, color: gpuColor(g), pending: state === 'loading' }));
     }
 
-    // GPU digits: GPU color when the model is pinned to that GPU, grey when not.
-    function gpuNumStyle(d) {
-      return { color: d.assigned ? d.color : pal().overlay0 };
+    function slotCounts(reps) {
+      const c = { idle: 0, reading: 0, generating: 0 };
+      for (const r of reps) for (const i of ((r.stats && r.stats.slots) || {}).items || []) {
+        if (i.phase in c) c[i.phase]++;
+      }
+      return c;
     }
+
+    // The model list with each row's live part merged in from /status.
+    const rows = computed(() => {
+      paletteTick.value;
+      const st = live.value;
+      return models.value.map(m => {
+        const row = (st.models || {})[m.id];
+        const state = row ? row.state : (m.loaded ? 'ready' : 'unloaded');
+        const reps = (st.replicas || []).filter(r => r.model === m.id);
+        const ports = row ? row.ports : [];
+        const recent = (row && row.recent) || {};
+        const engineQueued = reps.reduce((a, r) => a + ((r.stats && r.stats.queued) || 0), 0);
+        return {
+          ...m,
+          state,
+          loaded: state === 'ready',
+          loading: !!loadingModels[m.id],
+          engine: row ? row.engine : '',
+          gpuDots: gpuDots(m, state, row),
+          portText: ports.length ? `:${ports[0]}` + (ports.length > 1 ? ` +${ports.length - 1}` : '') : ':–',
+          queued: (row ? row.queued : 0) + engineQueued,
+          decode: fmtRate(recent.decode_tok_s),
+          prefill: fmtRate(recent.prefill_tok_s),
+          rateTitle: `Token-weighted over the last ${recent.decode_n || 0} timed requests (decode) and ` +
+                     `${recent.prefill_n || 0} that read a prompt past the cache (prefill)`,
+          replicas: reps.length,
+          slots: reps.length ? slotCounts(reps) : null,
+        };
+      });
+    });
 
     // Left stripe: model color when loaded, grey when not.
     function stripColor(m) {
@@ -238,11 +273,55 @@ createApp({
 
     async function toggleModel(m) {
       loadingModels[m.id] = true;
-      m.loading = true;
       try { await api.modelAction(m.loaded ? 'unload' : 'load', m.id); } catch {}
       delete loadingModels[m.id];
-      await fetchModels();
+      await Promise.all([fetchModels(), fetchLive()]);
     }
+
+    async function fetchLive() {
+      try {
+        live.value = await api.getLive();
+        drawPop();
+      } catch {} // keep the last view; the router may be restarting
+    }
+
+    let liveTimer = null;
+    async function pollLive() {
+      await fetchLive();
+      liveTimer = setTimeout(pollLive, document.hidden ? 10000 : 2000);
+    }
+
+    // --- replica popover ---
+
+    // Beside the model column on a wide screen, level with the row; across
+    // the page when the columns stack.
+    function popStyle(rowEl) {
+      const vw = window.innerWidth, vh = window.innerHeight;
+      if (vw < 1024) return { left: '16px', right: '16px', top: '72px', maxHeight: `${vh - 88}px` };
+      const side = rowEl.closest('.col-side').getBoundingClientRect();
+      const left = side.right + 12;
+      const top = Math.max(72, Math.min(rowEl.getBoundingClientRect().top, vh - 320));
+      return { left: `${left}px`, top: `${top}px`, width: `${Math.min(780, vw - left - 16)}px`,
+               maxHeight: `${vh - top - 16}px` };
+    }
+
+    const bound = new WeakSet();
+    function drawPop() {
+      const el = popBody.value;
+      if (!pop.value || !el) return;
+      if (!bound.has(el)) { bindReplicas(el, drawPop); bound.add(el); }
+      renderReplicas(el, live.value, pop.value.model);
+    }
+
+    function openPop(m, ev) {
+      if (pop.value && pop.value.model === m.id) { closePop(); return; }
+      pop.value = { model: m.id, style: popStyle(ev.currentTarget.closest('.model-row')) };
+      nextTick(drawPop);
+    }
+
+    function closePop() { pop.value = null; }
+
+    function onKey(ev) { if (ev.key === 'Escape') closePop(); }
 
     async function resetHistory() {
       try { await api.clearHistory(); } catch {}
@@ -292,6 +371,8 @@ createApp({
       initCharts();
       await pollAll();
       pollTimer = setInterval(pollAll, 5000);
+      pollLive();
+      window.addEventListener('keydown', onKey);
       window.addEventListener('resize', () => {
         if (chartSet) Object.values(chartSet).forEach(c => c.resize());
       });
@@ -301,14 +382,17 @@ createApp({
 
     onUnmounted(() => {
       clearInterval(pollTimer);
+      clearTimeout(liveTimer);
+      window.removeEventListener('keydown', onKey);
       disposeCharts();
     });
 
     return {
       ui, themeNames, modeOptions, sizeOptions, swatchStyle, selectTheme, selectVariant, selectFontSize,
       routerStatus, routerPorts, routerLoading, statusDotStyle, statusPulse,
-      models, gpus, gpuName,
-      gpuLegend, gpuDots, gpuNumStyle, stripColor, tagStyle, modelColor, gpuColor, toggleModel,
+      models, rows, gpus, gpuName,
+      gpuLegend, stripColor, tagStyle, modelColor, gpuColor, toggleModel,
+      pop, popBody, openPop, closePop,
       history, historyModel, historySort, historyChartMode, sortedHistory, historyStats,
       ranges: RANGES, historyRange, setHistoryRange, setChartMode,
       fetchHistory, resetHistory, sortHistory, routerAction,

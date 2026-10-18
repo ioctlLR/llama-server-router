@@ -68,7 +68,7 @@ def test_chat_completion_needs_load_and_reports_usage(fake_server: str) -> None:
     assert body["model"] == "FakeModel0"
     assert body["choices"][0]["message"]["content"] == "fake reply from FakeModel0"
     assert body["usage"]["total_tokens"] == 16
-    # _token_counts reads timings.prompt_n / predicted_n / cache_n for the history DB
+    # _token_counts reads timings.prompt_n / predicted_n / cache_n (and prompt_ms / predicted_ms) for the history DB
     assert (body["timings"]["prompt_n"], body["timings"]["predicted_n"], body["timings"]["cache_n"]) == (11, 5, 0)
 
 

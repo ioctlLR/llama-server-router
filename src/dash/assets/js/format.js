@@ -7,6 +7,13 @@ export function fmtNum(v) {
   return String(v);
 }
 
+// A tok/s rate in four characters or so: 31.2, 412, 1.8k; '–' for none.
+export function fmtRate(v) {
+  if (v == null || !isFinite(v)) return '–';
+  if (v >= 1000) return fmtNum(Math.round(v));
+  return v >= 100 ? v.toFixed(0) : v.toFixed(1);
+}
+
 export function formatTime(ts) {
   return new Date(ts * 1000).toLocaleString([], {
     month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit',

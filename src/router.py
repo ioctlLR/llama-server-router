@@ -50,6 +50,14 @@ class HistoryRow(TypedDict):
     prompt_n: int
     predicted_n: int
     cache_n: int
+    prompt_ms: float | None
+    predicted_ms: float | None
+
+
+RATE_WINDOW = 8
+"""The rolling rates in /status read a model's last RATE_WINDOW timed requests."""
+RATE_MIN_PREFILL = 64
+"""A request counts toward the prefill rate only with this many prompt tokens processed past the cache."""
 
 
 class LLMRouter:
@@ -96,6 +104,7 @@ class LLMRouter:
         self.started_at: float = time.time() # one timestamp behind /v1/models "created" and /api/tags "modified_at"
         self._history_db_path = HISTORY_DB_PATH
         self._history_db_ready = False
+        self._rates: dict[str, dict[str, Any]] | None = None # recent_rates(), until history changes
         self._meta = MetaCache()
         # each ready replica's live stats, read with the router's key (P2.8-1: /status, /metrics, /dash)
         self.stats = StatsReader(self.scheduler.client)
@@ -310,7 +319,8 @@ class LLMRouter:
         Creates the history table and indexes, enabling WAL journaling
 
         Ensures the DB directory exists and marks the history store as ready
-        A database written before cache_n existed is migrated in place
+        A database written before cache_n, prompt_ms or predicted_ms existed
+        is migrated in place (the times stay NULL on the old rows)
         """
         os.makedirs(os.path.dirname(self._history_db_path), exist_ok=True)
         async with aiosqlite.connect(self._history_db_path) as db:
@@ -323,13 +333,18 @@ class LLMRouter:
                     response_time REAL NOT NULL,
                     prompt_n INTEGER NOT NULL,
                     predicted_n INTEGER NOT NULL,
-                    cache_n INTEGER NOT NULL DEFAULT 0
+                    cache_n INTEGER NOT NULL DEFAULT 0,
+                    prompt_ms REAL,
+                    predicted_ms REAL
                 )
             """)
             cursor = await db.execute("PRAGMA table_info(history)")
             columns = {row[1] for row in await cursor.fetchall()}
             if "cache_n" not in columns:
                 await db.execute("ALTER TABLE history ADD COLUMN cache_n INTEGER NOT NULL DEFAULT 0")
+            for column in ("prompt_ms", "predicted_ms"):
+                if column not in columns:
+                    await db.execute(f"ALTER TABLE history ADD COLUMN {column} REAL")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_history_model ON history(model)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_history_time ON history(request_time)")
             # The loads table is new (P3.5-2): a pre-existing DB simply does not have it.
@@ -369,6 +384,8 @@ class LLMRouter:
         prompt_n: int,
         predicted_n: int,
         cache_n: int = 0,
+        prompt_ms: float | None = None,
+        predicted_ms: float | None = None,
     ):
         """
         Inserts one request-history row, swallowing any storage error
@@ -380,16 +397,19 @@ class LLMRouter:
             prompt_n (int)          : Number of prompt tokens processed
             predicted_n (int)       : Number of generated tokens
             cache_n (int)           : Number of prompt tokens reused from the cache
+            prompt_ms (float | None): The engine's prefill time, None when it reported none
+            predicted_ms (float | None): The engine's decode time, None when it reported none
         """
         try:
             await self._ensure_history_db()
             async with aiosqlite.connect(self._history_db_path) as db:
                 await db.execute(
-                    "INSERT INTO history (model, request_time, response_time, prompt_n, predicted_n, cache_n) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (model, request_time, response_time, prompt_n, predicted_n, cache_n),
+                    "INSERT INTO history (model, request_time, response_time, prompt_n, predicted_n, cache_n, "
+                    "prompt_ms, predicted_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (model, request_time, response_time, prompt_n, predicted_n, cache_n, prompt_ms, predicted_ms),
                 )
                 await db.commit()
+            self._rates = None
         except Exception as e:
             print(f"[ROUTER] failed to record history: {e}", flush=True)
 
@@ -533,6 +553,46 @@ class LLMRouter:
         async with aiosqlite.connect(self._history_db_path) as db:
             await db.execute("DELETE FROM history")
             await db.commit()
+        self._rates = None
+
+    async def recent_rates(self) -> dict[str, dict[str, Any]]:
+        """
+        Per model, the decode and prefill rates of its last RATE_WINDOW timed requests
+
+        Token-weighted (the window's tokens over its milliseconds), so a short
+        reply cannot swing it. Decode counts every request the engine timed
+        that wrote a token; prefill only those that processed RATE_MIN_PREFILL
+        prompt tokens past the cache, since a near-total cache hit's rate is
+        mostly overhead. The rate one request saw, not a replica's throughput
+        across busy slots (engine_stats' tok_s). Kept until a request is
+        recorded or the history reset; an unreadable DB gives no rates.
+
+        Returns:
+            model -> {decode_tok_s, decode_n, prefill_tok_s, prefill_n}, a rate None with no request to read
+        """
+        if self._rates is not None and self._rates.keys() >= self.config.models.keys(): # a reload may add a model
+            return self._rates
+        rates: dict[str, dict[str, Any]] = {}
+        try:
+            await self._ensure_history_db()
+            async with aiosqlite.connect(self._history_db_path) as db:
+                for mid in self.config.models:
+                    row: dict[str, Any] = {}
+                    for kind, n_col, ms_col, floor in (("decode", "predicted_n", "predicted_ms", 1),
+                                                       ("prefill", "prompt_n", "prompt_ms", RATE_MIN_PREFILL)):
+                        cursor = await db.execute(
+                            f"SELECT COUNT(*), SUM({n_col}), SUM({ms_col}) FROM (SELECT {n_col}, {ms_col} FROM history "
+                            f"WHERE model = ? AND {ms_col} > 0 AND {n_col} >= ? ORDER BY id DESC LIMIT ?)",
+                            (mid, floor, RATE_WINDOW))
+                        count, tokens, ms = await cursor.fetchone() or (0, None, None)
+                        row[f"{kind}_tok_s"] = round(1000.0 * tokens / ms, 1) if count and ms else None
+                        row[f"{kind}_n"] = count
+                    rates[mid] = row
+        except Exception as e:
+            print(f"[ROUTER] could not read the recent rates: {e}", flush=True)
+            return {}
+        self._rates = rates
+        return rates
 
     # Metadata
 
@@ -629,7 +689,9 @@ class LLMRouter:
 
         Per GPU status; per configured model its state (ready, loading,
         unloaded), engine, GPUs, ports, in-flight, slots, queued and leases
-        (model_snapshot's fields for resident or leased models); the request
+        (model_snapshot's fields for resident or leased models), and the
+        rolling rates of its last requests (recent_rates, None while the
+        history cannot be read); the request
         queue's depth and the lease queue; each ready replica's live stats.
         Read-only: nothing here waits for a lock, grants a lease or loads.
         stats=False (GET /status?stats=0, what /chat polls) leaves the replicas
@@ -637,6 +699,7 @@ class LLMRouter:
         """
         snapshot = self.model_snapshot()
         queued = self.scheduler.queued_by_model()
+        rates = await self.recent_rates()
         models: dict[str, Any] = {}
         for mid, cfg in self.config.models.items():
             snap = snapshot["models"].get(mid, {})
@@ -650,6 +713,7 @@ class LLMRouter:
                 "queued": queued.get(mid, 0),
                 "idle_s": snap.get("idle_s"),
                 "leases": snap.get("leases", []),
+                "recent": rates.get(mid),
             }
         return {
             "status": self.overall_status().value,

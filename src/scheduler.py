@@ -51,7 +51,7 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, NotRequired, TypedDict
+from typing import Any, NamedTuple, NotRequired, TypedDict
 
 import httpx
 
@@ -153,7 +153,7 @@ ForwardResult = httpx.Response | StreamQueue
 
 # A client's credentials for the router, never forwarded: the engines take the router's key only.
 CLIENT_AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
-HistorySink = Callable[[str, float, float, int, int, int], Awaitable[None]]
+HistorySink = Callable[[str, float, float, int, int, int, float | None, float | None], Awaitable[None]]
 RecordLoadSink = Callable[[dict[str, Any]], Awaitable[None]]
 CacheBytesProvider = Callable[[str], tuple[int, int]]
 
@@ -200,19 +200,34 @@ class LoadPlan:
         return self.target - len(self.have)
 
 
-def _token_counts(data: dict[str, Any]) -> tuple[int, int, int]:
+class TokenCounts(NamedTuple):
+    """One reply's token counts and, when the engine timed them, its prefill and decode milliseconds"""
+    prompt_n: int
+    predicted_n: int
+    cache_n: int
+    prompt_ms: float | None
+    predicted_ms: float | None
+
+
+def _ms(value: Any) -> float | None:
+    """A timings duration in ms, None unless it is a positive number."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+
+def _token_counts(data: dict[str, Any]) -> TokenCounts:
     """
     Reads the processed, generated and reused token counts out of one reply
 
     llama.cpp reports timings.prompt_n net of the prefix it reused from the prompt
     cache, so the usage fallback subtracts the cached tokens to keep one meaning
-    for the stored column
+    for the stored column. prompt_ms and predicted_ms are the engine's own prefill
+    and decode times (both engines send llama.cpp's timings); usage has none.
 
     Args:
         data (dict): A parsed chat completion reply, or the final SSE chunk of one
 
     Returns:
-        The (prompt_n, predicted_n, cache_n) triple, all zero when neither block is present
+        The counts, all zero (and both times None) when neither block is present
     """
     timings = data.get("timings") or {}
     usage = data.get("usage") or {}
@@ -220,7 +235,7 @@ def _token_counts(data: dict[str, Any]) -> tuple[int, int, int]:
     cache_n = int(timings.get("cache_n", cached) or 0)
     prompt_n = int(timings.get("prompt_n", max(int(usage.get("prompt_tokens", 0)) - cache_n, 0)) or 0)
     predicted_n = int(timings.get("predicted_n", usage.get("completion_tokens", 0)) or 0)
-    return prompt_n, predicted_n, cache_n
+    return TokenCounts(prompt_n, predicted_n, cache_n, _ms(timings.get("prompt_ms")), _ms(timings.get("predicted_ms")))
 
 
 class Scheduler:
@@ -232,7 +247,8 @@ class Scheduler:
         placement (Placement)       : every model's GPUs and the masks
         spawner (Spawner)           : the process factory (asyncio_spawner in production)
         transport (AsyncBaseTransport | None): the httpx transport to reach children (None = network)
-        record_history (HistorySink | None) : receives (model, request_time, response_time, prompt_n, predicted_n, cache_n)
+        record_history (HistorySink | None) : receives (model, request_time, response_time, prompt_n, predicted_n, cache_n,
+                                              prompt_ms, predicted_ms)
         record_load (RecordLoadSink | None) : receives one dict per load the scheduler performs
         model_cache_bytes (CacheBytesProvider | None) : model -> (resident, total) page-cache bytes of its files
         clock (Callable[[], float]) : the wall clock every timestamp and wait is read from (tests advance a fake one)
@@ -1708,10 +1724,9 @@ class Scheduler:
         if not data or self._record_history is None:
             return
         try:
-            prompt_n, predicted_n, cache_n = _token_counts(data)
-            if prompt_n or predicted_n or cache_n:
-                await self._record_history(entry.model or "unknown", entry.request_time, self._clock(),
-                                           prompt_n, predicted_n, cache_n)
+            n = _token_counts(data)
+            if n.prompt_n or n.predicted_n or n.cache_n:
+                await self._record_history(entry.model or "unknown", entry.request_time, self._clock(), *n)
         except Exception:
             pass
 

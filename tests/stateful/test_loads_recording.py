@@ -11,6 +11,10 @@ records nothing. The tests that need several rows alternate A and B on GPU 0.
 
 The router-facing read is `LLMRouter.get_loads(model, limit)` (async, newest
 first, model "" for all), the counterpart of get_history.
+
+The history table beside it gains the engine's own prefill and decode times
+(`prompt_ms`, `predicted_ms` from the reply's timings), which `recent_rates`
+turns into /status's rolling per-model rates: the tests at the bottom.
 """
 
 from __future__ import annotations
@@ -848,3 +852,100 @@ def test_a_load_that_ends_with_nothing_resident_keeps_the_crash_mark() -> None:
         assert not ctx.router.scheduler.state.crashed
     finally:
         ctx.close()
+
+
+# Request timings and the rolling rates (/status's per-model "recent")
+
+def history(ctx: InprocRouter) -> list[dict[str, Any]]:
+    return ctx.run(ctx.router.get_history(limit=0))
+
+
+def record(ctx: InprocRouter, model: str, prompt_n: int, predicted_n: int,
+           prompt_ms: float | None, predicted_ms: float | None) -> None:
+    ctx.run(ctx.router.record_history(model, 1.0, 2.0, prompt_n, predicted_n, 0, prompt_ms, predicted_ms))
+
+
+def test_a_request_records_the_engines_times(ctx: InprocRouter) -> None:
+    """The fake's timings (prompt_ms 10, predicted_ms 20) land in the history row"""
+    fut = ctx.send("A")
+    ctx.wait_quiet(fut)
+    row = history(ctx)[0]
+    assert (row["model"], row["prompt_ms"], row["predicted_ms"]) == ("A", 10.0, 20.0)
+
+
+def test_token_counts_without_timings_have_no_times() -> None:
+    """usage alone carries no durations, and a time that is not a positive number is not one"""
+    from scheduler import _token_counts
+    usage = {"usage": {"prompt_tokens": 12, "completion_tokens": 3,
+                       "prompt_tokens_details": {"cached_tokens": 2}}}
+    assert _token_counts(usage) == (10, 3, 2, None, None)
+    odd = {"timings": {"prompt_n": 4, "predicted_n": 2, "prompt_ms": 0, "predicted_ms": True}}
+    assert _token_counts(odd)[3:] == (None, None)
+
+
+def test_init_history_db_adds_the_time_columns_to_an_old_db(ctx: InprocRouter) -> None:
+    """A history DB from before the times keeps its rows, with NULL times, and takes new ones"""
+    old = ctx.work_dir / "old-times" / "history.db"
+    old.parent.mkdir()
+    with sqlite3.connect(old) as db:
+        db.execute("CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, "
+                   "request_time REAL NOT NULL, response_time REAL NOT NULL, prompt_n INTEGER NOT NULL, "
+                   "predicted_n INTEGER NOT NULL, cache_n INTEGER NOT NULL DEFAULT 0)")
+        db.execute("INSERT INTO history (model, request_time, response_time, prompt_n, predicted_n) "
+                   "VALUES ('A', 1, 2, 300, 40)")
+    ctx.router._history_db_path = str(old)
+    ctx.router._history_db_ready = False
+    ctx.run(ctx.router.init_history_db())
+    assert [(r["prompt_ms"], r["predicted_ms"]) for r in history(ctx)] == [(None, None)]
+    assert ctx.run(ctx.router.recent_rates())["A"] == {"decode_tok_s": None, "decode_n": 0,
+                                                       "prefill_tok_s": None, "prefill_n": 0}
+    record(ctx, "A", 300, 40, 100.0, 400.0)
+    assert ctx.run(ctx.router.recent_rates())["A"]["decode_tok_s"] == 100.0
+
+
+def test_recent_rates_are_token_weighted_over_the_window(ctx: InprocRouter) -> None:
+    """Σ tokens / Σ ms over the last RATE_WINDOW timed requests, so a short reply barely moves it"""
+    from router import RATE_WINDOW
+    for _ in range(RATE_WINDOW):             # pushed out of the window by the ones after it
+        record(ctx, "A", 1000, 100, 100.0, 100.0)
+    for _ in range(RATE_WINDOW - 1):
+        record(ctx, "A", 1000, 100, 1000.0, 2000.0)
+    record(ctx, "A", 1000, 2, 1000.0, 1.0)  # a 2-token reply at 2000 tok/s
+    rates = ctx.run(ctx.router.recent_rates())["A"]
+    decode_tokens, decode_ms = 100 * (RATE_WINDOW - 1) + 2, 2000.0 * (RATE_WINDOW - 1) + 1.0
+    assert rates["decode_n"] == rates["prefill_n"] == RATE_WINDOW
+    assert rates["decode_tok_s"] == round(1000.0 * decode_tokens / decode_ms, 1)
+    assert rates["prefill_tok_s"] == 1000.0
+    assert ctx.run(ctx.router.recent_rates())["B"]["decode_n"] == 0
+
+
+def test_prefill_counts_only_requests_that_read_a_real_prompt(ctx: InprocRouter) -> None:
+    """A near-total cache hit (prompt_n below RATE_MIN_PREFILL) and an untimed reply are left out"""
+    from router import RATE_MIN_PREFILL
+    record(ctx, "A", 2000, 50, 1000.0, 500.0)
+    record(ctx, "A", RATE_MIN_PREFILL - 1, 50, 100.0, 500.0)
+    record(ctx, "A", 2000, 50, None, None)
+    rates = ctx.run(ctx.router.recent_rates())["A"]
+    assert (rates["prefill_tok_s"], rates["prefill_n"]) == (2000.0, 1)
+    assert (rates["decode_tok_s"], rates["decode_n"]) == (100.0, 2)
+
+
+def test_recent_rates_follow_new_rows_and_a_reset(ctx: InprocRouter) -> None:
+    """The cached rates are dropped when a request is recorded and when the history is reset"""
+    record(ctx, "A", 1000, 100, 1000.0, 1000.0)
+    assert ctx.run(ctx.router.recent_rates())["A"]["decode_tok_s"] == 100.0
+    record(ctx, "A", 1000, 300, 1000.0, 1000.0)
+    assert ctx.run(ctx.router.recent_rates())["A"]["decode_tok_s"] == 200.0
+    ctx.run(ctx.router.reset_history())
+    assert ctx.run(ctx.router.recent_rates())["A"]["decode_n"] == 0
+
+
+def test_status_serves_the_recent_rates(ctx: InprocRouter) -> None:
+    """GET /status's per-model "recent" is recent_rates' row, for every configured model"""
+    fut = ctx.send("A")
+    ctx.wait_quiet(fut)
+    models = ctx.run(ctx.router.status_report(stats=False))["models"]
+    assert set(models) == set(MODELS)
+    assert models["A"]["recent"]["decode_n"] == 1
+    assert models["A"]["recent"]["decode_tok_s"] == round(1000.0 * history(ctx)[0]["predicted_n"] / 20.0, 1)
+    assert models["C"]["recent"] == {"decode_tok_s": None, "decode_n": 0, "prefill_tok_s": None, "prefill_n": 0}

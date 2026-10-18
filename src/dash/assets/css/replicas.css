@@ -3,10 +3,7 @@
    Copyright (c) 2026 Niko1221 and the Strata contributors, see src/chat/assets/NOTICE.md), on the
    /webui palette. */
 
-.replicas-card { flex-shrink: 0; max-height: 46vh; }
-.replica-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 0.75rem;
-                overflow-y: auto; min-height: 0; }
-.replicas-sum { font-size: 0.72rem; opacity: 0.6; }
+.replica-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 0.75rem; min-height: 0; }
 .rp-card { display: flex; flex-direction: column; gap: 0.5rem; padding: 0.75rem; border-radius: 12px;
            background: var(--base); border: 1px solid color-mix(in srgb, var(--overlay0) 60%, transparent); min-width: 0; }
 .rp-head { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; min-width: 0; }
