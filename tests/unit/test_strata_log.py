@@ -133,3 +133,64 @@ def test_labels_not_positions(tmp_path: Path) -> None:
     assert s.draft_head_mib == 218 and s.auto_slots == 10117
     assert s.slots == 13215 and s.cache_gib == 25.09
     assert s.free_after_load_mib == 510
+
+
+# Review round 1 (2026-10-18). These pin defects found in review; the fixer does not edit them.
+
+EARLIER = ("[strata] 2026-10-18 08:00:00 engine started: /opt/strata/engine/strata --serve\n"
+           "strata generate: expert cache auto: 26.16 GiB free, 620 MiB reserved (+218 MiB for the draft head) -> 10220 slots\n"
+           "strata generate: expert cache 13346 slots, 25.34 GiB of VRAM; policy is\n"
+           "strata serve: 508 MiB of VRAM free with everything loaded\n")
+
+
+def _junk(n: int) -> str:
+    """n bytes of unrelated lines"""
+    line = "strata serve: prompt 16 tokens = 0 reused + 16 read in 174 ms (91.8 tok/s)\n"
+    return (line * (n // len(line) + 1))[:n]
+
+
+def test_sizing_lines_right_after_a_marker_far_from_the_end(tmp_path: Path) -> None:
+    """The last marker > 1 MiB from the end, its sizing lines right after it: the
+    reader must resume exactly at the line after the marker, not bytes past it"""
+    p = tmp_path / "far.log"
+    p.write_text(_junk(200000) + EARLIER + MARKER + "\n" + AUTO + "\n" + SLOTS + "\n" + FREE + "\n" + _junk((1 << 20) + 12345))
+    s = sizing(p)
+    assert s is not None
+    assert s.started == "2026-10-18 10:00:00"
+    assert (s.auto_free_gib, s.auto_reserve_mib, s.draft_head_mib, s.auto_slots) == (25.91, 620, 218, 10117)
+    assert (s.slots, s.cache_gib, s.free_after_load_mib) == (13215, 25.09, 510)
+
+
+@pytest.mark.parametrize("boundary", [4096, 65536, 1 << 20])
+def test_a_marker_across_a_block_boundary_is_found(tmp_path: Path, boundary: int) -> None:
+    """Wherever the last marker falls relative to a read-block boundary (any power-of-two
+    block size), it is found, and the earlier start's values never come back"""
+    start = MARKER + "\n" + AUTO + "\n" + SLOTS + "\n" + FREE + "\n"
+    sizing_len = len(start) - len(MARKER) - 1
+    step = max(1, len(MARKER) // 12)
+    for n in range(boundary - sizing_len - len(MARKER) - 8, boundary - sizing_len + 8, step):
+        p = tmp_path / f"cross-{boundary}-{n}.log"
+        p.write_text(_junk(3 * boundary) + EARLIER + start + _junk(n))
+        s = sizing(p)
+        assert s is not None, n
+        assert (s.started, s.auto_slots, s.slots, s.free_after_load_mib) == \
+            ("2026-10-18 10:00:00", 10117, 13215, 510), n
+        p.unlink()
+
+
+def test_a_later_cards_free_line_does_not_replace_the_primarys(tmp_path: Path) -> None:
+    """A layer split prints "strata serve: CUDA<n>: N MiB of VRAM free with everything
+    loaded" (and its LOW form, which recommends --vram-reserve-later-mib) after the
+    primary card's line: free_after_load_mib, low and the recommendation are CUDA0's"""
+    p = tmp_path / "split.log"
+    p.write_text("\n".join([
+        MARKER, AUTO, SLOTS, FREE,
+        "strata serve: CUDA1: 640 MiB of VRAM free with everything loaded",
+        "strata serve: CUDA2: 140 MiB of VRAM free with everything loaded - LOW: its window graphs are "
+        "captured on first use and need room too, and a full card can stall a request; add "
+        "--vram-reserve-later-mib 992 to the config's args (or lower --max-context)",
+    ]) + "\n")
+    s = sizing(p)
+    assert s is not None
+    assert s.free_after_load_mib == 510
+    assert s.low is False and s.recommended_reserve_mib is None

@@ -99,3 +99,30 @@ def test_empty_and_unrelated_text() -> None:
         assert f.devices == []
         assert f.projected_mib is None and f.free_mib is None
         assert f.host is None
+
+
+# Review round 1 (2026-10-18). These pin defects found in review; the fixer does not edit them.
+
+def test_padded_columns_and_two_devices() -> None:
+    """common_memory_breakdown_print pads every column to its widest cell (common/fit.cpp at
+    27c7a769d): a nearly full card and a second, smaller device get runs of spaces"""
+    text = "\n".join([
+        "0.00.191.550 I common_memory_breakdown_print: | memory breakdown [MiB]   | total   free     self   model   context   compute    unaccounted |",
+        "0.00.191.552 I common_memory_breakdown_print: |   - ROCm0 (AI PRO R9700) | 32624 =  900 + (29991 = 17816 +    9366 +    2808) +        1733 |",
+        "0.00.191.552 I common_memory_breakdown_print: |   - ROCm1 (RX 560)       |  4096 = 3900 + (  150 =   100 +      30 +      20) +          46 |",
+        "0.00.191.553 I common_memory_breakdown_print: |   - Host                 |                  20427 = 18827 +       0 +    1600                |",
+        "0.00.207.170 I common_params_fit_impl: projected memory use with initial parameters [MiB]:",
+        "0.00.207.171 I common_params_fit_impl:   - ROCm0 (AI PRO R9700):  32624 total,  29991 used,  -29091 free vs. target of   1024",
+        "0.00.207.172 I common_params_fit_impl:   - ROCm1 (RX 560)      :   4096 total,    150 used,    3750 free vs. target of   1024",
+        "0.00.207.179 I common_params_fit_impl: projected to use 30141 MiB of device memory vs. 4800 MiB of free device memory",
+    ])
+    f = parse(text)
+    assert f.no_oracle is False and f.reason is None
+    assert (f.projected_mib, f.free_mib) == (30141, 4800)
+    assert [d.name for d in f.devices] == ["ROCm0 (AI PRO R9700)", "ROCm1 (RX 560)"]
+    a, b = f.devices
+    assert (a.total_mib, a.free_mib, a.self_mib) == (32624, 900, 29991)
+    assert a.terms == {"weights": 17816, "kv": 9366, "compute": 2808, "unaccounted": 1733}
+    assert (b.total_mib, b.free_mib, b.self_mib) == (4096, 3900, 150)
+    assert b.terms == {"weights": 100, "kv": 30, "compute": 20, "unaccounted": 46}
+    assert f.host == {"weights": 18827, "kv": 0, "compute": 1600}

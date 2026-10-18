@@ -69,3 +69,14 @@ def test_strata_reported_non_int_values() -> None:
         r = strata_reported(s)
         assert r.expert_slots is None
         assert r.expert_cache_mib is None and r.vram_free_mib is None
+
+
+# Review round 1 (2026-10-18). These pin defects found in review; the fixer does not edit them.
+
+def test_strata_reported_malformed_stats_do_not_raise() -> None:
+    """extras or engine that is not a dict (None, a string, a list) reads as absent"""
+    for s in ({"extras": None}, {"extras": "x"}, {"extras": []}, {"extras": {"engine": None}},
+              {"extras": {"engine": "x"}}, {"extras": {"engine": [1]}}, "not a dict"):
+        r = strata_reported(s)
+        assert (r.expert_slots, r.expert_cache_mib, r.vram_free_mib, r.arena_mib, r.context) == \
+            (None, None, None, None, None)
