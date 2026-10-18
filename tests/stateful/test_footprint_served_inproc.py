@@ -244,3 +244,59 @@ def test_a_reload_starts_the_correction_at_the_swap(h: Inproc) -> None:
     expected = {"vram": pytest.approx(80.0 / proj), "samples": 1}
     assert during == expected, f"mid-reload, the new replica's sample was folded into the old EWMA: {during}"
     assert after == expected, f"the new config's sample did not survive the reload: {after}"
+
+
+# ---------------------------------------------------------------------------
+# P3-6 review 2: one test per defect (docs/reviews/p3-6-review-2.md)
+# ---------------------------------------------------------------------------
+
+
+def test_status_footprint_compares_a_two_replica_model_like_with_like(h: Inproc) -> None:
+    """Review 2, finding 1: the round-1 fix made the correction per replica, but
+    /status's block still sets one replica's projection beside the p95 of the
+    replicas' sum, so a two-replica model whose replicas each measure exactly
+    40 MiB reads twice its projection there while its correction says 40/proj.
+    The block's two numbers must compare like with like: their ratio is the
+    correction."""
+    from core.fakeproc import FakeWorld as ProcWorld
+    from footprint.sampler import FootprintSampler
+
+    write_inproc_model(h.work_dir, "A", {**h.models["A"], "instances": 2})
+    h.run(h.router.reload())
+    pw = ProcWorld(h.work_dir / "proc", h.work_dir / "sys")
+    pw.spawn("A", 9001, 500, vram=40 * MiB)
+    pw.spawn("A", 9003, 700, vram=40 * MiB)
+    s = FootprintSampler(proc_root=pw.proc_root, sysfs_root=pw.sysfs_root, on_sample=h.router.footprint_sample)
+    h.router.footprint_sampler = s
+    s.sample(pw.snapshot())
+    fp = h.run(h.router.status_report())["models"]["A"]["footprint"]
+    assert fp["correction"] == pytest.approx(40.0 / fp["projected_vram_mib"])
+    assert fp["measured_vram_p95_mib"] / fp["projected_vram_mib"] == pytest.approx(fp["correction"]), (
+        f"/status sets measured {fp['measured_vram_p95_mib']} MiB (both replicas) beside projected "
+        f"{fp['projected_vram_mib']:.2f} MiB (one replica)")
+
+
+def test_a_ready_replica_holding_no_vram_does_not_fold_a_zero(h: Inproc) -> None:
+    """Review 2, finding 2 (round 1's nitpick 3): a ready replica whose worker
+    has exited under its live supervisor (llama-server's router mode keeps the
+    supervisor up and only flags the failure) is still ready and alive to the
+    scheduler, so every 5 s sample measures 0 VRAM for it and folds a ratio of
+    0 into the EWMA: 20 % of the correction per sample, about 93 % in a minute,
+    for a fault of the replica, not of the estimate. A sample whose trees hold
+    no VRAM is not a measurement of the projection and must leave the
+    correction as it was."""
+    from core.fakeproc import FakeWorld as ProcWorld
+    from footprint.sampler import FootprintSampler
+
+    pw = ProcWorld(h.work_dir / "proc", h.work_dir / "sys")
+    pw.spawn("A", 9001, 500, vram=40 * MiB)
+    s = FootprintSampler(proc_root=pw.proc_root, sysfs_root=pw.sysfs_root, on_sample=h.router.footprint_sample)
+    h.router.footprint_sampler = s
+    s.sample(pw.snapshot())
+    before = h.run(h.router.footprint_report())["models"]["A"]["correction"]
+    assert before is not None and before["vram"] > 0
+    pw.worker_exits(9001)  # the supervisor stays: the replica is still ready and alive
+    s.sample(pw.snapshot())
+    assert s.report()["models"]["A"]["vram_bytes"]["last"] == 0
+    after = h.run(h.router.footprint_report())["models"]["A"]["correction"]
+    assert after == before, f"a 0 VRAM sample was folded in as a ratio of 0: {before} -> {after}"

@@ -827,6 +827,32 @@ def test_a_sample_stamped_at_the_cutoff_gets_no_point_or_hook(make, clock):
     assert calls[-1][1]["t"] == clock.now
 
 
+def test_a_forget_between_the_points_and_the_hook_keeps_the_stale_point_out(make):
+    """P3-6 review 2: the cutoff is checked when the point is appended, under
+    the lock, but the hooks run after the lock is released, one model at a
+    time. A ``forget`` landing in between (the reload's swap, on the event
+    loop, while this thread runs an earlier model's hook: an estimate on a
+    GGUF cache miss) has already dropped the window and the correction, and
+    the stale point then reaches the hook anyway, seeding the new config's
+    correction with the old shape's bytes. The docstring's promise is that a
+    sample read before the forget but delivered after it gives no point."""
+    calls = []
+
+    def hook(model, point):
+        calls.append(model)
+        if len(calls) == 1:
+            # the swap lands while the first model's hook runs
+            s.forget([m for m in ("dense", "moe") if m != model])
+
+    s = make(on_sample=hook)
+    s.sample(snapshot(BOTH))
+    first = calls[0]
+    other = "moe" if first == "dense" else "dense"
+    assert other not in s.report()["models"], "forget dropped the window"
+    assert calls == [first], (
+        f"{other}'s point was read before the forget and reached the hook after it: {calls}")
+
+
 def test_the_published_sampler_global_declares_a_type_that_resolves():
     """``api.footprint_sampler`` is the handle P3-6 serves ``report()`` from, and
     its declared type must resolve. A module annotation is not decorative: PEP
