@@ -32,10 +32,11 @@ A router that sits in front of your `llama.cpp`'s server that handles seamless m
 - **`benchmark-throughput.py`** measures prompt-processing and token-generation tok/s per model at concurrency 1 and each model's parallel-slot count.
 - **`benchmark-prompt-cache.py`** measures how much of a prompt llama.cpp reuses instead of reprocessing (`--instance-url` + `--model`): a reuse pass covering repeat, next turn, eviction and `cache_prompt=false`, then a capacity pass that holds N long conversations and revisits each one.
 
-Two more scripts are not benchmarks and need `httpx` (the router's own venv has it):
+Three more scripts are not benchmarks and need `httpx` (the router's own venv has it):
 
 - **`soak-exercise.py`** is the post-deploy check of the scheduler paths on real weights: swaps through every model, a client dropped mid-stream (GPU and llama.cpp slot freed), an unload while `GET /status` polls, `kill -9` of a llama.cpp and a Strata leader (whole tree gone, next request reloads), and with `--stop` a SIGTERM that leaves no engine process and the card at baseline. It takes the GPU for the duration.
 - **`p3-session.py`** starts one phase of one P3/P3.5 card as a Hermes session on the local models (see `docs/p3-local-build.md`).
+- **`fit-diff.py`** runs `llama-fit-params` for the given models (all of them by default) and prints, per model, the oracle's per-term MiB against the router's own footprint estimate (rows, tier totals, and the estimate-only terms the oracle has no row for). It takes the GPU for the duration, so it is a hardware step, not part of a build.
 
 ## Tests
 
