@@ -23,8 +23,9 @@ output at capture time.
 ## fit/
 
 `llama-fit-params` per llama.cpp model on the empty card, argv built from
-`/opt`'s `presets.ini` (`[*]` + the model's section, minus `ngl`, which aborts
-a fit), env `CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0
+`/opt`'s `presets.ini` as it was before P2.5 (`[*]` + the model's section,
+minus `ngl`, which aborts a fit; a fresh capture, P3-7, builds it from the
+engine's `defaults` + the model file's `[args]`), env `CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0
 GGML_VK_VISIBLE_DEVICES=1` as the router masks a replica (ROCm through the
 ROCm build, the others through the Vulkan build). Each file's first lines
 are the exact command and env.

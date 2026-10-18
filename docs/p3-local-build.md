@@ -1,183 +1,110 @@
-# P3 + P3.5 built by the local models
+# P3 + P3.5: how the cards are built
 
-The local models build P3 (footprint, advisory) and P3.5 (reload cost) through
-the deployed `/opt` router. That build is also the P2 soak traffic and, once the
-recorders land, the first P3/P3.5 data. Scope and exit criteria are in
-`phased-plan.md`; the ledger and terms are in `scheduler-budgets.md`. This file
-is the work breakdown: which model does which step, and why each step changes
-models.
+Scope and exit criteria are in `phased-plan.md`, and the ledger and terms in
+`scheduler-budgets.md`. This file is the work breakdown: the cards, who builds
+them, and the rules every build session carries.
 
-## Roles
+**Status (2026-10-18).** Done and deployed:
+- P3.5-1 and P3.5-2, the recorders;
+- P3-0, the fdinfo gate, passed on all three engines;
+- P3-1, P3-2 and P3-3;
+- P3-4, the estimator, merged 2026-10-16.
 
-The Order table names **tiers**, not models; `TIERS` in `scripts/p3-session.py`
-maps each tier to the model serving it, so a model swap is one line there. All
-three models pin GPU 0 at `MAX_MODELS_PER_GPU = 1`, so **every change of tier is
-a swap** (measured: 27B ~4-8 s, 35B-A3B ~9 s cold, Flash-Next ~17-23 s; the
-`loads` table records every one since the 2026-10-10 deploy).
+Open: P3-5 to P3-8. Their cards below were rewritten on 2026-10-18 against the
+code as it is after P2.5 to P2.8. The cards for the finished work are kept as
+the specs they were built from.
 
-| Tier | Model now | Engine | Why this tier | Role |
-|---|---|---|---|---|
-| strong | `Qwen3.8-Flash-Next` | Strata | strongest (~Haiku); 200k context, ~63 tok/s | **Reviewer** of most cards; implementer of the cards that are mostly reasoning (fdinfo investigation, KV math) |
-| mid | `Qwen3.8-27B` | llama.cpp Vulkan | thinking, tuned for low token use; fully in VRAM, ~40 tok/s; best of the three on agentic, tool-use and coding benchmarks; 200k per slot | **Implementer** of most cards; writes the tests that need reasoning |
-| fast | `Qwen3.6-35B-A3B` | llama.cpp Vulkan | MoE (~3B active), thinking, so the thinking costs little wall time; the preset's sampling (temp 0.6, top-p 0.95) is Qwen's thinking-mode set; fully in VRAM; 200k per slot, 3 slots | **Test writer** from the card's spec; reviewer of P3-4. Writing tests from a spec is reasoning work: P3.5-2's non-thinking tests missed spec cases Claude had to add |
-| fast-nothink | `Qwen3.6-35B-A3B` | llama.cpp Vulkan | the same model with thinking off and Qwen's non-thinking sampling (temp 0.7, top-p 0.8, sent per request) | **Implementer** of the fully specified cards (parsers against fixture lines, endpoint wiring, dashboard, docs), and so their fix rounds |
+## How the cards are built (from 2026-10-16)
 
-The roles were first assigned the other way round (27B as the
-instruction-follower, Coder-Next as the coder); card P3.5-1 ran that way, and
-Coder-Next's implement session misread `mincore(2)` and stalled. From P3.5-2 on
-the table uses the tiers above. The fast tier has since moved from
-`Qwen3-Coder-Next` (Qwen3, llama.cpp ROCm, partly in system RAM, ~25 tok/s) to
-`Qwen3.6-35B-A3B`. Coder-Next stays in `/opt`'s config as a non-tier model: it
-is the only ROCm engine, and P3-0's hardware step needs it loaded for the ROCm
-case. If it ever leaves the config, run another model on the ROCm build first.
+One card is one short branch, cut from `amd-monitoring-param-tags` and merged
+back with `--no-ff`, the way P2.5 to P2.8 were. The separation that mattered in
+the first cards stays:
 
-## Why the model changes
+1. **Tests first, from the card alone.** Whoever writes the tests has not seen
+   an implementation, and they are committed before implementing starts.
+   Failing tests fail only for the missing implementation, never for a broken
+   fixture, before they go to a local model.
+2. **Implement** against the committed tests. A test is edited only if it
+   contradicts the card, and a comment beside it says so.
+3. **Review** by someone other than the implementer: `/code-review` with the
+   branch as the target, and each defect a failing test. Then fix and review
+   again until a round finds nothing.
+4. **Merge** after a trial merge onto the integration tip passes
+   `pytest tests -m "not gpu"`. The parent session merges and records it in the
+   plan.
 
-Each card runs the same phases, each as a **fresh session** on the named
-model (fresh context also suits the small models):
+Who does what (Andrew's assignment of 2026-10-16):
+- **Qwen3.8-27B (Q5_K_M)** implements, and writes tests where the card is
+  mechanical, through external-subagents' `delegate` (a code job in a
+  sandboxed worktree on `esa/<job>`; the parent reviews and cherry-picks the
+  branch).
+- **Qwen3.8-Flash-Next** does scaffolding, research and extraction (e.g.
+  picking fixture lines out of a log). It has one KV slot and a noisy quant,
+  so each job gets a narrow prompt and its own output file, and the file is
+  checked before anything relies on it.
+- **Haiku, Sonnet or Opus** do the rest, each advised by the next tier up.
 
-1. **Tests** (the card's tests tier): write failing tests from the card's spec alone, without
-   seeing an implementation. Tests written by the implementer test what was
-   built, not what was asked. The session does not commit: Claude reviews the
-   tests against the spec, fixes them up if needed, and commits them.
-2. **Implement** (the card's implementer): make the tests pass. No test edits
-   except to fix one that contradicts the spec, said so in a comment beside
-   it. No commit.
-3. **Review** (strong, or another tier where strong implemented): the
-   uncommitted work against the spec. A model does not review its own diff.
-   The reviewer owns the tests and only the tests: each defect becomes a test
-   that fails on the tree (an invariant in the Hypothesis machines where the
-   defect is one case of a rule, with the found sequence pinned beside it),
-   and the finding in `docs/reviews/<card>.md` under `## Round <n>` names those
-   tests, the file:line and why it matters, not the fix. Probes are written
-   into `tests/stateful/` from the start, and a later round reads only the
-   latest round of the review file: the suite checks the earlier outcomes. A
-   round with no findings commits the work, the tests and the review file.
-4. **Fix** (the implementer): make the latest round's tests pass by changing
-   the implementation, never the tests, and append the outcome under each
-   finding. A test it thinks is wrong stays failing with `Outcome: disputed`,
-   and the next review round corrects it or says why it stands. No commit; the
-   next review round checks the outcomes and the whole of the work again.
+The local models need the router running. A job holds a lease on its model,
+so while it runs a request for a model that would evict it gets a 409
+`model_leased` instead of a swap. Run cards **one at a time**: two cards on two
+local models is P4's thrash test, not build traffic.
 
-The split is there because prose findings were lossy: the reviewer built its
-repros as scripts in `/tmp` and threw them away, the fixer rewrote them as
-pins of its own reading, and twice an `Outcome:` its own pins passed was not
-true (P3.5-2 rounds 3 and 5). A failing test the fixer cannot edit pins the
-defect, and it cannot be a misremembered claim.
+*Retired:* the 2026-10-08 to -10 process, with `scripts/p3-session.py`, the
+strong/mid/fast tier table and the pi `p3-guard.ts` extension (now
+`~/.pi/agent/extensions/p3-guard.ts-DO-NOT-LOAD`, so nothing enforces it). The
+launcher still hardcodes the deleted `p3-footprint` branch and refuses to run.
+What it taught is kept in the rules above. Prose findings were lossy, so a
+defect is a failing test the fixer cannot edit. And a model does not review
+its own diff.
 
-Review and fix alternate until a review round finds nothing, so a second or
-third round is the same two commands again, not a new phase.
+## Rules for every build session (put these in the brief)
 
-That is three or four swaps per card, about 40 over the plan, each one a
-recorded load once card 1 lands. The swaps are not an artifact: they are the
-separation between who specifies, who builds and who checks.
-
-## Guardrails (put these in every session's prompt)
-
-- Work in `~/src/vendor/llama-server-router` on branch `p3-footprint`. **Never
-  touch `/opt`, never restart or signal the router**: the session runs on it.
-- Run only `.venv/bin/python -m pytest tests -m "not gpu"` (the repo's own
-  venv). A new dependency goes in `docker/requirements.txt` (or
-  `tests/requirements.txt`) and is installed into that `.venv` only; `/opt`'s
-  venv gets it at deploy.
-- **Never** run `pytest -m gpu`, `run_tests.sh`, `scripts/benchmark-*.py`,
-  `scripts/soak-exercise.py`, or anything else that loads or unloads a model,
-  or calls `/models/load`, `/models/unload` or another model's chat endpoint:
-  they take the GPU from the session's own model.
-- Do not add `.hermes.md` or `AGENTS.md`: Hermes loads only one project context
-  file, and these sessions rely on `CLAUDE.md` being that file (pi loads
-  `CLAUDE.md` natively; the same rule keeps the two agents on one file).
+- Work in the card's own worktree and branch. Commit there in the repo's
+  style (`(feat)`, `(test)`, `(fix)`, `(docs)`, message prefixed with the card
+  id). Never merge.
+- **Never touch `/opt`, never start, restart or signal the router.** The
+  local models run on it.
+- Run only the repo's `.venv/bin/python -m pytest tests -m "not gpu"`. A new
+  dependency goes in the root `requirements.txt` (or `tests/requirements.txt`)
+  and into that `.venv` only; `/opt`'s venv gets it at deploy.
+- **Nothing that takes or changes the GPU.** That means:
+  - `pytest -m gpu`, `run_tests.sh`, `scripts/benchmark-*.py`,
+    `scripts/soak-exercise.py`, `scripts/fdinfo-probe.py`, `llama-fit-params`;
+  - `/models/load` or `/models/unload`, `POST /router/reload`, a SIGHUP;
+  - a lease with `load`, a `force`;
+  - a chat request for a model other than the session's own.
+- Wait on a task's exit code or notification, never on a grep of its output.
 - A claim about this box (filesystem, user id, kernel or driver behavior) goes
   into a test, comment or commit message only with the command that showed it
-  and its output, run with the terminal tool in this checkout. The first
-  session reported uid 0 and DONTNEED dropping pages on `/tmp`; the box runs
-  as uid 1000 and `/tmp` is tmpfs, where DONTNEED drops nothing.
-- Stay inside the card. If the spec is wrong or something outside it blocks
-  you, stop and say so in your final message (a reviewer: in the review file)
-  instead of redesigning.
-- Cards run **one at a time**. Two sessions on different models alternate
-  swaps on every request; that is P4's thrash test, not build traffic.
-- Commit only when your phase says to: the one commit a session makes is a
-  review round with no findings committing the card's work, message prefixed
-  with the card id, e.g. `(feat) P3.5-1: ...`. The commit style is the repo's
-  (`(feat)`, `(test)`, `(fix)`, `(docs)`).
-- Deploys to `/opt` and the hardware steps are done by Andrew or Claude, never
-  by a session.
+  and its output.
+- Stay inside the card. If the card is wrong or something outside it blocks
+  you, stop and say so in the final report instead of redesigning.
+- Do not add `.hermes.md` or `AGENTS.md`; `CLAUDE.md` is the one project
+  context file every agent loads.
+- Deploys and hardware steps are done by Andrew or the parent session, never
+  by a build session.
 
 ## Order
 
 Recorders first, so every later swap and load is data.
 
-| # | Card | Tests | Implement | Review |
-|---|---|---|---|---|
-| 1 | P3.5-1 page-cache residency | mid | fast | strong |
-| 2 | P3.5-2 load-event recorder | fast | mid | strong |
-| — | **deploy** (cards 1-2), **done 2026-10-10** (`452b6d7`); every later swap is recorded | | | |
-| 3 | P3-0 fdinfo probe (gate) | — | strong | mid |
-| — | **hardware**, **done 2026-10-10** (gate passes on all three engines): probe with `--dump` while 27B and Coder-Next are each loaded, fixtures into `tests/fixtures/proc/`; `llama-fit-params` once per llama.cpp model on an empty card, output into `tests/fixtures/fit/` | | | |
-| 4 | P3-1 process-tree ledger | fast | mid | strong |
-| 5 | P3-2 footprint sampler | fast | mid | strong |
-| — | **deploy** (cards 3-5), **done 2026-10-10** (`0664e96`, by Claude); footprints accumulate | | | |
-| 6 | P3-3 GGUF reader | fast | mid | strong |
-| 7 | P3-4 estimator (weights, KV per layer, buffers) | mid | strong | fast |
-| 8 | P3-5 engine log parsers | mid | fast-nothink | strong |
-| 9 | P3-6 `GET /router/footprint` | mid | fast-nothink | strong |
-| 10 | P3-7 fit-oracle diff script | fast | mid | strong |
-| 11 | P3-8 dashboard tile + docs | — | fast-nothink | strong |
-| — | **deploy** (no new runtime dependency: P3-3 parses GGUF itself); hardware exit checks; collection | | | |
+| # | Card | State |
+|---|---|---|
+| 1 | P3.5-1 page-cache residency | done, deployed 2026-10-10 (`452b6d7`) |
+| 2 | P3.5-2 load-event recorder | done, deployed 2026-10-10 |
+| 3 | P3-0 fdinfo probe (gate) | done; hardware step passed on all three engines 2026-10-10 |
+| 4 | P3-1 process-tree ledger | done, deployed 2026-10-10 (`0664e96`) |
+| 5 | P3-2 footprint sampler | done, deployed 2026-10-10 |
+| 6 | P3-3 GGUF reader | done |
+| 7 | P3-4 estimator | done, merged 2026-10-16 (`4b05e65`), implemented by the 27B |
+| 8 | P3-5 engine-reported terms + log parsers | open: needs one fixture capture first (see the card) |
+| 9 | P3-6 footprint in `/status`, `/metrics` and `GET /router/footprint` | open |
+| 10 | P3-7 fit-oracle diff | open; its **run** is a hardware step (fresh fits for the deployed files) |
+| 11 | P3-8 dashboard + docs | open |
+| — | **deploy**, then the exit checks (see "After the build") | |
 
-Card 3 is a gate: if fdinfo does not report a Vulkan `llama-server`'s VRAM,
-cards 4-5 change and the session stops and reports instead of building.
-
-## Running a phase
-
-The router must be up (`/opt`, started by hand with `run.sh`). Sessions run
-under pi: `pi-local-models` (`~/.pi/agent/local-models.json`) discovers the
-router's models as provider `local-model`, and two extensions in
-`~/.pi/agent/extensions/` do what Hermes's toolsets did: `todo.ts` (pi's own
-example, the `todo` tool) and `p3-guard.ts`, which enforces the Guardrails
-instead of asking the model to remember them. The guard activates on `P3_CARD`
-and blocks the GPU-taking commands, `/opt`, process signals, history-rewriting
-git, writes to `AGENTS.md`/`.hermes.md`/`.pi/`, and `git commit` outside a
-review phase (`P3_PHASE`); a review writes only `tests/` and its review file
-in the repo, and a fix nothing under `tests/` (its write/edit tools and shell
-redirects; the launcher snapshots `tests/` when a fix starts and tells the next
-review which files changed anyway). A tier's thinking and sampling reach
-requests through the guard too (pi has no command-line knob for either):
-`P3_THINKING=off` makes it send `chat_template_kwargs.enable_thinking=false`,
-and `P3_SAMPLING` (JSON, e.g. `{"temperature": 0.7, "top_p": 0.8}`) is merged
-into every request body, which llama.cpp prefers over the preset's sampling;
-the launcher sets both from `TIERS` (`fast-nothink` uses both). Hermes takes
-only `--reasoning`, so `--hermes` runs a tier's sampling at the preset's. `--hermes` runs
-the phase under Hermes as before (`~/.hermes/config.yaml` provider
-`llama-server-router`). Then, on `p3-footprint`:
-
-```bash
-scripts/p3-session.py P3.5-2 tests          # fast; then Claude reviews and commits the tests
-scripts/p3-session.py P3.5-2 implement      # mid
-scripts/p3-session.py P3.5-2 review         # strong; commits if it finds nothing
-scripts/p3-session.py P3.5-2 fix            # mid again; then review, fix, ... until a review commits
-```
-
-The launcher builds the prompt from this file (the phase's task, the
-Guardrails section and the card's section), picks the model from the Order
-table through `TIERS`, and starts `pi` in the repo with only the
-`read,bash,edit,write,grep,find,ls,todo` tools, the prompt as the first
-message, and the session named `<card> <phase> r<round>` (under `--hermes`:
-`hermes chat` with `--checkpoints`, the `terminal,file,todo` toolsets and the
-tier's `--reasoning` level). It refuses another branch, a phase the card
-does not have (`—`), tests or implement on a dirty tree (the previous step is
-not committed), review or fix on a clean one (nothing to review), and fix
-before a review round. It numbers the round from the `## Round` headings in
-the review file. `--print` shows the prompt without starting anything.
-`<card> snapshot` retakes the `tests/` snapshot: run it after fixing a round by
-hand (no fix session), or the next review reports the previous review's own
-test changes as tampering. The
-separation between phases is by model and fresh context (pi keeps no memory
-across sessions; Hermes's persistent memory may carry something across, which
-is acceptable). There is no checkpointing under pi yet: every phase starts
-from a commit, so git is the rollback; `pi install npm:pi-hooks` (its
-`checkpoint` extension) is the later option.
+P3-5 to P3-8 land after P2.8-3, so P3-6's routes are `client` scope and the
+scripts that read them send `ROUTER_API_KEY`.
 
 ## Cards
 
@@ -196,15 +123,15 @@ sums its files; a missing path is reported, not raised.
 
 Also `model_files(model_id, config) -> list[Path]`: for llama.cpp, the preset's
 `model` plus its split shards (`-00001-of-0000N` siblings) and `mmproj` if set;
-for Strata, every path-valued arg in the `strata-config` JSON that exists
+for Strata, every path-valued arg in the model's engine JSON (the model file's `config`, read as `StrataRef.args`) that exists
 (`--pack`, `--native`, `--ple-gguf`, `--mtp`, `--expert-profile`). Tests against
-`examples/` and a temp Strata JSON.
+`examples/` and a temp Strata JSON. *(2026-10-18: a split `--native` GGUF's later shards are missed; see `phased-plan.md`, P3.5.)*
 
 ### P3.5-2 load-event recorder
 
 A `loads` table in the history DB (migrated by `init_history_db` like `cache_n`
 was): `ts`, `model`, `engine`, `gpus`, `trigger` (`request` | `explicit` |
-`reload_after_crash`), `outcome` (`ok` | `failed` | `cancelled`), `error`,
+`reload_after_crash`; since P2.6 and P2.7 also `reload` | `lease`), `outcome` (`ok` | `failed` | `cancelled`), `error`,
 `evicted` (JSON list), `spawn_s` (spawn → listening), `load_s` (load POST →
 ready; null for Strata), `total_s`, `cache_resident_bytes`, `cache_total_bytes`
 (from P3.5-1, read **before** the spawn, at decision time). Recorded from
@@ -251,7 +178,7 @@ with it.)
 
 Wiring facts (not design; the shape is the tests'): the pids come from
 `Scheduler.inspect()` (`replicas[port]` carries `model`, `pid`, `engine`;
-`idle` carries `pid`), each tree from P3-1's `measure.tree`/`vram_bytes`/`ram`.
+the `idle` entry went with the supervisor in P2.5), each tree from P3-1's `measure.tree`/`vram_bytes`/`ram`.
 sysfs is per card (`/sys/class/drm/card*/device/mem_info_vram_used`, the card's
 pdev from `device/uevent`'s `PCI_SLOT_NAME`, as P3-0's probe reads it), so
 `unattributed` is per pdev, against the trees' `per_pdev`. Every reader takes a
@@ -324,55 +251,143 @@ type from the preset (`ctk`/`ctv`, default f16), `n_ctx` = preset `c`. Strata:
 the fixed terms plus the residual its reserve implies (`phased-plan.md`, P3
 scope); the expert term is read, not estimated (P3-5). The strong tier implements
 because this is the reasoning card; the mid tier's tests carry hand-computed numbers for one
-dense and one 3:1 hybrid fixture, and the hybrid must not come out ~4× high.
+dense and one 3:1 hybrid fixture, and the hybrid must not come out ~4× high. *(Built 2026-10-16 by the 27B against Claude's tests; results in `phased-plan.md`. It reads the preset facts through `ModelCfg.facts`, not `presets.ini`.)*
 
-### P3-5 engine log parsers
+### P3-5 engine-reported terms and log parsers
 
-Two parsers, each pinned by real fixture lines:
-- Strata: `expert cache auto: 19.06 GiB free, 620 MiB reserved (+218 MiB for
-  the draft head) -> 7356 slots` → MiB-valued fields; the `[strata] note: 512
-  MiB of VRAM free with the model loaded` line → `vram_free_mib`. Read from the
-  config's `log` file, not HTTP.
-- llama.cpp: `llama-fit-params` output, from the real runs captured in
-  `tests/fixtures/fit/` at the hardware step (a session never runs a fit: it
-  touches the GPU). Note the supervisor's own
-  fit pass never runs here: with `ngl = 99` every worker logs `common_fit_params:
-  failed to fit params to free device memory: n_gpu_layers already set by user
-  to 99, abort`. The parser recognizes that line as "no oracle data", not an
-  error.
-The mid tier writes the tests (it picks the fixture lines from the logs and
-`tests/fixtures/fit/`); the fast tier implements against them.
+*Rewritten 2026-10-18.* Strata's `INFO` facts are served over HTTP now, so
+most of the original Strata log parser is gone. What is left:
 
-### P3-6 `GET /router/footprint`
+- **Strata, over HTTP.** `footprint/engine_reported.py`,
+  `strata_reported(stats) -> EngineReported` (all MiB). It takes the stats the
+  router already reads (`engine_stats.strata_stats`, `extras.engine`: Strata
+  serves every `INFO k=v` fact in `GET /metrics`'s `engine` block) and returns
+  `expert_slots`, `expert_cache_mib`, `vram_free_mib`, `arena_mib` and
+  `context`, each `None` when absent (an older engine, the tier off). No new
+  fetch, and no reader of the GPU locks. The committed fixture
+  (`tests/fixtures/engine_stats/strata-metrics.json`) carries `expert_slots`
+  and `expert_cache_mib` but not `vram_free_mib` or `arena_mib`. **Before the
+  tests:** re-record it from the deployed replica (Andrew or the parent:
+  `GET /status` with Flash-Next resident) and diff it against the
+  serializer-built one, as P2.8-1 asked.
+- **Strata, from its log.** `footprint/strata_log.py`,
+  `sizing(log_path) -> Sizing | None`, reading the log the model's JSON names
+  (`StrataRef.log`). The log is appended across starts, so it reads only after
+  the last `[strata] <ts> engine started:` marker, from the end of the file
+  (it is large), off the event loop. It parses:
+  - `strata generate: expert cache auto: 19.06 GiB free, 620 MiB reserved
+    (+218 MiB for the draft head) -> 7356 slots`: free, reserve, draft head
+    and the blob-count slots;
+  - the `expert cache N slots, X GiB of VRAM` line after it, which is the real
+    size: per-pair sizing under a native pack and a profile gives more slots
+    than the auto line;
+  - `LOW` (the recommended `--vram-reserve-mib`) and the `WARNING` a
+    `reserve_adapted` card prints instead.
 
-Per model: `projected` (P3-4 terms), `measured` (P3-2: last, p95, max per
-tier), `correction` (EWMA of measured / projected VRAM, α = 0.2, updated per
-sample), `engine_reported` (P3-5), plus top-level `unattributed` and
-`device` (sysfs used/total). Exact JSON shape fixed in the card's tests before
-implementation. Contract test over the fake server (measured is empty there;
-shape and projected are checked).
+  Parse `k=v` pairs and labelled numbers, never positions: 0.1.45's `INFO`
+  line gained a `logit_bias=1` prefix. Know that "N MiB reserved" is only
+  `--vram-reserve-mib`; the engine's reserve also adds `prefill_mib` and the
+  first pipe buffer. Fixture lines are copied out of
+  `/opt/strata/strata-swift-iq3_s.log` into `tests/fixtures/strata_log/` by the
+  parent (a `/opt` read), at least two starts' worth, so the marker logic is
+  tested. The `[strata] note: ... MiB of VRAM free` line is not parsed: it is
+  serve's stdout (it lands in the router's log), conditional, and repeats
+  `vram_free_mib`.
+- **llama.cpp.** `footprint/fit_parse.py` parses `llama-fit-params` output
+  (`tests/fixtures/fit/*.fit.txt`): the `common_params_fit_impl: projected to
+  use N MiB ...` lines per device, in the estimator's term names where the fit
+  names them. It recognizes `failed to fit params to free device memory:
+  n_gpu_layers already set by user ..., abort` (what every deployed worker logs
+  under `ngl = 99`; the line also reaches the router's stderr tail) as "no
+  oracle data", not an error.
+- `estimate()` stays pure over the config and the files. The engine-reported
+  terms (`mib` None, source `engine (P3-5)`) are filled in by P3-6's join, not
+  by the estimator.
+
+Tests are mechanical against the fixtures (the 27B writes them), and Flash-Next
+can pick the fixture lines.
+
+### P3-6 the footprint, served
+
+*Rewritten 2026-10-18.* Per model, the response carries:
+- `projected`: P3-4's terms per tier;
+- `measured`: P3-2's last, p95 and max per tier;
+- `correction`: an EWMA of measured over projected VRAM, α = 0.2, updated per
+  sample;
+- `engine_reported`: P3-5.
+
+At the top level it carries `unattributed` per card and `device`, the sysfs
+used and total. Where it is served:
+- **`GET /router/footprint`** returns the whole thing.
+- **`GET /status`'s model rows** gain a short `footprint` block (projected
+  VRAM, p95 measured, correction), since `/status` is what the dashboard and
+  the fleet poll.
+- **`/metrics`** gains `llama_router_footprint_*` gauges per model and tier.
+- All three are `client` scope (P2.8-3).
+
+The exact JSON shape is fixed in the card's tests before implementation.
+
+Constraints the code imposes:
+- **Nothing derived from the config is cached across a reload.** Compute
+  `estimate()` per read through a GGUF reader cached by file version (the
+  `read=` seam, `estimate.py`), the way `MetaCache` caches its rows.
+- **The sampler's window outlives a reload.** It is keyed by model id and
+  nothing tells it about a reload. When a model is in `ConfigDiff.affected`,
+  drop or mark its samples, so the correction compares like with like. That
+  needs a hook from `LLMRouter.reload()`.
+- **The EWMA needs a per-sample hook** in the sampler. `main.py`'s loop only
+  calls `sample()`.
+- **The contract test runs the real `main.py`** (`fake_boot`), so the sampler
+  samples the fake replicas and the host's real `/sys/class/drm`. Make the
+  sysfs root injectable (an env var or a `main` parameter, like
+  `HISTORY_DB_PATH`), so `device` and `unattributed` are deterministic over
+  the fake. `measured` is empty only while nothing is loaded.
 
 ### P3-7 fit-oracle diff
 
-`scripts/fit-diff.py`: for each llama.cpp model, run `llama-fit-params` with
-the preset's args (minus `ngl`, which aborts the fit) against the free VRAM
-of an empty card, parse its projection with P3-5, print it beside P3-4's
-estimate per term. Runs without loading anything through the router, but it
-does touch the GPU, so the **run** is a hardware step, not a session step.
+*Rewritten 2026-10-18.* `scripts/fit-diff.py`: for each llama.cpp model, run
+`llama-fit-params` with the model's args as the router would hand them over.
+- The args are the engine `defaults` and the model's `[args]`, through the
+  router's own view (`ModelCfg.merged_args()`), minus `ngl`, which aborts a
+  fit.
+- The env is `Placement.replica_env` plus the engine `env`.
+- The binary is `llama-fit-params` beside the engine's `binary`
+  (`/opt/llama/{vulkan,rocm}/bin`).
+- It runs against the free VRAM of an empty card, parses the projection with
+  P3-5, and prints it beside P3-4's estimate, term by term.
 
-### P3-8 dashboard tile + docs
+It loads nothing through the router, but the **run** touches the GPU, so it is
+a hardware step. That run also replaces the fixtures' models. The committed
+fits are the 27B IQ3_S-mtp and the 35B-A3B Nail file, neither on disk any more,
+and Coder-Next, the only one still deployed. gpt-oss-20b has none. Fresh fits
+for the deployed files and presets (the 27B Q5_K_M at `c` 100000 / `np` 2
+with `ngram-mod,draft-mtp`, the 35B-A3B UD-Q4_K_S at `c` 250000 / `np` 5,
+Coder-Next, gpt-oss-20b) go in beside the old ones, which P3-4's tests pin.
 
-A footprint card on `/dash`: per model projected vs p95 measured VRAM, the
-correction factor, and `unattributed`. README, CLAUDE.md (new modules and the
-endpoint), `phased-plan.md` status.
+### P3-8 dashboard + docs
+
+The `/dash` model rows (live since `8bf735b`) and their replica popover show
+the footprint from `/status`: projected vs p95 measured VRAM, the correction
+factor and `unattributed`. They poll nothing new: `test_web_ui.py` requires
+every fetch to be a router route. Then the README (the endpoint and fields),
+CLAUDE.md (the new modules, the footprint block) and `phased-plan.md` status.
 
 ## After the build (Andrew / Claude)
 
-1. Deploy, then the one-shot exit checks: Strata nonzero VRAM; KV projection
-   within tolerance for the 27B (dense) and Flash-Next (3:1 hybrid); the n-gram
-   table as mapped, not anon; the Strata sizing line parsed.
-2. Collection by sample count: each model loaded ≥ 10 times across warm and
-   cold (P3.5's cold is `POSIX_FADV_DONTNEED` on `model_files`, no root
-   needed), at varied context fill via `scripts/benchmark-prompt-cache.py`, on
-   top of the build's own loads.
+1. Deploy, then the one-shot exit checks as `phased-plan.md`'s P3 states them
+   since 2026-10-18 (Strata's nonzero VRAM is already met):
+   - KV per architecture against the fresh fits, for a 3:1 hybrid and the
+     sliding-window gpt-oss-20b;
+   - the n-gram table as mapped, read beside `arena_mib`;
+   - the expert term against `expert_cache_mib`;
+   - the sizing lines parsed.
+2. Collection by sample count. Each model is loaded ≥ 10 times across warm and
+   cold, at varied context fill. Fix P3.5's gaps first:
+   - the queue wait counted in `total_s`;
+   - Flash-Next's second shard missing from the residency and from the cold
+     DONTNEED;
+   - the 1 s poll quantization.
+
+   `scripts/benchmark-prompt-cache.py` reloads through `/models/*`, so it
+   needs an admin key and no lease on the model.
 3. Results into `phased-plan.md`, then P4.
