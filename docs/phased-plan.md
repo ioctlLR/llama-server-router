@@ -940,7 +940,15 @@ deployed; the soak half of the exit is still open.*
   Qwen3.8-Flash-Next --log ... --stop` passed 31/31. The drop step saw the
   slot freed 1.03 s after the disconnect (through `/status`); the unload took
   0.3 s under 236 `/status` polls. Not yet on the deployed code (the exit's
-  wording), and the GPU tier is still only collected.
+  wording).
+- GPU tier on the R9700, 2026-10-17: 6/6 in 8 min 56 s with `SlotMonitor`
+  reading `/status` (peak busy 2 of 2, 2 of 2, 4 of 4; the dropped client's
+  slot seen free 1.3 s after the drop). The 2026-10-08 weights are gone, so
+  `tests/configs.toml` now names gpt-oss-20b UD-Q6_K_XL (model 0: cancel and
+  concurrency) and Qwen3.6-35B-A3B UD-Q4_K_S (model 1). Speedups 1.36 / 1.36 /
+  1.87 against bars of 1.35 / 1.35 / 1.55: the two-slot stages clear their bar
+  by 0.01 on this model (gemma-4-26B-A4B measured 1.61), a model property and
+  not the scheduler, but close enough that they may flake.
 
 **P2.8-3 — Router API keys and web UI auth.** Named keys (several, so one client
 can be revoked without rotating the others) in a 0600 file that `router.toml`
