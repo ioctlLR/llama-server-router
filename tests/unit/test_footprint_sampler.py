@@ -744,6 +744,68 @@ def test_main_samples_the_window_off_the_loop_at_the_cadence():
     assert gated, "the cadence is the sampler's INTERVAL_S, not a literal"
 
 
+def test_on_sample_gets_each_model_point_once_with_its_bytes(make, clock):
+    """P3-6's ``on_sample`` hook: one call per model point, with exactly the
+    point's keys and the values the report shows as that model's last"""
+    calls = []
+    s = make(on_sample=lambda model, point: calls.append((model, point)))
+    s.sample(snapshot(BOTH))
+    report = s.report()
+    assert {model for model, _ in calls} == {"dense", "moe"}
+    assert len(calls) == 2
+    for model, point in calls:
+        m = report["models"][model]
+        assert set(point) == {"t", "vram_bytes", "anon_bytes", "mapped_bytes"}
+        assert point["t"] == clock.now
+        assert point["vram_bytes"] == m["vram_bytes"]["last"]
+        assert point["anon_bytes"] == m["anon_bytes"]["last"]
+        assert point["mapped_bytes"] == m["mapped_bytes"]["last"]
+
+
+def test_on_sample_never_fires_for_a_loading_replica(make):
+    """A model whose only replica is still loading gets no point, so no hook"""
+    calls = []
+    s = make(on_sample=lambda model, point: calls.append(model))
+    s.sample(snapshot({8080: replica("dense", 200, ready=False)}))
+    assert calls == []
+
+
+def test_a_hook_that_raises_keeps_the_points_and_the_other_hooks(make):
+    """A hook that raises for one model: the sample's points stay and the other
+    model's hook still runs"""
+    calls = []
+
+    def hook(model, point):
+        if model == "dense":
+            raise RuntimeError("boom")
+        calls.append(model)
+
+    s = make(on_sample=hook)
+    s.sample(snapshot(BOTH))
+    report = s.report()
+    assert report["models"]["dense"]["samples"] == 1
+    assert report["models"]["moe"]["samples"] == 1
+    assert calls == ["moe"]
+
+
+def test_forget_drops_the_named_models_windows_only(make, clock):
+    """``forget`` drops the named models' windows; unattributed and device are
+    untouched, and the next sample starts the window again at one point"""
+    s = make()
+    s.sample(snapshot(BOTH))
+    unattributed = s.report()["unattributed"]
+    device = s.report()["device"]
+    s.forget(["dense"])
+    report = s.report()
+    assert "dense" not in report["models"]
+    assert "moe" in report["models"]
+    assert report["unattributed"] == unattributed
+    assert report["device"] == device
+    clock.advance(5)
+    s.sample(snapshot(BOTH))
+    assert s.report()["models"]["dense"]["samples"] == 1
+
+
 def test_the_published_sampler_global_declares_a_type_that_resolves():
     """``api.footprint_sampler`` is the handle P3-6 serves ``report()`` from, and
     its declared type must resolve. A module annotation is not decorative: PEP
