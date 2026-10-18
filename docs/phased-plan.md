@@ -39,7 +39,7 @@ P2.8). The dashboard's live model rows (rolling decode/prefill rates from the
 history's new `prompt_ms`/`predicted_ms`, `8bf735b`) were fast-forwarded into
 `/opt` 2026-10-18; the router was left stopped. P2.8-3 (router API keys)
 merged 2026-10-18 (`4a918ed`, not deployed), and **P3-5 merged 2026-10-18**
-(the engine-reported terms and log parsers; see P3). **Next: P3-6.** P2.9
+(the engine-reported terms and log parsers; see P3), P3-6 to P3-8 built (the footprint served, the fit diff script, the dashboard and docs; see P3). **Next: deploy, then the exit checks and P3-7's hardware run.** P2.9
 (the eviction cooldown, before P4) needs further refinement before it is
 built; its section says what is open. The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
 P4, P5) were re-checked against the code on 2026-10-18 and their sections
@@ -1196,7 +1196,7 @@ visibly.
 - P3-0, the fdinfo gate (passes on all three engines);
 - P3-1, the process-tree ledger (`footprint/measure.py`);
 - P3-2, the sampler (`footprint/sampler.py`, wired in `main.py`'s monitor loop
-  every 5 s, a 2-hour window in memory, read by nothing yet);
+  every 5 s, a 2-hour window in memory; served by P3-6);
 - P3-3, the GGUF reader;
 - P3-4, the estimator;
 - P3-5, the engine-reported terms (`footprint/engine_reported.py`, from the
@@ -1207,7 +1207,16 @@ visibly.
   (`tests/fixtures/README.md`): the deployed log has no `LOW` or `WARNING`
   start, so those two are written by hand from the engine's format strings.
 
-Open: P3-6 to P3-8 and the exit checks. Several assumptions below moved with
+- P3-6, the footprint served (`GET /router/footprint`, `/status`' footprint
+  blocks, `llama_router_footprint_*`, the per-replica EWMA correction), merged
+  2026-10-18 (`025b009`);
+- P3-7, `scripts/fit-diff.py` (merged `446e760`; its run on the deployed files
+  is a hardware step still to do);
+- P3-8, the `/dash` replica popover's footprint (projected vs p95 measured
+  VRAM, the correction, `unattributed` per card) and the docs.
+
+P3-5 to P3-8 are built and not deployed. Open: the deploy, P3-7's hardware
+run and the exit checks. Several assumptions below moved with
 P2.5 to P2.8, and each bullet now says what holds today.
 
 **Scope**

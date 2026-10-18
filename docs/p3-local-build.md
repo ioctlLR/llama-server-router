@@ -12,7 +12,7 @@ them, and the rules every build session carries.
 - P3-5, the engine-reported terms and log parsers, merged 2026-10-18 (not
   deployed; nothing calls them until P3-6).
 
-Open: P3-6 to P3-8. Their cards below were rewritten on 2026-10-18 against the
+Open: only the deploy and the hardware steps (P3-6 to P3-8 are built). Their cards below were rewritten on 2026-10-18 against the
 code as it is after P2.5 to P2.8. The cards for the finished work are kept as
 the specs they were built from.
 
@@ -102,7 +102,7 @@ Recorders first, so every later swap and load is data.
 | 8 | P3-5 engine-reported terms + log parsers | done, merged 2026-10-18; tests and implementation by the 27B, one review round (4 defects fixed) |
 | 9 | P3-6 footprint in `/status`, `/metrics` and `GET /router/footprint` | done, merged 2026-10-18 (`025b009`): shape by Opus, tests and implementation by the 27B, four review rounds (8 defects; the last fixes by the Opus driver); `/status` also carries the top-level `footprint` (`unattributed`, `device`) P3-8 needs |
 | 10 | P3-7 fit-oracle diff | script merged 2026-10-18 (`446e760`): tests and implementation by the 27B, four review rounds (12 defects; rounds 2-3 fixed by the Sonnet driver); its **run** is a hardware step still to do (fresh fits for the deployed files, `--save-dir`) |
-| 11 | P3-8 dashboard + docs | open |
+| 11 | P3-8 dashboard + docs | done: the dashboard by the 27B (one job), the docs by the Opus driver; merged by the parent |
 | — | **deploy**, then the exit checks (see "After the build") | |
 
 P3-5 to P3-8 land after P2.8-3, so P3-6's routes are `client` scope and the
