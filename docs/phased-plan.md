@@ -39,8 +39,9 @@ P2.8). The dashboard's live model rows (rolling decode/prefill rates from the
 history's new `prompt_ms`/`predicted_ms`, `8bf735b`) were fast-forwarded into
 `/opt` 2026-10-18; the router was left stopped. P2.8-3 (router API keys)
 merged 2026-10-18 (`4a918ed`, not deployed), and **P3-5 merged 2026-10-18**
-(the engine-reported terms and log parsers; see P3). **Next: P2.9** (the
-eviction cooldown, decided 2026-10-18, before P4) **and P3-6**. The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
+(the engine-reported terms and log parsers; see P3). **Next: P3-6.** P2.9
+(the eviction cooldown, before P4) needs further refinement before it is
+built; its section says what is open. The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
 P4, P5) were re-checked against the code on 2026-10-18 and their sections
 rewritten where the recent work moved their assumptions; each says what
 changed.
@@ -1123,6 +1124,19 @@ merged tree; not deployed.** The setup and the commands are in
     installed.
 
 ## P2.9 — Eviction cooldown (decided 2026-10-18, before P4)
+
+**Needs refinement before it is built (Andrew, 2026-10-18).** Two points the
+rule below does not settle yet:
+- **A grace period inside the protection.** "For as long as it has demand"
+  ends the protection the moment the model's queue and replicas go empty. An
+  agent between tool calls (the client runs a tool, then sends the next turn)
+  looks exactly like demand that has dropped off, so two agentic users can
+  still thrash. The protection needs to survive short gaps in demand.
+- **Define thrashing by what it wastes.** The goal is to minimize wasted GPU
+  time: time spent loading and evicting rather than serving. That also
+  improves average latency and model-weighted average throughput. The rule,
+  its default and the thrash test's pass criterion should be stated against
+  that measure, not against the swap count alone.
 
 Two users alternating between two models that can't share a GPU swap on
 every request: evict, reload, evict. `QUEUE_HEAD_GRACE` orders requests, but
