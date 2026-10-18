@@ -9,12 +9,17 @@ them, and the rules every build session carries.
 - P3-0, the fdinfo gate, passed on all three engines;
 - P3-1, P3-2 and P3-3;
 - P3-4, the estimator, merged 2026-10-16;
-- P3-5, the engine-reported terms and log parsers, merged 2026-10-18 (not
-  deployed; nothing calls them until P3-6).
 
-Open: only the deploy and the hardware steps (P3-6 to P3-8 are built). Their cards below were rewritten on 2026-10-18 against the
-code as it is after P2.5 to P2.8. The cards for the finished work are kept as
-the specs they were built from.
+Built, merged 2026-10-18, not deployed:
+- P3-5, the engine-reported terms and log parsers;
+- P3-6, the footprint served (`GET /router/footprint`, `/status`, `/metrics`);
+- P3-7, `scripts/fit-diff.py`;
+- P3-8, the dashboard's footprint and the docs.
+
+Open: the deploy, P3-7's hardware run (fresh fits for the deployed files) and
+the exit checks (see "After the build"). The cards below were rewritten on
+2026-10-18 against the code as it is after P2.5 to P2.8. The cards for the
+finished work are kept as the specs they were built from.
 
 ## How the cards are built (from 2026-10-16)
 

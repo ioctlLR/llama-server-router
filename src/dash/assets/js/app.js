@@ -4,7 +4,7 @@ import * as api from './api.js';
 import * as charts from './charts.js';
 import { pal, modelColor, gpuColor, statusColors } from './colors.js';
 import { parseModel } from './models.js';
-import { fmtNum, fmtRate, formatTime } from './format.js';
+import { fmtNum, fmtRate, fmtMib, formatTime } from './format.js';
 import { renderReplicas, bindReplicas } from './replicas.js';
 
 const T = window.LRTheme;
@@ -119,6 +119,19 @@ createApp({
       return c;
     }
 
+    // The row's compact footprint, per replica, from /status's model `footprint` block: projected VRAM, the
+    // sampler's p95 and the correction, a null a dash. Measured p95 and the correction outlive the replica
+    // (the 2 h window, the EWMA), so an unloaded row marks them as history.
+    function footprintLine(fp, state) {
+      fp = fp || {};
+      return {
+        projected: fmtMib(fp.projected_vram_mib),
+        p95: fmtMib(fp.measured_vram_p95_mib),
+        correction: fp.correction == null ? '–' : '×' + Number(fp.correction).toFixed(2),
+        history: state === 'unloaded',
+      };
+    }
+
     // The model list with each row's live part merged in from /status.
     const rows = computed(() => {
       paletteTick.value;
@@ -143,6 +156,8 @@ createApp({
           prefill: fmtRate(recent.prefill_tok_s),
           rateTitle: `Token-weighted over the last ${recent.decode_n || 0} timed requests (decode) and ` +
                      `${recent.prefill_n || 0} that read a prompt past the cache (prefill)`,
+          // the footprint block of /status's model row, shown in every state (replicas.js's popover has the full one)
+          footprint: footprintLine(row && row.footprint, state),
           replicas: reps.length,
           slots: reps.length ? slotCounts(reps) : null,
         };
