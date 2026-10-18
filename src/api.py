@@ -20,7 +20,6 @@ import openai_spec
 import request_defaults
 import routes
 from engine_stats import PROMETHEUS_CONTENT_TYPE
-from footprint.sampler import FootprintSampler
 
 app = FastAPI()
 
@@ -33,7 +32,6 @@ app.mount("/chat/assets", StaticFiles(directory=Path(__file__).parent / "chat" /
 router: LLMRouter | None = None
 gpu_monitor: GPUMonitor | None = None  # set by main.py
 status_timeline: StatusTimeline | None = None  # set by main.py
-footprint_sampler: FootprintSampler | None = None  # set by main.py
 translation_service: TranslationService | None = None  # set by main.py
 
 

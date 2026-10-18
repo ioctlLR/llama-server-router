@@ -6,7 +6,7 @@ keep a rolling window per model.
 default to ``/proc`` and ``/sys/class/drm``, the clock to ``time.time``, so
 tests run on fixture trees and fake time with no ``main.py`` and no real
 ``/proc``. ``main.py`` builds the one sampler, sets it as
-``api.footprint_sampler`` (P3-6 serves ``report()`` from there) and runs
+``router.footprint_sampler`` (P3-6 serves ``report()`` from there) and runs
 ``sample()`` through ``asyncio.to_thread`` every ``INTERVAL_S`` (5 s) from
 its monitor loop; ``report()`` runs on the event loop while a ``sample()``
 may be running in its thread, so a lock keeps each window whole to both.
@@ -21,8 +21,11 @@ call is wrapped so one failure cannot stop the rest (it prints
 models' windows (a reload that changes their spawn shape makes the old points
 stale) and records a cutoff per model: a sample stamped at or before the
 cutoff gives that model no point (it closed the race where a sample read
-before the swap reached the hook after it); the cutoff ages out with the
-window.
+before the swap reached the hook after it); the cutoff is checked when the
+point is appended, under the lock, and re-checked at hook time, under the
+lock again, so a forget landing between the two (the reload's swap, on the
+event loop, while this thread runs an earlier model's hook) keeps the stale
+point out of the hook; the cutoff ages out with the window.
 
 ``sample(snapshot)`` takes one sample. *snapshot* is ``Scheduler.inspect()``'s
 dict, read on the event loop by the caller: ``replicas[port]`` carries
@@ -113,7 +116,7 @@ class _ModelWindow:
     def __init__(self) -> None:
         self.engine: str | None = None
         self.replicas = 0        # ready replicas in the latest sample
-        self.points: deque = deque()  # (t, vram, anon, mapped)
+        self.points: deque = deque()  # (t, vram, anon, mapped, n)
         self.minflt: deque = deque()  # (t, rate)
         self.majflt: deque = deque()
 
@@ -198,7 +201,7 @@ class FootprintSampler:
                 # describes the old spawn shape, so it is dropped (the fault
                 # rates below still update, they are per process)
                 if now > self._cutoff.get(model, float("-inf")):
-                    rec.points.append((now, vram, anon, mapped))
+                    rec.points.append((now, vram, anon, mapped, len(trees)))
                     points.append((model, {"t": now, "vram_bytes": vram,
                                            "anon_bytes": anon, "mapped_bytes": mapped,
                                            "replicas": len(trees)}))
@@ -241,6 +244,13 @@ class FootprintSampler:
             self._prune(now)
         if self._on_sample is not None:
             for model, point in points:
+                # the hooks run off the lock, one model at a time, and a
+                # forget may have landed between the append and this call
+                # (the reload's swap, on the event loop, while this thread
+                # runs an earlier model's hook): re-check the cutoff
+                with self._lock:
+                    if point["t"] <= self._cutoff.get(model, float("-inf")):
+                        continue
                 try:
                     self._on_sample(model, point)
                 except Exception as exc:
@@ -277,6 +287,7 @@ class FootprintSampler:
                     "replicas": rec.replicas,
                     "samples": len(rec.points),
                     "vram_bytes": _summary([p[1] for p in rec.points]),
+                    "vram_per_replica_bytes": _summary([p[1] / p[4] for p in rec.points]),
                     "anon_bytes": _summary([p[2] for p in rec.points]),
                     "mapped_bytes": _summary([p[3] for p in rec.points]),
                     "minflt_per_s": _summary([r for _, r in rec.minflt]),

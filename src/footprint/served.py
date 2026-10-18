@@ -12,9 +12,13 @@ the dict whole to the sampler's thread and the event loop alike.
 ``Correction(alpha=ALPHA)`` is the per-model EWMA of measured VRAM over the
 projected VRAM total that P3-7's fit diff names: the first ratio is the value,
 each later one folds in at ``alpha`` (0.2) against the previous. A point with
-no projection (or a zero one) is skipped, not folded in. ``forget(models)``
-drops the named models' EWMA, which the router calls on a reload for the
-models its diff touches.
+no projection (or a zero one) is skipped, not folded in; a point with no
+measured VRAM is skipped too — a replica holding no VRAM (its worker exited
+under a live supervisor) measures nothing about the estimate. ``forget(models)``
+drops the named models' EWMA and bumps their epoch, which the router calls on
+a reload for the models its diff touches; ``update(epoch=)`` is a no-op when
+the epoch it was given no longer matches (a forget landed while the hook was
+estimating).
 """
 
 from __future__ import annotations
@@ -61,21 +65,35 @@ class Correction:
         self._alpha = alpha
         self._lock = threading.Lock()
         self._values: dict[str, dict] = {}
+        self._epochs: dict[str, int] = {}
 
-    def update(self, model: str, measured_vram_mib: float, projected_vram_mib: float | None) -> None:
+    def update(self, model: str, measured_vram_mib: float, projected_vram_mib: float | None,
+               epoch: int | None = None) -> None:
         """Fold one sample in: the first ratio is the value, then
         ``alpha * ratio + (1 - alpha) * previous``; a missing or zero
-        projection is skipped, not folded in."""
+        projection is skipped, not folded in, and a zero measurement is
+        skipped too (a replica holding no VRAM measures nothing about the
+        estimate). A *epoch* that no longer matches the model's current one
+        (a forget landed while the hook was estimating) is a no-op."""
         if projected_vram_mib is None or projected_vram_mib <= 0:
+            return
+        if measured_vram_mib <= 0:
             return
         ratio = measured_vram_mib / projected_vram_mib
         with self._lock:
+            if epoch is not None and self._epochs.get(model, 0) != epoch:
+                return
             prev = self._values.get(model)
             if prev is None:
                 value = ratio
             else:
                 value = self._alpha * ratio + (1 - self._alpha) * prev["vram"]
             self._values[model] = {"vram": value, "samples": (prev["samples"] if prev else 0) + 1}
+
+    def epoch(self, model: str) -> int:
+        """The model's current epoch: 0 until a ``forget`` bumps it."""
+        with self._lock:
+            return self._epochs.get(model, 0)
 
     def get(self, model: str) -> dict | None:
         """``{"vram": float, "samples": int}``, or None with no samples folded in."""
@@ -84,7 +102,10 @@ class Correction:
             return dict(value) if value is not None else None
 
     def forget(self, models) -> None:
-        """Drop the named models' EWMA, leaving the others'."""
+        """Drop the named models' EWMA, leaving the others', and bump their
+        epoch so an update in flight with the old one is a no-op."""
         with self._lock:
             for model in models:
                 self._values.pop(model, None)
+                self._epochs[model] = self._epochs.get(model, 0) + 1
+

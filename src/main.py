@@ -102,7 +102,6 @@ async def main():
     # event loop below; P3-6 serves it through router.footprint_report(), and
     # its on_sample hook folds each point into the router's VRAM correction.
     footprint = footprint_sampler.FootprintSampler(sysfs_root=FOOTPRINT_SYSFS_ROOT, on_sample=router.footprint_sample)
-    api.footprint_sampler = footprint
     router.footprint_sampler = footprint
 
     try:

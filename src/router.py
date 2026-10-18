@@ -730,6 +730,7 @@ class LLMRouter:
         config = self.config # one config for the check and the estimate, whatever a reload does meanwhile
         if model not in config.models:
             return
+        epoch = self._correction.epoch(model)  # before the estimate: a forget landing in it voids the update
         try:
             est = self._join_reported(estimate(model, config, read=self._gguf.read),
                                       self._engine_reported.get(model, []))
@@ -737,7 +738,7 @@ class LLMRouter:
         except Exception:
             return
         replicas = point.get("replicas", 1) or 1
-        self._correction.update(model, point["vram_bytes"] / MiB / replicas, total)
+        self._correction.update(model, point["vram_bytes"] / MiB / replicas, total, epoch=epoch)
 
     def _join_reported(self, est: Estimate, reported: list[dict]) -> Estimate:
         """The engine-reported expert cache (P3-5) joins the projection: a
@@ -809,6 +810,8 @@ class LLMRouter:
                 row = report["models"][mid]
                 measured = {"samples": row["samples"], "replicas": row["replicas"],
                             "vram": {k: (v / MiB if v is not None else None) for k, v in row["vram_bytes"].items()},
+                            "vram_per_replica": {k: (v / MiB if v is not None else None)
+                                                 for k, v in row["vram_per_replica_bytes"].items()},
                             "host": {k: (v / MiB if v is not None else None) for k, v in row["anon_bytes"].items()},
                             "mapped": {k: (v / MiB if v is not None else None) for k, v in row["mapped_bytes"].items()}}
             rows[mid] = {"projected": projected, "projected_error": projected_error,
@@ -850,6 +853,8 @@ class LLMRouter:
         rolling rates of its last requests (recent_rates, None while the
         history cannot be read); the request
         queue's depth and the lease queue; each ready replica's live stats.
+        The footprint block's measured_vram_p95_mib is per replica, like
+        projected_vram_mib and the correction.
         Read-only: nothing here waits for a lock, grants a lease or loads.
         stats=False (GET /status?stats=0, what /chat polls) leaves the replicas
         out, so a view of the models' states asks no replica anything.
@@ -875,8 +880,10 @@ class LLMRouter:
                 "idle_s": snap.get("idle_s"),
                 "leases": snap.get("leases", []),
                 "recent": rates.get(mid),
+                # measured_vram_p95_mib is per replica, like projected_vram_mib
+                # and the correction (the window's per-replica VRAM)
                 "footprint": {"projected_vram_mib": fp["projected"].total("vram") if fp["projected"] is not None else None,
-                              "measured_vram_p95_mib": fp["measured"]["vram"]["p95"] if fp["measured"] is not None else None,
+                              "measured_vram_p95_mib": fp["measured"]["vram_per_replica"]["p95"] if fp["measured"] is not None else None,
                               "correction": fp["correction"]["vram"] if fp["correction"] is not None else None},
             }
         return {
