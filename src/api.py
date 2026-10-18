@@ -20,7 +20,6 @@ import openai_spec
 import request_defaults
 import routes
 from engine_stats import PROMETHEUS_CONTENT_TYPE
-from footprint.sampler import FootprintSampler
 
 app = FastAPI()
 
@@ -33,7 +32,6 @@ app.mount("/chat/assets", StaticFiles(directory=Path(__file__).parent / "chat" /
 router: LLMRouter | None = None
 gpu_monitor: GPUMonitor | None = None  # set by main.py
 status_timeline: StatusTimeline | None = None  # set by main.py
-footprint_sampler: FootprintSampler | None = None  # set by main.py
 translation_service: TranslationService | None = None  # set by main.py
 
 
@@ -112,7 +110,7 @@ ROUTE_AUTH: dict[str, auth.RouteAuth] = {
     "/router/leases": auth.CLIENT, "/router/leases/{lease_id}": auth.CLIENT,
     "/router/leases/{lease_id}/renew": auth.CLIENT,
     "/router/languages": auth.CLIENT, "/router/translate": auth.CLIENT,
-    "/status": auth.CLIENT, "/metrics": auth.CLIENT,
+    "/status": auth.CLIENT, "/metrics": auth.CLIENT, "/router/footprint": auth.CLIENT,
     "/v1/models": auth.CLIENT, "/v1/models/{model_id}": auth.CLIENT, "/props": auth.CLIENT,
     "/api/version": auth.CLIENT, "/api/tags": auth.CLIENT, "/api/show": auth.CLIENT,
     "/openapi.json": auth.CLIENT, "/docs": auth.CLIENT, "/docs/oauth2-redirect": auth.CLIENT,
@@ -616,6 +614,17 @@ async def status(stats: bool = True):
 async def metrics():
     """Prometheus text: the router's llama_router_* metrics, then its ready replicas' own, labelled with model and port."""
     return Response(content=await get_router().metrics_text(), media_type=PROMETHEUS_CONTENT_TYPE)
+
+@app.get("/router/footprint")
+async def footprint():
+    """
+    The footprint, served (P3-6): per configured model, the projected estimate
+    (footprint.estimate, read per request, GGUF headers cached by file version),
+    the sampler's measured window (vram/host/mapped, last/p95/max in MiB), the
+    measured-vs-projected VRAM correction, and for Strata models the engine's
+    own report; plus the unattributed device memory and each device's used/total.
+    """
+    return await get_router().footprint_report()
 
 @app.get("/router/models")
 async def router_models():

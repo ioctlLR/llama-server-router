@@ -6,10 +6,26 @@ keep a rolling window per model.
 default to ``/proc`` and ``/sys/class/drm``, the clock to ``time.time``, so
 tests run on fixture trees and fake time with no ``main.py`` and no real
 ``/proc``. ``main.py`` builds the one sampler, sets it as
-``api.footprint_sampler`` (P3-6 serves ``report()`` from there) and runs
+``router.footprint_sampler`` (P3-6 serves ``report()`` from there) and runs
 ``sample()`` through ``asyncio.to_thread`` every ``INTERVAL_S`` (5 s) from
 its monitor loop; ``report()`` runs on the event loop while a ``sample()``
 may be running in its thread, so a lock keeps each window whole to both.
+
+``on_sample`` (P3-6) is a hook called, off the lock, after each sample with
+one ``(model, point)`` per model that got a point, *point* ``{t, vram_bytes,
+anon_bytes, mapped_bytes, replicas}`` — the bytes are the sum over the model's
+ready replicas' trees, and ``replicas`` is how many of them the point sums
+(the correction compares per replica against one replica's projection); each
+call is wrapped so one failure cannot stop the rest (it prints
+``[footprint] on_sample failed: ...``). ``forget(models)`` drops the named
+models' windows (a reload that changes their spawn shape makes the old points
+stale) and records a cutoff per model: a sample stamped at or before the
+cutoff gives that model no point (it closed the race where a sample read
+before the swap reached the hook after it); the cutoff is checked when the
+point is appended, under the lock, and re-checked at hook time, under the
+lock again, so a forget landing between the two (the reload's swap, on the
+event loop, while this thread runs an earlier model's hook) keeps the stale
+point out of the hook; the cutoff ages out with the window.
 
 ``sample(snapshot)`` takes one sample. *snapshot* is ``Scheduler.inspect()``'s
 dict, read on the event loop by the caller: ``replicas[port]`` carries
@@ -100,7 +116,7 @@ class _ModelWindow:
     def __init__(self) -> None:
         self.engine: str | None = None
         self.replicas = 0        # ready replicas in the latest sample
-        self.points: deque = deque()  # (t, vram, anon, mapped)
+        self.points: deque = deque()  # (t, vram, anon, mapped, n)
         self.minflt: deque = deque()  # (t, rate)
         self.majflt: deque = deque()
 
@@ -110,14 +126,17 @@ class FootprintSampler:
 
     def __init__(self, proc_root: str | Path = PROC_ROOT,
                  sysfs_root: str | Path = SYSFS_ROOT,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 on_sample: Callable[[str, dict], None] | None = None) -> None:
         self._proc_root = Path(proc_root)
         self._sysfs_root = Path(sysfs_root)
         self._clock = clock
+        self._on_sample = on_sample
         # report() (event loop) and sample() (worker thread) both touch the
         # windows, so neither may see the other's half-updated one.
         self._lock = threading.Lock()
         self._models: dict[str, _ModelWindow] = {}
+        self._cutoff: dict[str, float] = {}  # model -> forget's stamp: no point at or before it
         self._unattributed: dict[str, deque] = {}  # pdev -> (t, value)
         self._device: dict[str, dict] = {}
         # (pid, starttime) -> (t, minflt, majflt) of every process of every
@@ -171,13 +190,21 @@ class FootprintSampler:
 
         devices = self._read_sysfs()
 
+        points: list[tuple[str, dict]] = []
         with self._lock:
             for model, trees in models.items():
                 rec = self._models.setdefault(model, _ModelWindow())
                 vram = sum(t[1]["vram_bytes"] for t in trees)
                 anon = sum(t[2]["anon_bytes"] for t in trees)
                 mapped = sum(t[2]["mapped_bytes"] for t in trees)
-                rec.points.append((now, vram, anon, mapped))
+                # a forget stamped at or after this sample's read: the point
+                # describes the old spawn shape, so it is dropped (the fault
+                # rates below still update, they are per process)
+                if now > self._cutoff.get(model, float("-inf")):
+                    rec.points.append((now, vram, anon, mapped, len(trees)))
+                    points.append((model, {"t": now, "vram_bytes": vram,
+                                           "anon_bytes": anon, "mapped_bytes": mapped,
+                                           "replicas": len(trees)}))
                 rec.engine = trees[0][0] or rec.engine
                 # fault rates: per process, (pid, starttime), present in both
                 # samples; a first sighting (recycled pid number, a child that
@@ -215,6 +242,30 @@ class FootprintSampler:
                 self._unattributed.setdefault(pdev, deque()).append(
                     (now, dev["used_bytes"] - attributed))
             self._prune(now)
+        if self._on_sample is not None:
+            for model, point in points:
+                # the hooks run off the lock, one model at a time, and a
+                # forget may have landed between the append and this call
+                # (the reload's swap, on the event loop, while this thread
+                # runs an earlier model's hook): re-check the cutoff
+                with self._lock:
+                    if point["t"] <= self._cutoff.get(model, float("-inf")):
+                        continue
+                try:
+                    self._on_sample(model, point)
+                except Exception as exc:
+                    print(f"[footprint] on_sample failed: {exc!r}", flush=True)
+
+    def forget(self, models) -> None:
+        """Drop the named models' windows (a reload changed their spawn
+        shape, so their old points describe a process that no longer runs),
+        and stamp a cutoff per model: a sample read before the forget but
+        delivered to the hook after it is stamped at or before the cutoff
+        and gives that model no point."""
+        with self._lock:
+            for model in models:
+                self._models.pop(model, None)
+                self._cutoff[model] = self._clock()
 
     # ------------------------------------------------------------------
     # the window as plain data
@@ -236,6 +287,9 @@ class FootprintSampler:
                     "replicas": rec.replicas,
                     "samples": len(rec.points),
                     "vram_bytes": _summary([p[1] for p in rec.points]),
+                    "vram_per_replica_bytes": _summary([p[1] / p[4] for p in rec.points]),
+                    "anon_per_replica_bytes": _summary([p[2] / p[4] for p in rec.points]),
+                    "mapped_per_replica_bytes": _summary([p[3] / p[4] for p in rec.points]),
                     "anon_bytes": _summary([p[2] for p in rec.points]),
                     "mapped_bytes": _summary([p[3] for p in rec.points]),
                     "minflt_per_s": _summary([r for _, r in rec.minflt]),
@@ -299,3 +353,4 @@ class FootprintSampler:
         self._unattributed = {p: pts for p, pts in self._unattributed.items() if pts}
         # a process not resampled for a window is "seen for the first time" again
         self._procs = {key: t for key, t in self._procs.items() if t[0] >= horizon}
+        self._cutoff = {model: t for model, t in self._cutoff.items() if t >= horizon}

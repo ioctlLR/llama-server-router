@@ -112,6 +112,15 @@ def test_every_route_is_classified() -> None:
     assert set(api.ROUTE_AUTH) - registered == set(), "a decision for a route that no longer exists"
 
 
+def test_the_footprint_routes_are_client_scope() -> None:
+    """P3-6: GET /router/footprint is registered and, like /status and /metrics, a client key reads it"""
+    assert any(route.path == "/router/footprint" and "GET" in getattr(route, "methods", ())
+               for route in api.app.router.routes), "GET /router/footprint is not registered"
+    for path in ("/router/footprint", "/status", "/metrics"):
+        assert api.ROUTE_AUTH[path] is auth.CLIENT, path
+        assert api.route_auth(http_scope("GET", path)) == auth.CLIENT, path
+
+
 def http_scope(method: str, path: str) -> dict:
     return {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
 

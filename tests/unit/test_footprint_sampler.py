@@ -715,9 +715,11 @@ def test_a_sample_in_flight_never_shows_the_loop_a_half_updated_window(make, pro
 
 
 def test_main_samples_the_window_off_the_loop_at_the_cadence():
-    """main.py's monitor loop: one sampler, published on api for P3-6, and
-    ``sample()`` only ever as the call ``asyncio.to_thread`` runs, so the /proc
-    and /sys reads never sit on the event loop that forwards every GPU"""
+    """main.py's monitor loop: one sampler, handed to the router as
+    ``router.footprint_sampler`` (the handle P3-6 serves it through; the old
+    ``api.footprint_sampler`` global is gone), and ``sample()`` only ever as the
+    call ``asyncio.to_thread`` runs, so the /proc and /sys reads never sit on
+    the event loop that forwards every GPU"""
     import ast
 
     tree = ast.parse((Path(__file__).resolve().parents[2] / "src" / "main.py").read_text())
@@ -725,11 +727,14 @@ def test_main_samples_the_window_off_the_loop_at_the_cadence():
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
              and n.func.attr == "FootprintSampler"]
     assert len(built) == 1, "main.py must own exactly one sampler"
-    published = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                 and any(isinstance(t, ast.Attribute) and t.attr == "footprint_sampler"
-                         and isinstance(t.value, ast.Name) and t.value.id == "api"
-                         for t in n.targets)]
-    assert len(published) == 1, "the sampler is published as api.footprint_sampler"
+    def assigned_to(owner: str) -> list:
+        return [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Attribute) and t.attr == "footprint_sampler"
+                        and isinstance(t.value, ast.Name) and t.value.id == owner
+                        for t in n.targets)]
+
+    assert len(assigned_to("router")) == 1, "the sampler is handed over as router.footprint_sampler"
+    assert not assigned_to("api"), "api.footprint_sampler is dead (P3-6 review 2): nothing reads it"
     threaded = [n for n in ast.walk(tree)
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                 and n.func.attr == "to_thread" and n.args
@@ -744,27 +749,142 @@ def test_main_samples_the_window_off_the_loop_at_the_cadence():
     assert gated, "the cadence is the sampler's INTERVAL_S, not a literal"
 
 
-def test_the_published_sampler_global_declares_a_type_that_resolves():
-    """``api.footprint_sampler`` is the handle P3-6 serves ``report()`` from, and
-    its declared type must resolve. A module annotation is not decorative: PEP
-    649 (this box's 3.14) stores it lazily, so a string forward reference inside
-    a ``| None`` union sits inert at import and raises
-    ``TypeError: unsupported operand type(s) for |: 'str' and 'NoneType'`` the
-    first time anything resolves the module's annotations (``typing.get_type_hints``,
-    ``inspect``, pydantic/FastAPI models); on a Python before 3.14, where a
-    module-level annotation is evaluated as the module runs, the same line
-    raises at import and the router never starts. The deployment does not pin
-    3.14: run.sh runs whatever python the checkout's .venv was made from."""
+def test_on_sample_gets_each_model_point_once_with_its_bytes(make, clock):
+    """P3-6's ``on_sample`` hook: one call per model point, with exactly the
+    point's keys and the values the report shows as that model's last"""
+    calls = []
+    s = make(on_sample=lambda model, point: calls.append((model, point)))
+    s.sample(snapshot(BOTH))
+    report = s.report()
+    assert {model for model, _ in calls} == {"dense", "moe"}
+    assert len(calls) == 2
+    for model, point in calls:
+        m = report["models"][model]
+        # P3-6 review 1: the point carries its replica count
+        assert set(point) == {"t", "vram_bytes", "anon_bytes", "mapped_bytes", "replicas"}
+        assert point["replicas"] == 1
+        assert point["t"] == clock.now
+        assert point["vram_bytes"] == m["vram_bytes"]["last"]
+        assert point["anon_bytes"] == m["anon_bytes"]["last"]
+        assert point["mapped_bytes"] == m["mapped_bytes"]["last"]
+
+
+def test_on_sample_never_fires_for_a_loading_replica(make):
+    """A model whose only replica is still loading gets no point, so no hook"""
+    calls = []
+    s = make(on_sample=lambda model, point: calls.append(model))
+    s.sample(snapshot({8080: replica("dense", 200, ready=False)}))
+    assert calls == []
+
+
+def test_a_hook_that_raises_keeps_the_points_and_the_other_hooks(make):
+    """A hook that raises for one model: the sample's points stay and the other
+    model's hook still runs"""
+    calls = []
+
+    def hook(model, point):
+        if model == "dense":
+            raise RuntimeError("boom")
+        calls.append(model)
+
+    s = make(on_sample=hook)
+    s.sample(snapshot(BOTH))
+    report = s.report()
+    assert report["models"]["dense"]["samples"] == 1
+    assert report["models"]["moe"]["samples"] == 1
+    assert calls == ["moe"]
+
+
+def test_forget_drops_the_named_models_windows_only(make, clock):
+    """``forget`` drops the named models' windows; unattributed and device are
+    untouched, and the next sample starts the window again at one point"""
+    s = make()
+    s.sample(snapshot(BOTH))
+    unattributed = s.report()["unattributed"]
+    device = s.report()["device"]
+    s.forget(["dense"])
+    report = s.report()
+    assert "dense" not in report["models"]
+    assert "moe" in report["models"]
+    assert report["unattributed"] == unattributed
+    assert report["device"] == device
+    clock.advance(5)
+    s.sample(snapshot(BOTH))
+    assert s.report()["models"]["dense"]["samples"] == 1
+
+
+def test_a_sample_stamped_at_the_cutoff_gets_no_point_or_hook(make, clock):
+    """P3-6 review 1: a sample read before the swap reaches the hook after it.
+    A model whose stamp is at or before ``forget``'s cutoff gets no point and
+    no hook call; the other model's point and hook happen"""
+    calls = []
+    s = make(on_sample=lambda model, point: calls.append((model, point)))
+    s.sample(snapshot(BOTH))
+    s.forget(["dense"])
+    s.sample(snapshot(BOTH))  # the clock did not move: the stamp is the cutoff
+    report = s.report()
+    assert "dense" not in report["models"]
+    assert report["models"]["moe"]["samples"] == 2
+    models = [model for model, _ in calls]
+    assert models.count("dense") == 1
+    assert models.count("moe") == 2
+    assert calls[-1][0] == "moe"
+    assert calls[-1][1]["t"] == clock.now
+
+
+def test_a_forget_between_the_points_and_the_hook_keeps_the_stale_point_out(make):
+    """P3-6 review 2: the cutoff is checked when the point is appended, under
+    the lock, but the hooks run after the lock is released, one model at a
+    time. A ``forget`` landing in between (the reload's swap, on the event
+    loop, while this thread runs an earlier model's hook: an estimate on a
+    GGUF cache miss) has already dropped the window and the correction, and
+    the stale point then reaches the hook anyway, seeding the new config's
+    correction with the old shape's bytes. The docstring's promise is that a
+    sample read before the forget but delivered after it gives no point."""
+    calls = []
+
+    def hook(model, point):
+        calls.append(model)
+        if len(calls) == 1:
+            # the swap lands while the first model's hook runs
+            s.forget([m for m in ("dense", "moe") if m != model])
+
+    s = make(on_sample=hook)
+    s.sample(snapshot(BOTH))
+    first = calls[0]
+    other = "moe" if first == "dense" else "dense"
+    assert other not in s.report()["models"], "forget dropped the window"
+    assert calls == [first], (
+        f"{other}'s point was read before the forget and reached the hook after it: {calls}")
+
+
+def test_the_routers_sampler_attribute_declares_a_type_that_resolves():
+    """``LLMRouter.footprint_sampler`` is the handle P3-6 serves the window
+    through (it replaced P3-2's ``api.footprint_sampler``), and its declared
+    type must resolve. An annotation is not decorative: a string forward
+    reference inside a ``| None`` union raises ``TypeError: unsupported
+    operand type(s) for |: 'str' and 'NoneType'`` the first time anything
+    evaluates it (``typing.get_type_hints``, ``inspect``, pydantic), and under a
+    Python that evaluates annotations eagerly the same line fails as it runs.
+    An attribute annotated in ``__init__`` is never stored, so the test
+    evaluates the annotation's expression in router.py's namespace itself."""
+    import ast
     import typing
 
-    import api
+    import router
     from footprint.sampler import FootprintSampler
 
+    source = (Path(__file__).resolve().parents[2] / "src" / "router.py").read_text()
+    found = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.AnnAssign)
+             and isinstance(n.target, ast.Attribute) and n.target.attr == "footprint_sampler"
+             and isinstance(n.target.value, ast.Name) and n.target.value.id == "self"]
+    assert len(found) == 1, "LLMRouter.__init__ declares self.footprint_sampler once, with its type"
+    expr = compile(ast.Expression(found[0].annotation), "router.py", "eval")
     try:
-        hints = typing.get_type_hints(api)
+        declared = eval(expr, vars(router))
     except TypeError as exc:
-        pytest.fail(f"api.py's module annotations do not evaluate: {exc}")
-    assert FootprintSampler in typing.get_args(hints["footprint_sampler"]), (
-        f"api.footprint_sampler is declared {hints['footprint_sampler']!r}: the sampler's type "
-        "is named as a string, which no resolver can look up in api's namespace"
+        pytest.fail(f"router.footprint_sampler's annotation does not evaluate: {exc}")
+    assert FootprintSampler in typing.get_args(declared), (
+        f"router.footprint_sampler is declared {declared!r}: the sampler's type is named as a "
+        "string, which no resolver can look up in router's namespace"
     )

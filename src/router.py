@@ -13,6 +13,7 @@ main.py talk to the router only through the methods here.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import re
@@ -25,12 +26,16 @@ import httpx
 
 from api_addon import build_models_report, props_report
 from config import LlamaCppEngine, LoadedConfig, diff_configs, load_config
+from footprint import sampler as footprint_sampler
+from footprint.engine_reported import strata_reported
+from footprint.estimate import Estimate, estimate
+from footprint.served import Correction, GGUFCache
 from engine_stats import Family, ReplicaRef, StatsReader, render_prometheus
 from model_meta import MetaCache
 from pagecache import model_files, resident_bytes
 from procs import Spawner, asyncio_spawner
 from replicas import Placement, detect_num_gpus
-from routes import engine_type
+from routes import STRATA, engine_type
 from leases import Lease
 from scheduler import (Envelope, ForwardResult, LeaseOutcome, ReloadResult, RouterStopping, Scheduler, Status,
                        StreamQueue)
@@ -39,6 +44,8 @@ __all__ = ["LLMRouter", "Status", "Envelope", "HistoryRow", "ForwardResult", "St
            "LeaseOutcome"]
 
 HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/webui/monitor/history.db")
+
+MiB = 1048576  # the footprint's bytes -> MiB, unrounded
 
 
 class HistoryRow(TypedDict):
@@ -60,6 +67,34 @@ RATE_WINDOW = 8
 RATE_MIN_PREFILL = 64
 """A request counts toward the prefill rate only with this many prompt tokens processed past the cache."""
 
+
+
+def _per_replica(measured: dict[str, Any], tier: str) -> dict[str, Any]:
+    """
+    A measured tier as /status and /metrics set it beside the one-replica projection
+
+    Every tier is the window's per-replica summary (each point's sum over its
+    replicas, divided by their count), the projection's unit: for VRAM,
+    measured / projected is the correction; for host, one replica's own anon
+    memory; for mapped, one replica's view of the weights' page cache (the sum
+    would count a file the replicas share once per replica).
+    """
+    return measured[f"{tier}_per_replica"]
+
+
+def _footprint_cards(report: dict[str, Any] | None) -> dict[str, Any]:
+    """
+    The per-card part of the footprint, in MiB, from the sampler's report()
+
+    {"unattributed": {pdev: {last, p95, max}}, "device": {pdev: {used_mib,
+    total_mib}}}: GET /router/footprint's top level and GET /status's
+    "footprint". Both empty with no sampler attached.
+    """
+    unattributed = {pdev: {k: (v / MiB if v is not None else None) for k, v in pts.items()}
+                    for pdev, pts in (report["unattributed"].items() if report else [])}
+    device = {pdev: {"used_mib": dev["used_bytes"] / MiB, "total_mib": dev["total_bytes"] / MiB}
+              for pdev, dev in (report["device"].items() if report else [])}
+    return {"unattributed": unattributed, "device": device}
 
 class LLMRouter:
     """
@@ -101,12 +136,23 @@ class LLMRouter:
                                    record_history=self.record_history,
                                    record_load=self.record_load,
                                    model_cache_bytes=self.model_cache_bytes,
-                                   clock=clock)
+                                   clock=clock,
+                                   on_swap=self._footprint_forget)
         self.started_at: float = time.time() # one timestamp behind /v1/models "created" and /api/tags "modified_at"
         self._history_db_path = HISTORY_DB_PATH
         self._history_db_ready = False
         self._rates: dict[str, dict[str, Any]] | None = None # recent_rates(), until history changes
         self._meta = MetaCache()
+        # P3-6: the footprint, served. main.py sets the sampler (report() +
+        # the on_sample hook); the GGUF headers are cached by file version and
+        # the correction is the EMA of measured/projected VRAM per model
+        self.footprint_sampler: footprint_sampler.FootprintSampler | None = None
+        self._gguf = GGUFCache()
+        self._correction = Correction()
+        # the Strata replicas' own numbers, per model (engine state, not
+        # config): refresh_engine_reported() re-reads them, the projection
+        # joins them, and _footprint_forget drops a model's on the swap
+        self._engine_reported: dict[str, list[dict]] = {}
         # each ready replica's live stats, read with the router's key (P2.8-1: /status, /metrics, /dash)
         self.stats = StatsReader(self.scheduler.client)
         self._metrics_db_error: str | None = None # the last history-DB error /metrics logged, so it logs once
@@ -230,6 +276,9 @@ class LLMRouter:
               f"affected {sorted(diff.affected)}", flush=True)
         for line in config.warnings:
             print(line, flush=True)
+        # the affected models' footprint state is forgotten at the config
+        # swap itself (the scheduler's on_swap hook, _footprint_forget), so a
+        # sample read before the swap cannot reach the hook after it
         result = await self.scheduler.reload(config, placement)
         if result.diff.engines_changed and not result.rolled_back:
             await self._log_vulkan_devices(result.diff.engines_changed)
@@ -695,6 +744,132 @@ class LLMRouter:
             read["gpus"] = list(r.gpus) if r is not None else []
         return reads
 
+    def _footprint_window(self) -> dict[str, Any] | None:
+        """The sampler's report(), None while main.py has attached no sampler."""
+        return self.footprint_sampler.report() if self.footprint_sampler is not None else None
+
+    def footprint_sample(self, model: str, point: dict) -> None:
+        """The sampler's on_sample hook (its thread): fold one measured point
+        into the model's correction. ``projected`` is one replica's estimate
+        (with the engine-reported expert cache joined in); the point's bytes
+        are the sum over its ``replicas`` ready replicas, so the correction
+        compares per replica. Never raises: a sample that cannot be
+        estimated is dropped."""
+        config = self.config # one config for the check and the estimate, whatever a reload does meanwhile
+        if model not in config.models:
+            return
+        epoch = self._correction.epoch(model)  # before the estimate: a forget landing in it voids the update
+        try:
+            est = self._join_reported(estimate(model, config, read=self._gguf.read),
+                                      self._engine_reported.get(model, []))
+            total = est.total("vram")
+        except Exception:
+            return
+        replicas = point.get("replicas", 1) or 1
+        self._correction.update(model, point["vram_bytes"] / MiB / replicas, total, epoch=epoch)
+
+    def _join_reported(self, est: Estimate, reported: list[dict]) -> Estimate:
+        """The engine-reported expert cache (P3-5) joins the projection: a
+        Strata estimate whose "experts" VRAM term the engine sizes (mib
+        None) takes the mean of the model's ready replicas'
+        ``expert_cache_mib``. Only a term whose mib is None is filled; with
+        no report (or no usable number) the estimate is unchanged."""
+        mibs = [r["expert_cache_mib"] for r in reported if r.get("expert_cache_mib") is not None]
+        if not mibs:
+            return est
+        mean = sum(mibs) / len(mibs)
+        terms = [dataclasses.replace(t, mib=mean)
+                 if t.name == "experts" and t.tier == "vram" and t.mib is None else t
+                 for t in est.terms]
+        return dataclasses.replace(est, terms=tuple(terms))
+
+    async def refresh_engine_reported(self) -> dict[str, list[dict]]:
+        """The Strata replicas' own numbers, per model: the latest read of
+        each ready Strata replica's expert cache and VRAM, stored so the
+        sampler's hook, /status and /metrics join the projection without
+        reading a replica. A model with no ready replica (or no Strata model
+        at all) is absent; with no Strata model the stored dict is returned
+        as is."""
+        if not any(engine_type(cfg) == STRATA for cfg in self.config.models.values()):
+            return self._engine_reported
+        reads = await self.stats.read([r for r in self.ready_replicas() if r.engine == STRATA])
+        reported: dict[str, list[dict]] = {}
+        for read in reads:
+            if read["ok"]:
+                reported.setdefault(read["model"], []).append(
+                    {"port": read["port"], **dataclasses.asdict(strata_reported(read["stats"]))})
+        self._engine_reported = reported
+        return reported
+
+    def _footprint_forget(self, models) -> None:
+        """The scheduler's on_swap hook (the config swap, under the lease):
+        the models' spawn shape changed, so their measured points, correction
+        and engine-reported numbers describe a process that no longer runs."""
+        if self.footprint_sampler is not None:
+            self.footprint_sampler.forget(models)
+        self._correction.forget(models)
+        for model in models:
+            self._engine_reported.pop(model, None)
+
+    def _footprint_rows(self, config: LoadedConfig,
+                        report: dict[str, Any] | None,
+                        engine_reported: dict[str, list[dict]]) -> dict[str, dict[str, Any]]:
+        """Every model of *config* as a footprint row without engine_reported
+        (the estimate, the sampler *report*'s window, the correction), as plain
+        data. Sync: the estimates read GGUF headers, so the callers run it
+        through asyncio.to_thread, and pass the config they read before that
+        await, so a reload meanwhile cannot leave the rows and the caller's
+        model list disagreeing. Nothing config-derived is stored: estimate()
+        runs per read (only the GGUF headers are cached, by file version).
+        *engine_reported* is the stored per-model engine numbers (fix 2): a
+        Strata model's estimate is joined with them before it is served, so
+        the projection the callers take from the rows already carries the
+        engine-sized expert cache."""
+        rows: dict[str, dict[str, Any]] = {}
+        for mid in config.models:
+            projected, projected_error = None, None
+            try:
+                projected = self._join_reported(estimate(mid, config, read=self._gguf.read),
+                                                engine_reported.get(mid, []))
+            except Exception as exc:
+                projected_error = f"{type(exc).__name__}: {exc}"
+            measured = None
+            if report is not None and mid in report["models"]:
+                row = report["models"][mid]
+                measured = {"samples": row["samples"], "replicas": row["replicas"],
+                            "vram": {k: (v / MiB if v is not None else None) for k, v in row["vram_bytes"].items()},
+                            "vram_per_replica": {k: (v / MiB if v is not None else None)
+                                                 for k, v in row["vram_per_replica_bytes"].items()},
+                            "host_per_replica": {k: (v / MiB if v is not None else None)
+                                                 for k, v in row["anon_per_replica_bytes"].items()},
+                            "mapped_per_replica": {k: (v / MiB if v is not None else None)
+                                                   for k, v in row["mapped_per_replica_bytes"].items()},
+                            "host": {k: (v / MiB if v is not None else None) for k, v in row["anon_bytes"].items()},
+                            "mapped": {k: (v / MiB if v is not None else None) for k, v in row["mapped_bytes"].items()}}
+            rows[mid] = {"projected": projected, "projected_error": projected_error,
+                         "measured": measured, "correction": self._correction.get(mid)}
+        return rows
+
+    async def footprint_report(self) -> dict[str, Any]:
+        """GET /router/footprint: every configured model's projected estimate,
+        its measured window and its correction, plus the unattributed VRAM and
+        the cards' used/total. engine_reported is the Strata replicas' own
+        numbers (a read that failed is left out; None when there is none)."""
+        config = self.config
+        report = self._footprint_window()
+        engine_reported = await self.refresh_engine_reported()
+        rows = await asyncio.to_thread(self._footprint_rows, config, report, engine_reported)
+        models: dict[str, Any] = {}
+        for mid, cfg in config.models.items():
+            row = rows[mid]
+            models[mid] = {"engine": engine_type(cfg),
+                           "projected": row["projected"].to_dict() if row["projected"] is not None else None,
+                           "projected_error": row["projected_error"],
+                           "measured": row["measured"],
+                           "correction": row["correction"],
+                           "engine_reported": engine_reported.get(mid) or None}
+        return {"window_s": footprint_sampler.WINDOW_S, "models": models, **_footprint_cards(report)}
+
     async def status_report(self, stats: bool = True) -> dict[str, Any]:
         """
         GET /status: the router-wide view, one place
@@ -705,6 +880,11 @@ class LLMRouter:
         rolling rates of its last requests (recent_rates, None while the
         history cannot be read); the request
         queue's depth and the lease queue; each ready replica's live stats.
+        The footprint block's measured_vram_p95_mib is per replica, like
+        projected_vram_mib and the correction. The top-level footprint is the
+        per-card unattributed and device MiB, /router/footprint's shape; like
+        the model blocks it reads the sampler's window only, so it is there
+        with stats=False too.
         Read-only: nothing here waits for a lock, grants a lease or loads.
         stats=False (GET /status?stats=0, what /chat polls) leaves the replicas
         out, so a view of the models' states asks no replica anything.
@@ -712,9 +892,13 @@ class LLMRouter:
         snapshot = self.model_snapshot()
         queued = self.scheduler.queued_by_model()
         rates = await self.recent_rates()
+        config = self.config
+        window = self._footprint_window()
+        fp_rows = await asyncio.to_thread(self._footprint_rows, config, window, self._engine_reported)
         models: dict[str, Any] = {}
-        for mid, cfg in self.config.models.items():
+        for mid, cfg in config.models.items():
             snap = snapshot["models"].get(mid, {})
+            fp = fp_rows[mid]
             models[mid] = {
                 "state": self.scheduler.model_state(mid),
                 "engine": engine_type(cfg),
@@ -726,6 +910,11 @@ class LLMRouter:
                 "idle_s": snap.get("idle_s"),
                 "leases": snap.get("leases", []),
                 "recent": rates.get(mid),
+                # measured_vram_p95_mib is per replica, like projected_vram_mib
+                # and the correction (the window's per-replica VRAM)
+                "footprint": {"projected_vram_mib": fp["projected"].total("vram") if fp["projected"] is not None else None,
+                              "measured_vram_p95_mib": _per_replica(fp["measured"], "vram")["p95"] if fp["measured"] is not None else None,
+                              "correction": fp["correction"]["vram"] if fp["correction"] is not None else None},
             }
         return {
             "status": self.overall_status().value,
@@ -735,6 +924,8 @@ class LLMRouter:
             "queue": {"depth": sum(queued.values())},
             "models": models,
             "lease_queue": snapshot["lease_queue"],
+            # the cards, as /router/footprint's top level has them: the sampler's window only, no replica asked
+            "footprint": _footprint_cards(window),
             "replicas": await self.replica_stats() if stats else None,
             "time": round(time.time(), 3),
         }
@@ -806,6 +997,24 @@ class LLMRouter:
                 sum(1 for l in now_leases if l["state"] == state), state=state)
         add("llama_router_lease_queue_depth", "gauge", "Leases waiting to be granted.",
             len(snapshot["lease_queue"]))
+        for mid, fp in (await asyncio.to_thread(self._footprint_rows, self.config, self._footprint_window(),
+                                                self._engine_reported)).items():
+            if fp["projected"] is not None:
+                for tier in ("vram", "host", "mapped"):
+                    add("llama_router_footprint_projected_mib", "gauge",
+                        "The estimate's projected footprint of the model, in MiB, per tier.",
+                        fp["projected"].total(tier), model=mid, tier=tier)
+            if fp["measured"] is not None:
+                for tier in ("vram", "host", "mapped"):
+                    for stat in ("last", "p95", "max"):
+                        add("llama_router_footprint_measured_mib", "gauge",
+                            "The sampler's measured footprint of the model, in MiB, per tier and stat, "
+                            "per replica, like the projection.",
+                            _per_replica(fp["measured"], tier)[stat], model=mid, tier=tier, stat=stat)
+            if fp["correction"] is not None:
+                add("llama_router_footprint_correction", "gauge",
+                    "The EMA of the model's measured/projected VRAM ratio.",
+                    fp["correction"]["vram"], model=mid)
         try:
             load_rows, history_rows = await self.load_totals(), await self.history_totals()
             self._metrics_db_error = None
