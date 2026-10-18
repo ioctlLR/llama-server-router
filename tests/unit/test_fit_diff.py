@@ -545,3 +545,69 @@ def test_a_fit_that_measures_twice_is_not_counted_twice(tmp_path: Path) -> None:
     assert rows[("vram", "weights")] == 10827
     assert rows[("vram", "kv")] == 13734
     assert rows[("vram", "compute")] == 1010
+
+
+# ---------------------------------------------------------------------------
+# P3-7 review 3: the items to fix before the hardware run (docs/reviews/p3-7-review-3.md)
+# ---------------------------------------------------------------------------
+
+
+def one_diff(tmp_path: Path, text: str, **args: Any) -> Any:
+    config = configure(tmp_path, {"m": llama_model(tmp_path, "m", **args)})
+    return fit_diff.diff_model("m", config, placement_for(config), lambda a, e: text,
+                               estimate_fn=lambda mid, cfg: hand_estimate(mid, qwen_terms()))
+
+
+def test_a_failed_run_quotes_the_error_line_not_the_usage_hint(tmp_path: Path) -> None:
+    """A rejected value prints 'error while handling argument ...', the usage, then 'to show complete usage,
+    run with -h' (arg.cpp): the cause is the first error line."""
+    failed = ('error while handling argument "-ctk": unsupported cache type\n\nusage:\n'
+              '-ctk, --cache-type-k TYPE   KV type\n\nto show complete usage, run with -h\n')
+    md = one_diff(tmp_path, failed)
+    assert md.error is not None
+    assert "error while handling argument" in md.error and "run with -h" not in md.error
+    # no error line at all: the last line, as before
+    md = one_diff(tmp_path, "something odd\nthe last line\n")
+    assert md.error is not None and md.error.endswith("the last line")
+
+
+def test_render_prints_the_argv_and_the_env_the_fit_ran_with(tmp_path: Path) -> None:
+    config = configure(tmp_path, {"m": {**llama_model(tmp_path, "m"), "gpus": [1]}}, engines={
+        "vk": {"type": "llama.cpp", "binary": "/opt/llama/vulkan/bin/llama-server", "defaults": {},
+               "vulkan_devices": [0, 2], "env": {"GGML_VK_FOO": "x"}},
+        "strata": {"type": "strata", "venv": "/opt/strata/.venv"},
+    })
+    md = fit_diff.diff_model("m", config, placement_for(config, num_gpus=2), lambda a, e: FIT_TEXT,
+                             estimate_fn=lambda mid, cfg: hand_estimate(mid, qwen_terms()))
+    lines = fit_diff.render([md]).splitlines()
+    argv, _ = fit_diff.fit_argv("m", config)
+    assert f"argv: {' '.join(argv)}" in lines
+    env_line = next(ln for ln in lines if ln.startswith("env: "))
+    assert "CUDA_VISIBLE_DEVICES=1" in env_line and "HIP_VISIBLE_DEVICES=1" in env_line
+    assert "GGML_VK_VISIBLE_DEVICES=2" in env_line and "GGML_VK_FOO=x" in env_line
+
+
+def test_save_dir_writes_each_models_raw_fit_in_the_fixture_format(tmp_path: Path) -> None:
+    """The fixtures start with '# <argv>' and '# env: ...', then the raw text: so a run can make them."""
+    cfg = main_config(tmp_path)
+    out = tmp_path / "fits" / "nested"
+    rc = fit_diff.main(["--config", str(cfg), "--save-dir", str(out)],
+                       runner=lambda a, e: FIT_TEXT,
+                       estimate_fn=lambda mid, c: hand_estimate(mid, qwen_terms()))
+    assert rc == 0
+    assert sorted(p.name for p in out.iterdir()) == ["Llama.fit.txt"], "a Strata model has no fit to save"
+    lines = (out / "Llama.fit.txt").read_text().splitlines()
+    config = load_config(str(cfg))
+    argv, _ = fit_diff.fit_argv("Llama", config)
+    assert lines[0] == f"# {' '.join(argv)}"
+    assert lines[1].startswith("# env: ") and "CUDA_VISIBLE_DEVICES=0" in lines[1]
+    assert "\n".join(lines[2:]) + "\n" == FIT_TEXT
+
+
+def test_a_card_that_is_not_empty_is_warned_about(tmp_path: Path) -> None:
+    """The projection line's free MiB is what is free: with a model resident it reads as a failed fit."""
+    busy = FIT_TEXT.replace("= 32106 +", "= 20000 +")
+    assert busy != FIT_TEXT
+    lines = fit_diff.render([one_diff(tmp_path, busy)]).splitlines()
+    assert any(ln.startswith("warning: the card is not empty") for ln in lines)
+    assert not any(ln.startswith("warning") for ln in fit_diff.render([one_diff(tmp_path, FIT_TEXT)]).splitlines())
