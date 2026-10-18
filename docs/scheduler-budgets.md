@@ -1,26 +1,42 @@
 # VRAM/RAM budget scheduling
 
-Status: design agreed, ledger/reserve/cooldown decided 2026-10-08, nothing implemented. Phase order in `phased-plan.md`.
+Status: design agreed, ledger/reserve/cooldown decided 2026-10-08. Built so
+far, all advisory (nothing below changes a decision yet):
+- the P2 invariants (see "Invariants to make unrepresentable");
+- the footprint ledger and sampler (`footprint/measure.py`, `sampler.py`);
+- the GGUF reader and the estimator (`footprint/gguf_meta.py`, `estimate.py`);
+- the reload-cost recorders (`pagecache.py`, the `loads` table).
+
+P4 (budget eviction) and P5 (placement) are not started. Phase order and
+status are in `phased-plan.md`.
+
+References re-checked 2026-10-18. The scheduler moved out of `src/router.py` in
+P2, and the code references below point at where things live now. Strata line
+numbers are from the 2026-10-08 tree unless marked; the current checkout is
+0.1.45 (`/opt` runs 0.1.41), and the map at the end of "Answers" gives the
+0.1.45 lines.
 
 ## Why
 
 The scheduler has no idea how much memory anything uses.
 
-`_plan_evictions()` (`src/router.py:533`) decides by **counting residents**:
+`Scheduler._plan_evictions()` (`src/scheduler.py`) decides by **counting residents**:
 
 ```python
-overflow = len(residents) - (self.MAX_MODELS_PER_GPU - 1)
+overflow = len(residents) - (self.settings.MAX_MODELS_PER_GPU - 1)
 ```
 
 so an 8B dense model and a 180B MoE are interchangeable, and `MAX_MODELS_PER_GPU`
-(default 1, `src/router.py:230`) is the only thing between a load and a CUDA OOM.
-The OOM is then discovered after the fact: `_load_into()` (`src/router.py:868`)
-polls until the worker exits or marks the model `failed`, and reports *"likely
-CUDA OOM"*. The router never predicts it.
+(`[router]`, default 1) is the only thing between a load and an OOM. The OOM is
+then discovered after the fact: `LlamaCppReplica.load` (`src/replicas.py`) polls
+until the worker exits or marks the model `failed`, and the load fails with the
+worker's own last stderr line (P2; it used to guess *"likely CUDA OOM"*). The
+router still never predicts it.
 
 The telemetry is already there and purely decorative: `src/monitor.py` samples
-`used_mb` / `total_vram_mb` per GPU every second, and no scheduling decision
-reads it.
+`used_mb` / `total_vram_mb` per GPU every second (on AMD, `AMDGPUMonitor` reads
+the sysfs `mem_info_vram_used`), the P3-2 sampler reads each replica's tree
+every 5 s, and no scheduling decision reads either.
 
 Goal: replace the count cap with a byte budget, and turn *"the worker died,
 probably OOM"* into a pre-flight answer — *needs 31 GiB, 24 GiB free, evicting X
@@ -62,9 +78,8 @@ another hybrid model will mix them differently. Applying the uniform
 4x — and applying *its* ratio to a dense model would underestimate by the same
 factor. The estimator has to read the per-layer pattern from the GGUF metadata.
 
-The router has no handling for any of this today, and `src/api_addon.py:179`
-already flags a neighbouring gap: the preset's `c / np` context figure
-"undercounts under `--kv-unified`".
+The estimator (P3-4) now reads the pattern per layer from the GGUF header
+(`footprint/gguf_meta.py`), with llama.cpp's cell rounding.
 
 ## The outlier: Qwen3.8-Flash-Next
 
@@ -103,7 +118,7 @@ This is what a naive byte budget gets wrong, and it is why the design is
   unallocated when it sizes itself; with `vram_elastic: true` in its config the
   boundary moves at runtime through `POST /v1/vram {"reserve_mib": N}`. So
   "claim everything free" is the default, not the only behavior. See Answers.
-  Neither knob is passed today: the spawn at `src/router.py:802-803` is
+  Neither knob is passed today: the spawn (`replicas.strata_command`) is
   `--engine/--config/--host/--port/--gpu` and nothing else.
 - **llama.cpp does the same thing with explicit knobs**: `--fit-ctx`,
   `--fit-prompt`, `--fit-extra` reserve headroom in the multi-model supervisor.
@@ -119,7 +134,7 @@ Consequences:
 3. A self-sizing engine may be first on a GPU that has to host others **only with
    a reservation carried into its own startup**. For Strata that is
    `--vram-reserve-mib` in the config JSON the router points at with `--config`
-   (`src/router.py:802`), sized from the headroom the scheduler wants for the rest
+   (`replicas.strata_command`), sized from the headroom the scheduler wants for the rest
    of the resident set — and it has to be explicit, because the engine lowers its
    own default on a tight card. For llama.cpp it is the `--fit-*` family.
    Uncapped, the ordering rule stands: a Strata-first GPU is unusable for a second
@@ -134,13 +149,14 @@ property. Per tier, per process group.
 | Tier | Source | Gate |
 |---|---|---|
 | VRAM | DRM fdinfo `drm-memory-vram` (NVML process list on NVIDIA), **summed over the process tree** — see Ledger | hard |
-| Anonymous RAM | `/proc/<pid>/smaps_rollup` -> `RssAnon` + `Swap` | hard |
+| Anonymous RAM | `/proc/<pid>/smaps_rollup` -> `Anonymous` + `Swap` (`RssAnon` is `/proc/<pid>/status`'s name for the same pages) | hard |
 | Mapped / paged | `smaps_rollup` mapped-file RSS, tracked separately | soft |
 | Page-fault rate | `minflt` / `majflt` deltas | signal, not a gate |
 
 - **Process tree, not pid.** A Strata replica holds its VRAM in a *child* the
-  router never spawned (`src/router.py:855`). Per-pid attribution reads 0 bytes
-  for the largest model on the box.
+  router never spawned (its process group is `SignalMode.SESSION_GROUP`,
+  `procs.py`), and a llama.cpp replica in its worker, a grandchild. Per-pid
+  attribution reads 0 bytes for every model on the box (P3-0).
 - **Anon, not RSS.** A 51B-param paged n-gram table appears as tens of GB of
   "usage" that is reclaimable page cache. Budgeting RSS fights the kernel and
   loses.
@@ -162,14 +178,16 @@ scheduler uses two, both driver-side, and never subtracts across them:
 | Ledger | Role | Why |
 |---|---|---|
 | Device-wide (amdgpu sysfs `mem_info_vram_used`/`_total`; NVML on NVIDIA) | **Admission gate**: free minus margin | The only figure that counts VRAM the router does not own — desktop, orphans, other users |
-| Per-process-tree DRM fdinfo (`/proc/<pid>/fdinfo/*` → `drm-memory-vram`, dedup by `drm-client-id`) | **Footprint measurement**: calibrates the estimator, ranks eviction victims | Driver-side, so consistent with sysfs; sees Vulkan and ROCm clients alike; the idle supervisor correctly reads ~0 |
+| Per-process-tree DRM fdinfo (`/proc/<pid>/fdinfo/*` → `drm-memory-vram`, dedup by `drm-client-id`) | **Footprint measurement**: calibrates the estimator, ranks eviction victims | Driver-side, so consistent with sysfs; sees Vulkan and ROCm clients alike (P3-0: within 0.5% of sysfs on all three engines); a process with an empty GPU mask correctly reads ~0 |
 | Device used − Σ trees | Reported as `unattributed` | Makes the ~127 MiB that belongs to no process visible instead of silently absorbed into someone's footprint |
 | Engine allocator (Strata `INFO vram_free_mib` / `expert_cache_mib`, `LOW`; llama.cpp `llama_params_fit:` lines) | Read only for engine-only facts: expert-cache size, recommended reserve, fit deficit | Allocator view — compared against the driver ledger, never interchanged with it |
 
 Rejected as primary: `rocm-smi --showpids` (KFD only — a Vulkan `llama-server`
 probably never appears, so llama.cpp models would read 0), and fd presence
-(holding a render node is not holding VRAM). Unverified until P3 starts:
-that fdinfo reports a Vulkan `llama-server` on this kernel/driver.
+(holding a render node is not holding VRAM). Verified at P3-0 (2026-10-10):
+fdinfo reports the Vulkan `llama-server`, the ROCm one and Strata on this
+kernel/driver; each HIP process leaves ~147 MiB that fdinfo does not see, which
+`unattributed` shows.
 
 ## Reload cost is what eviction actually optimizes
 
@@ -178,10 +196,10 @@ box:
 
 | Unit of eviction | Reload cost | Notes |
 |---|---|---|
-| Strata full restart | ~35 s | process startup + load; no incremental path exists (`src/router.py:940`) |
-| llama.cpp 80B `/models/load` | > 35 s | slower than the Strata restart above |
-| llama.cpp incremental load | lower | into a live supervisor, no process start |
-| warm page cache | near 0 | weights and n-gram table still mapped |
+| Strata full restart | 15-28 s (`loads` table, 2026-10-18; ~35 s was the early figure) | process startup + load; no incremental path exists (`StrataReplica` has no `load`) |
+| llama.cpp Coder-Next (80B, `lm = none`) | 12-36 s | about as fast as the Strata restart on average, not slower |
+| llama.cpp 27B, 35B-A3B | 4-12 s | a fresh supervisor plus `/models/load` |
+| warm page cache | lower | the 27B loads in 4 s fully cached; for Strata and `lm = none` the residency reads ~0 and predicts nothing |
 
 So the cheaper eviction is often the **bigger** model. Page-cache residency for
 the model file is an input to the decision, read at decision time — not an
@@ -189,18 +207,23 @@ observation logged after it.
 
 Note the unit differs per engine, and it is not bytes:
 
-- **llama.cpp**: spawn a bare supervisor, `/models/load` into it, unload without
-  killing the process. Eviction is incremental, and a trial load is possible.
+- **llama.cpp**: spawn a supervisor naming the one model, `/models/load` into
+  it; eviction kills the replica (unloading inside a live supervisor was
+  dropped 2026-10-16: llama.cpp loads in a worker subprocess anyway, and it
+  would break one model per replica). A trial load is possible in principle
+  (`llama-fit-params`), not through the router.
 - **Strata**: loads before it listens, one model per process group, no
   `/models/load` at all, kill to unload, and an early process exit *is* the OOM
-  signal (`src/router.py:828`). No dry run, no incremental unload.
+  signal (the fatal early-exit path in `Scheduler._start_replica`). No dry run,
+  no incremental unload.
 
 The budget therefore needs **bytes + unit + cost**, per engine.
 
 ## Eviction policy
 
-Today: `residents.sort(key=lambda m: (m in queued, age.get(m, 0.0)))`
-(`src/router.py:561`) — a boolean queued guard, then pure recency.
+Today (`Scheduler._plan_evictions`): residents sorted by `(m in pinned, m in
+queued, age)` — leased models last (P2.7: evicting one is a lease conflict, not
+a choice), then a boolean queued guard, then pure recency.
 
 Target, keeping the greedy shape (do not solve knapsack):
 
@@ -227,12 +250,19 @@ tiebreaker, not the denominator.
 **Thrash is the failure mode to design for.** Two large models used in
 alternation will oscillate under a byte budget — evict, reload, evict.
 `QUEUE_HEAD_GRACE` orders requests; nothing orders swaps. Add an eviction
-cooldown: a recently evicted model carries a penalty for a window.
+cooldown, decided 2026-10-18 (`phased-plan.md`, P2.9, which has the full
+rule). A model swapped out and loaded again within the window is protected
+for `EVICTION_COOLDOWN` seconds from when it is ready, while it has queued or
+in-flight requests. It is the last eviction candidate, and the cooldown wins
+over arrival order. An explicit unload, an admin `force` and
+`QUEUE_FORCE_LOAD_TIMEOUT` override it. It ships before the byte budget.
 
 ## Every decision is a typed plan
 
 The eviction plan is a value: what was evicted, why, projected free vs projected
-need, and the reload order. Surface it in `/router/models` and the dashboard.
+need, and the reload order. Surface it in `GET /status` (what the dashboard
+and the fleet poll), the load rows (`evicted` is there already) and `/metrics`.
+`LoadPlan` (`scheduler.py`) is the value to extend.
 
 Explainability is a correctness property of a scheduler, not polish. A count cap
 is trivially explainable (*you pinned it, cap is N*); a byte budget is not, and
@@ -241,7 +271,14 @@ unloaded.
 
 ## Invariants to make unrepresentable
 
-Ranked by how bad the bug is.
+Ranked by how bad the bug is. **All five done in P2** (2026-10-08); the
+references below are to the pre-P2 code. Where each lives now:
+1. `procs.ProcessGroup`, built only with a `SignalMode`;
+2. `replicas.Replica = LlamaCppReplica | StrataReplica`, with `load()` only on
+   the llama.cpp arm (`ModelCfg.is_strata` remains for config-side checks);
+3. still a docstring on `replicas.strata_command`, not a type;
+4. `replicas.SchedulerState`;
+5. `rwlock.Lease`.
 
 1. **`_group_pids` <=> `start_new_session=True`.** Maintained by hand at three
    sites: added `src/router.py:818`, discarded `:590` and `:978`. Miss one and
@@ -276,7 +313,7 @@ Ranked by how bad the bug is.
 
 Provenance: read out of Strata's own source at `../Strata` (a sibling checkout,
 not vendored here). What *is* verified in this tree is that the router uses
-neither knob (`src/router.py:802-803`).
+neither knob (`replicas.strata_command`).
 
 Three details that change how the router has to use them:
 
@@ -287,7 +324,7 @@ Three details that change how the router has to use them:
   given (`vram_reserve_given`, `generate.cpp:495`). A router that wants a
   predictable GPU must always pass the number.
 - **The knobs live in Strata's config file, not on its command line.** The router
-  spawns `serve/server.py --config <path>` (`src/router.py:802`), so the
+  spawns `serve/server.py --config <path>` (`replicas.strata_command`), so the
   reservation goes into that JSON's `args` list — `runconfig.py:37` treats
   `vram_reserve_mib` as an `("arg", "--vram-reserve-mib")` key — next to
   `"vram_elastic": true`, which the serve layer turns into `--vram-elastic`
@@ -379,24 +416,30 @@ Two opt-in vectors that *do* grow, and neither is experts:
   in pinned RAM, and hands the freed VRAM to expert slots
   (`generate.cpp:665-667`).
 
-And the expert term is **reported, not guessed** — but the report is not on the
-HTTP surface. At serve startup the engine prints a machine-readable line —
-`INFO context=… expert_slots=… expert_cache_mib=… vram_free_mib=… arena_mib=…
-vram_elastic=0|1 …` (`generate.cpp:7182-7199`) — and when less than 256 MiB is
-left it says `LOW` and names the exact `--vram-reserve-mib` it would recommend
-(`generate.cpp:7147-7159`). Both of those are the engine's **stderr**, which
-`serve` redirects to the config's `log` file; the engine's stdout, where `INFO`
-is, is consumed by `serve`'s own parser (`server.py:612-615`) and never
-reprinted. The router's children inherit only `serve`'s stdio
-(`src/router.py:812-813`), so journald has neither. The router's ways to the
-figures are the engine's log file and a `VRAM` command.
+And the expert term is **reported, not guessed**, and (corrected 2026-10-18)
+it *is* on the HTTP surface. At serve startup the engine prints a
+machine-readable line — `INFO context=… expert_slots=… expert_cache_mib=…
+vram_free_mib=… arena_mib=… vram_elastic=0|1 …` (0.1.45: `INFO logit_bias=1
+context=…`) — on its stdout, which `serve` parses into `engine.info` and serves
+in `GET /metrics`'s `engine` block (0.1.41 `server.py:667`, `:3098`). The router
+already reads that block for every ready Strata replica
+(`engine_stats.strata_stats`; `/status` shows it under
+`replicas[].stats.extras.engine`). What stays log-only is the engine's
+**stderr**, which `serve` redirects to the config's `log` file: the
+`expert cache auto: … -> N slots` sizing line, the `expert cache N slots, X GiB`
+line after it, and the `LOW` line naming the `--vram-reserve-mib` it would
+recommend. The router pipes `serve`'s own stderr (P2), not the engine's, so
+neither reaches the router's log. `serve`'s stdout is inherited, so its
+`[strata] note: … MiB of VRAM free` print does land in the router's log; it is
+conditional (HIP with a display) and repeats `engine.info["vram_free_mib"]`.
 
 `GET /v1/status` is thinner than its shape suggests (`server.py:2668-2676`):
 
 - `vram` is `engine.info["vram"]`, and that key is written **only** by a `VRAM`
   command (`server.py:830`). On a replica that never received one it is `{}` and
   the sole field is `elastic`. The startup figures land flat in `engine.info`
-  (`expert_cache_mib`, `vram_free_mib`, `arena_mib`) and are not in the payload.
+  (`expert_cache_mib`, `vram_free_mib`, `arena_mib`) and are not in this
+  payload; they are in `/metrics`'s `engine` block (above).
 - `machine.gpu.used_mib/total_mib` is **device-wide** — NVML, or the amdgpu sysfs
   `mem_info_vram_used` (`telemetry.py:171-172`) — so it counts every process on
   the card, desktop included. It is summed over only the devices telemetry
@@ -405,7 +448,9 @@ figures are the engine's log file and a `VRAM` command.
 - `machine.ram.used_gib` is `MemTotal − MemAvailable` (`telemetry.py:335`):
   reclaimable page cache is not counted as used.
 
-**What this box runs today** (`../Strata/strata-iq3_s.json`) settles the value
+**What this box runs today** (`/opt/strata/strata-swift-iq3_s.json` since
+2026-10-18 checked; it was `../Strata/strata-iq3_s.json`, same settings: the
+tier on, reserve 620, `--resident-experts`, no `vram_elastic`) settles the value
 question: the tier is **on** — `--expert-cache auto` with `--expert-profile` —
 and the reserve is already explicit at `--vram-reserve-mib 620`, below the 700
 default. So the expert term *is* the residual here, and the number that decides
@@ -419,7 +464,8 @@ that number, not to discover it. Two consequences of the same file:
   reservations here and treat `/v1/vram` as a capability to be switched on, not a
   default.
 - `--resident-experts` expands to `--mmap-experts --resident-cpu-experts`
-  (`generate.cpp:852`, `1804`): the expert table arrives through the OS file
+  (`generate.cpp:852`, `1804`; 0.1.45 also sets `resident_pin`, `resident_soft`
+  and a 4 GiB RAM headroom, `:2602-2611`): the expert table arrives through the OS file
   cache and only the CPU-resident complement is held. That is the
   page-cache-versus-anonymous split showing up in an engine's own flags — the
   same distinction the n-gram table question turns on.
@@ -448,8 +494,9 @@ two ledgers counting different things. Either way, subtracting a reserve stated
 in allocator terms from a free figure stated in driver terms is off by a few
 hundred MiB on this card, in whichever direction the day goes.
 
-**A llama.cpp process with an empty GPU mask holds no VRAM, and the router does
-this on purpose.** The extra `llama-server` on this box was the router's own
+**A llama.cpp process with an empty GPU mask holds no VRAM** (historical: the
+supervisor below was removed in P2.5, the lesson stands). The extra
+`llama-server` on this box was the router's own
 **idle metadata supervisor** (`src/router.py:1177-1206`): port
 `LLM-base-port − 1` — 29999, one below the Strata replica's 30000 — started with
 `CUDA_VISIBLE_DEVICES=""` and `HIP_VISIBLE_DEVICES=""` so it "loads no weights and
@@ -469,8 +516,9 @@ enumerates the iGPU as device 0 and the R9700 as device 1, while ROCm — with
 `ROCR_VISIBLE_DEVICES` hiding the iGPU — calls the R9700 device 0. One `gpus`
 index therefore names different cards in different engines. Unmasked, llama.cpp
 skips the iGPU on its own when a discrete GPU exists, which is why `main` works
-today. Placement needs a router-index → per-backend-index map; the decision and
-measurements are in `phased-plan.md` ("Where we are").
+today. Placement needs a router-index → per-backend-index map: decided
+2026-10-08 (`phased-plan.md`, "Where we are"), now the per-engine
+`vulkan_devices` key.
 
 **The reserve value is derivable, not a guess.** The `LOW` line's recommendation
 is arithmetic: `reserve + 512 − free` (`generate.cpp:7157-7159`). This box's log
@@ -506,6 +554,25 @@ So "query instead of predicting" is only partly true:
   `llama_params_fit` does not model — per-layer KV patterns, the n-gram table —
   instead of being the primary path.
 
+**Strata line map** (2026-10-18): where the behavior cited above with the
+2026-10-08 line numbers sits in the 0.1.45 checkout.
+
+| Behavior | Cited | 0.1.45 |
+|---|---|---|
+| reserve default 700 / `vram_reserve_given` | `generate.cpp:494` / `:495` | `:598` / `:599` (set `:2426`) |
+| implicit reserve lowered (to 300) | `3854-3871` | `5772-5790` |
+| `--vram-elastic` switches itself off | `3943-3957` | `5890-5907` |
+| `VRAM` command refusals | `7284-7288` | `10596-10605` (adds "a prompt's loan is still out") |
+| live-shrink floor | `7302-7312` | `10618-10627` |
+| `--expert-cache` off by default | `433-441` | `:545` (parse `:2413`) |
+| slots formula / profile ceiling / shortfall message | `3836-3840` / `3932-3939` / `3885-3892` | `5734-5737` / `5885-5886` / `5792-5813` |
+| reserve enforced while the cache opens | `3982-4035`, `4030-4036` | `5955-6017`, `6000-6016` (6 rounds) |
+| `cudaMalloc` failure exits 1 | `:4025` | `:5998`, after up to 8 retries at 3/4 size under `auto` (`:5986`) |
+| `--adapt-every` / `--kv-grow` / `--kv-resident` | `552-555` / `:379` / `665-667` | `:677` / `:477` / `:476` |
+| `INFO` line / `LOW` line | `7182-7199` / `7147-7159` | `10459-10470` / `10399-10403` (a `reserve_adapted` card prints `WARNING`, not `LOW`) |
+| `--resident-experts` expansion | `852`, `1804` | `1036`, `2602` |
+| `server.py` `Service.vram` / `v1_status` / INFO parse | `2376-2400` / `2668-2676` / `612-615` | `3495-3520` / `3828-3870` / `843`, `862-865` |
+
 ## Still open
 
 - Should the n-gram table's page-cache residency be *protected* (`mlock`,
@@ -518,12 +585,12 @@ So "query instead of predicting" is only partly true:
   cache is the only reclaimable region on a machine at 49/59 GiB used. An
   unprotected n-gram table is the first thing the kernel gives up there, and the
   engine's own mode offers no precedent for protecting it.
-- Cooldown window default (the knob, `EVICTION_COOLDOWN`, is decided), and
-  whether reuse value is per model or per model-per-GPU.
-- Where does the per-layer attention pattern come from — GGUF keys the router
-  parses itself, or a llama.cpp endpoint reporting the resolved KV layout
-  (including what `--kv-unified` did to it)? `llama_params_fit` proves the
-  resolved layout exists in-process; it does not prove it is reported anywhere.
+- Cooldown window default (the knob, `EVICTION_COOLDOWN`, and its meaning are
+  decided), and whether reuse value is per model or per model-per-GPU.
+- ~~Where does the per-layer attention pattern come from?~~ Answered by P3-3 and
+  P3-4: GGUF keys the router parses itself, with llama.cpp's per-arch window
+  defaults and its cell rounding reproduced (`kv-unified`, per-stream padding);
+  checked against `llama-fit-params` for three models.
 
 ## Decided
 
@@ -534,7 +601,7 @@ So "query instead of predicting" is only partly true:
   shortfall named.
 - **Live resize:** not available on this box (`--vram-elastic` is NVIDIA-only), so
   P5 uses spawn-time reservations; the resident-vs-elastic question is moot here.
-- **Eviction cooldown:** a `ROUTER` knob, `EVICTION_COOLDOWN` seconds, 0 disables.
+- **Eviction cooldown:** a `[router]` knob, `EVICTION_COOLDOWN` seconds, 0 disables; the rule is `phased-plan.md`'s P2.9.
 - **Log parsers:** Strata and llama.cpp each get their own, pinned by fixture
   lines — Strata shares ggml's quant layouts, not llama.cpp's log formats.
 - `--tensor-split` is out of scope for v1. Keep whole-model-on-one-GPU and
@@ -558,7 +625,7 @@ So "query instead of predicting" is only partly true:
   prediction with no verification step short of starting the process. The
   reservation knobs bound what it may *claim*; they do not confirm the model fits
   inside the reservation, and an early process exit remains the only OOM signal
-  (`src/router.py:828`). It is at least a legible one: the engine names the
+  (the fatal early-exit path in `Scheduler._start_replica`). It is at least a legible one: the engine names the
   shortfall and the knob that would clear it (`generate.cpp:3885-3892`), and the
   `LOW` warning names the reserve it recommends (`generate.cpp:7147-7159`) —
   worth capturing in the load-failure reason instead of dropping it with the log.

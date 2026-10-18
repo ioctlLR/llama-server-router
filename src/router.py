@@ -52,6 +52,7 @@ class HistoryRow(TypedDict):
     cache_n: int
     prompt_ms: float | None
     predicted_ms: float | None
+    key_name: str | None # the router API key it came with (P2.8-3)
 
 
 RATE_WINDOW = 8
@@ -236,16 +237,16 @@ class LLMRouter:
 
     # Load / unload / requests (delegated)
 
-    async def load_model(self, model_id: str, force: bool = False) -> bool:
+    async def load_model(self, model_id: str, force: bool = False, key: str | None = None) -> bool:
         """
-        Makes model_id resident, evicting per-GPU overflow and spawning replicas
+        Makes model_id resident, evicting per-GPU overflow and spawning replicas (key: the caller's API key, for its row)
 
         Raises:
             ValueError: If model_id is not a configured model
             ModelLeased: If it would evict a leased model and force is not set (force revokes those leases)
             RuntimeError: If no replica could be started for the model
         """
-        return await self.scheduler.load_model(model_id, force)
+        return await self.scheduler.load_model(model_id, force, key)
 
     async def unload_model(self, model_id: str, force: bool = False) -> None:
         """
@@ -259,9 +260,9 @@ class LLMRouter:
     # Leases (P2.7; the scheduler owns them, see scheduler.Scheduler.acquire_lease)
 
     async def acquire_lease(self, model_id: str, holder: str, ttl_s: float, *,
-                            queue: bool = False, load: bool = False) -> LeaseOutcome:
-        """Grants, queues or refuses a lease on model_id (POST /router/leases)."""
-        return await self.scheduler.acquire_lease(model_id, holder, ttl_s, queue=queue, load=load)
+                            queue: bool = False, load: bool = False, key: str | None = None) -> LeaseOutcome:
+        """Grants, queues or refuses a lease on model_id (POST /router/leases); key names the taker's API key."""
+        return await self.scheduler.acquire_lease(model_id, holder, ttl_s, queue=queue, load=load, key=key)
 
     def renew_lease(self, lease_id: str, *, used: bool = False) -> Lease | None:
         """Extends a live lease; used marks a request carrying its X-Router-Lease header. None if unknown."""
@@ -319,8 +320,8 @@ class LLMRouter:
         Creates the history table and indexes, enabling WAL journaling
 
         Ensures the DB directory exists and marks the history store as ready
-        A database written before cache_n, prompt_ms or predicted_ms existed
-        is migrated in place (the times stay NULL on the old rows)
+        A database written before cache_n, prompt_ms, predicted_ms or key_name
+        existed is migrated in place (the new columns stay NULL on the old rows)
         """
         os.makedirs(os.path.dirname(self._history_db_path), exist_ok=True)
         async with aiosqlite.connect(self._history_db_path) as db:
@@ -335,7 +336,8 @@ class LLMRouter:
                     predicted_n INTEGER NOT NULL,
                     cache_n INTEGER NOT NULL DEFAULT 0,
                     prompt_ms REAL,
-                    predicted_ms REAL
+                    predicted_ms REAL,
+                    key_name TEXT
                 )
             """)
             cursor = await db.execute("PRAGMA table_info(history)")
@@ -345,6 +347,8 @@ class LLMRouter:
             for column in ("prompt_ms", "predicted_ms"):
                 if column not in columns:
                     await db.execute(f"ALTER TABLE history ADD COLUMN {column} REAL")
+            if "key_name" not in columns:
+                await db.execute("ALTER TABLE history ADD COLUMN key_name TEXT")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_history_model ON history(model)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_history_time ON history(request_time)")
             # The loads table is new (P3.5-2): a pre-existing DB simply does not have it.
@@ -363,9 +367,13 @@ class LLMRouter:
                     load_s REAL,
                     total_s REAL,
                     cache_resident_bytes INTEGER NOT NULL DEFAULT 0,
-                    cache_total_bytes INTEGER NOT NULL DEFAULT 0
+                    cache_total_bytes INTEGER NOT NULL DEFAULT 0,
+                    key_name TEXT
                 )
             """)
+            cursor = await db.execute("PRAGMA table_info(loads)")
+            if "key_name" not in {row[1] for row in await cursor.fetchall()}:
+                await db.execute("ALTER TABLE loads ADD COLUMN key_name TEXT")
             await db.execute('CREATE INDEX IF NOT EXISTS idx_loads_model ON loads(model)')
             await db.execute("CREATE INDEX IF NOT EXISTS idx_loads_time ON loads(ts)")
             await db.commit()
@@ -386,6 +394,8 @@ class LLMRouter:
         cache_n: int = 0,
         prompt_ms: float | None = None,
         predicted_ms: float | None = None,
+        *,
+        key_name: str | None = None,
     ):
         """
         Inserts one request-history row, swallowing any storage error
@@ -399,14 +409,16 @@ class LLMRouter:
             cache_n (int)           : Number of prompt tokens reused from the cache
             prompt_ms (float | None): The engine's prefill time, None when it reported none
             predicted_ms (float | None): The engine's decode time, None when it reported none
+            key_name (str | None)   : The router API key the request came with (P2.8-3), None with no keys file
         """
         try:
             await self._ensure_history_db()
             async with aiosqlite.connect(self._history_db_path) as db:
                 await db.execute(
                     "INSERT INTO history (model, request_time, response_time, prompt_n, predicted_n, cache_n, "
-                    "prompt_ms, predicted_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (model, request_time, response_time, prompt_n, predicted_n, cache_n, prompt_ms, predicted_ms),
+                    "prompt_ms, predicted_ms, key_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (model, request_time, response_time, prompt_n, predicted_n, cache_n, prompt_ms, predicted_ms,
+                     key_name),
                 )
                 await db.commit()
             self._rates = None
@@ -451,13 +463,13 @@ class LLMRouter:
             async with aiosqlite.connect(self._history_db_path) as db:
                 await db.execute(
                     'INSERT INTO loads (ts, model, engine, gpus, "trigger", outcome, error, evicted, '
-                    "spawn_s, load_s, total_s, cache_resident_bytes, cache_total_bytes) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "spawn_s, load_s, total_s, cache_resident_bytes, cache_total_bytes, key_name) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (event["ts"], event["model"], event["engine"], json.dumps(event["gpus"]),
                      event["trigger"], event["outcome"], event.get("error"),
                      json.dumps(event.get("evicted") or []),
                      event["spawn_s"], event["load_s"], event["total_s"],
-                     event["cache_resident_bytes"], event["cache_total_bytes"]),
+                     event["cache_resident_bytes"], event["cache_total_bytes"], event.get("key_name")),
                 )
                 await db.commit()
         except Exception as e:

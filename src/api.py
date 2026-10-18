@@ -7,6 +7,8 @@ import httpx
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse, Response, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.routing import Match
+import auth
 from config import ConfigError, RestartRequired
 from router import LLMRouter, Envelope, HistoryRow, ReloadResult
 from scheduler import ModelLeased, RouterStopping, UnknownModel
@@ -92,6 +94,63 @@ class LeaseHeaderRenewal:
 
 
 app.add_middleware(LeaseHeaderRenewal)
+
+
+# P2.8-3: what each route (by its path template, a mount by its prefix) needs once a keys file is
+# configured. Open: health and the web UIs' static pages and assets, which carry no data (the UIs'
+# own API calls want a key, which the reverse proxy in front of them adds). Admin: the routes that
+# change what runs. Every registered route must be listed (tests/unit/test_route_auth.py).
+ROUTE_AUTH: dict[str, auth.RouteAuth] = {
+    "/": auth.OPEN, "/dash": auth.OPEN, "/chat": auth.OPEN, "/translate": auth.OPEN,
+    "/webui": auth.OPEN, "/dash/assets": auth.OPEN, "/chat/assets": auth.OPEN,
+    "/health": auth.OPEN, "/v1/health": auth.OPEN,
+    "/router/start": auth.ADMIN, "/router/stop": auth.ADMIN, "/router/restart": auth.ADMIN,
+    "/router/reload": auth.ADMIN, "/router/reset_history": auth.ADMIN,
+    "/models/load": auth.ADMIN, "/models/unload": auth.ADMIN,
+    "/router": auth.CLIENT, "/router/models": auth.CLIENT, "/router/gpu": auth.CLIENT,
+    "/router/status_timeline": auth.CLIENT, "/router/history": auth.CLIENT, "/router/loads": auth.CLIENT,
+    "/router/leases": auth.CLIENT, "/router/leases/{lease_id}": auth.CLIENT,
+    "/router/leases/{lease_id}/renew": auth.CLIENT,
+    "/router/languages": auth.CLIENT, "/router/translate": auth.CLIENT,
+    "/status": auth.CLIENT, "/metrics": auth.CLIENT,
+    "/v1/models": auth.CLIENT, "/v1/models/{model_id}": auth.CLIENT, "/props": auth.CLIENT,
+    "/api/version": auth.CLIENT, "/api/tags": auth.CLIENT, "/api/show": auth.CLIENT,
+    "/openapi.json": auth.CLIENT, "/docs": auth.CLIENT, "/docs/oauth2-redirect": auth.CLIENT,
+    "/redoc": auth.CLIENT, # FastAPI's own
+    "/{full_path:path}": auth.CLIENT, # the route table's inference paths, and its 404s
+}
+
+
+def route_auth(scope: dict[str, Any]) -> auth.RouteAuth:
+    """
+    The need of the route a request will reach, matched the way Starlette routes it
+
+    The first full match wins, else the first partial one (a known path with the
+    wrong method, which answers 405); the catch-all matches everything else.
+    """
+    partial = None
+    for route in app.router.routes:
+        match, _ = route.matches(scope)
+        if match is Match.FULL:
+            return ROUTE_AUTH[route.path]
+        if match is Match.PARTIAL and partial is None:
+            partial = route
+    return ROUTE_AUTH[partial.path] if partial is not None else auth.CLIENT
+
+
+def _api_keys():
+    """The keys the current config holds, read per request so a reload applies at once; None = no auth."""
+    r = router
+    return r.config.api_keys if r is not None else None
+
+
+# Added last, so it runs first: an unauthenticated request does not even renew a lease.
+app.add_middleware(auth.ApiKeyAuth, keys=_api_keys, classify=route_auth)
+
+
+def _key_name(request: Request) -> str | None:
+    """The name of the key the request presented (auth.ApiKeyAuth), None with no keys file."""
+    return getattr(request.state, auth.STATE_KEY_NAME, None)
 
 
 def _model_leased(message: str, conflicts: list[dict], *, success_field: bool = False) -> JSONResponse:
@@ -194,7 +253,7 @@ async def router_status():
         "lease_queue": snapshot["lease_queue"],
     }
 
-@app.get("/router/start")
+@app.post("/router/start")
 async def router_start():
     """Starts the router if it is inactive or errored."""
     r = get_router()
@@ -203,7 +262,7 @@ async def router_start():
     await r.start()
     return {"success": True, "status": r.status.value}
 
-@app.get("/router/stop")
+@app.post("/router/stop")
 async def router_stop():
     """Stops the router unless it is already inactive or errored."""
     r = get_router()
@@ -212,7 +271,7 @@ async def router_stop():
     await r.stop()
     return {"success": True, "status": r.status.value}
 
-@app.get("/router/restart")
+@app.post("/router/restart")
 async def router_restart():
     """Restarts the router by stopping and starting again."""
     r = get_router()
@@ -303,7 +362,7 @@ async def router_unload(body: ModelActionRequest):
     return {"success": True}
 
 @app.post("/models/load")
-async def router_load(body: ModelActionRequest):
+async def router_load(body: ModelActionRequest, request: Request):
     """
     Loads a model, spawning its replica processes and evicting as needed
 
@@ -325,7 +384,7 @@ async def router_load(body: ModelActionRequest):
     if not(model_id in r.config.models):
         raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
     try:
-        result = await r.load_model(model_id, force=bool(body.get("force", False)))
+        result = await r.load_model(model_id, force=bool(body.get("force", False)), key=_key_name(request))
     except ModelLeased as e:
         return _model_leased(str(e), e.conflicts, success_field=True)
     except Exception as e:
@@ -383,7 +442,8 @@ async def lease_acquire(request: Request):
             return _bad_lease_request(f"'{flag}' must be true or false", flag)
     try:
         outcome = await r.acquire_lease(model, holder.strip(), float(ttl_s),
-                                        queue=body.get("queue", False), load=body.get("load", False))
+                                        queue=body.get("queue", False), load=body.get("load", False),
+                                        key=_key_name(request))
     except UnknownModel:
         return _model_not_found(model)
     except RouterStopping as e:
@@ -474,7 +534,7 @@ async def router_history(
     limit = max(0, min(limit, 100000))
     return await r.get_history(model, limit, since, until)
 
-@app.get("/router/reset_history")
+@app.post("/router/reset_history")
 async def router_reset_history():
     """Clears all request history."""
     r = get_router()
@@ -773,6 +833,8 @@ async def router_translate(request: Request):
         "model": model_id,
         "is_streaming": is_streaming,
     }
+    if (key := _key_name(request)) is not None:
+        envelope["key"] = key
 
     future = await r.add_request(envelope)
     try:
@@ -913,6 +975,8 @@ async def proxy(full_path: str, request: Request):
         "headers": {k: v for k, v in request.headers.items() if k.lower() != LEASE_HEADER},
         "is_streaming": False,
     }
+    if (key := _key_name(request)) is not None:
+        envelope["key"] = key
 
     # the JSON body names the model (required) and whether to stream
     try:

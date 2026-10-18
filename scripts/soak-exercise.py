@@ -22,7 +22,9 @@ on real weights:
             card back at baseline
 
 It loads and evicts models, so it takes the GPU for the duration. Run it on the
-box, against a router nobody else is using.
+box, against a router nobody else is using. A router with a keys file (P2.8-3)
+wants an admin key: --api-key, or ROUTER_API_KEY; the key step then also checks
+that the router itself refuses a request without one.
 
     scripts/soak-exercise.py --llama Qwen3.8-27B --strata Qwen3.8-Flash-Next \\
         --log router.log --stop
@@ -195,6 +197,10 @@ class Exercise:
         self.run.check(f"{model} refuses a request without the router's key",
                        refused and all(c == 401 for c in refused.values()), f"/props without a key: {refused}")
         self.run.check(f"{model} /health stays open", health == 200, f"{health}")
+        if self.a.api_key:
+            async with httpx.AsyncClient(timeout=10) as bare:
+                code = (await bare.get(f"{self.base}/status", params={"stats": 0})).status_code
+            self.run.check("the router refuses a request without its key", code == 401, f"GET /status: {code}")
 
     async def drop(self, model: str) -> None:
         say("== client drops mid-stream ==")
@@ -295,7 +301,8 @@ class Exercise:
 
 async def main(a: argparse.Namespace) -> int:
     run = Run()
-    async with httpx.AsyncClient(timeout=900) as c:
+    headers = {"Authorization": f"Bearer {a.api_key}"} if a.api_key else {}
+    async with httpx.AsyncClient(timeout=900, headers=headers) as c:
         ex = Exercise(a, c, run)
         s = await ex.status()
         models = sorted(s["model_gpus"])
@@ -344,4 +351,6 @@ if __name__ == "__main__":
     p.add_argument("--steps", default="swaps,key,drop,unload,crash")
     p.add_argument("--log", help="the router's captured output, to check worker stderr reaches it")
     p.add_argument("--stop", action="store_true", help="finish by SIGTERMing the router")
+    p.add_argument("--api-key", default=os.environ.get("ROUTER_API_KEY"),
+                   help="an admin key, for a router with a keys file (default: $ROUTER_API_KEY)")
     sys.exit(asyncio.run(main(p.parse_args())))

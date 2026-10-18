@@ -31,6 +31,20 @@ empty again. The router was then stopped (Ctrl-C in its tab), nothing left
 running. Design rationale for the scheduling half is in `scheduler-budgets.md`;
 Ollama endpoints are in `ollama-compat.md`.
 
+**Since then (2026-10-17/18):** the route table (`61c8043`), replicas on
+loopback behind a per-start key (`8cc8317`), P2.8-1 (`/status`, `/metrics`, the
+router's own chat UI, `341417a`) and P2.8-2 (`/instance` retired, `20eec36`)
+merged and **deployed to `/opt` 2026-10-17** (soak 31/31, GPU tier 6/6; see
+P2.8). The dashboard's live model rows (rolling decode/prefill rates from the
+history's new `prompt_ms`/`predicted_ms`, `8bf735b`) were fast-forwarded into
+`/opt` 2026-10-18; the router was left stopped. **Next: P2.8-3** (router API
+keys, decided 2026-10-18: before autonomous non-Anthropic agents use the
+router much), **then P3-5 and P2.9** (the eviction cooldown, decided
+2026-10-18, before P4). The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
+P4, P5) were re-checked against the code on 2026-10-18 and their sections
+rewritten where the recent work moved their assumptions; each says what
+changed.
+
 ## Where we are (2026-10-08)
 
 Branches: `amd-monitoring-param-tags` has upstream `origin/main` merged (OpenRouter
@@ -814,7 +828,7 @@ above left a choice open:
 
 ## P2.8 — The router owns its endpoints and its UI (decided 2026-10-17)
 
-Done on `amd-monitoring-param-tags`, not deployed:
+Done on `amd-monitoring-param-tags`, deployed with P2.8-2 on 2026-10-17:
 
 - **Route table** (`61c8043`). The catch-all forwarded any path to whichever
   replica was resident: an unknown path loaded its model before the engine's
@@ -960,19 +974,218 @@ deployed; the soak half of the exit is still open.*
   `/status` polls; SIGTERM exit in 3.0 s, card back at 57 MiB). **P2.8-2's
   exit is met.**
 
-**P2.8-3 — Router API keys and web UI auth.** Named keys (several, so one client
-can be revoked without rotating the others) in a 0600 file that `router.toml`
-points at, applied on reload; `Authorization: Bearer` or `X-Api-Key`; `/health`
-exempt. The browser cannot attach a header to page loads and SSE, so the UI
-gets a login page that sets an HttpOnly, SameSite=Strict session cookie. The key
-name is recorded with each history row and becomes a lease's holder.
-Alternative to weigh then: the reverse proxy's auth for the UI, router keys
-for the API only.
+**P2.8-3 — Router API keys, two scopes; the UI behind a proxy** (decided
+2026-10-18; it goes in before autonomous non-Anthropic agents use the router
+much). Named keys, several, so one client can be revoked without rotating the
+others:
+
+- **The keys file.** `[router] api_keys_file` in `router.toml` names it
+  (relative to `router.toml`). Each entry is a name, a scope and the key's
+  **SHA-256**, never the key. An agent running as the same user can read any
+  file that user can, so a 0600 mode alone protects nothing from it. With
+  hashes only, reading the file yields nothing usable. A file readable by group
+  or other is still refused at load. A script prints a new key once and
+  appends its hash. The file is re-read on `POST /router/reload` / SIGHUP; it
+  is not restart-only. No `api_keys_file` means auth is off, which is today's
+  behavior, so the deploy changes nothing until a file is configured.
+- **Presented as** `Authorization: Bearer <key>` or `X-Api-Key: <key>`. A
+  missing or unknown key gets a 401 in OpenAI's error shape. A `client` key on
+  an admin route gets a 403. A pure-ASGI middleware does the check (like
+  `LeaseHeaderRenewal`), so streaming and the disconnect watcher are untouched.
+  The client's key is already never forwarded to a replica.
+- **Two scopes.** `client`: inference (the route table), the model discovery
+  routes (`/v1/models`, `/props`, `/api/*`), every read (`/status`, `/metrics`,
+  `/router`, `/router/models`, `/router/gpu`, `/router/history`,
+  `/router/loads`, ...), translate, and the lease API (which has no `force`).
+  `admin`: `/router/reload`, `/router/start|stop|restart`,
+  `/router/reset_history`, `/models/load` and `/models/unload` (force or not:
+  a client that wants a model takes a lease with `load`). **Open:** `/health`,
+  and the UI's static pages and assets (`/`, `/dash`, `/chat`, `/translate`,
+  `/webui`, `/dash/assets`, `/chat/assets`), which carry no data. A test fails
+  on any registered route missing from the classification, so a new route
+  cannot ship open by accident.
+- **The web UIs authenticate at a reverse proxy.** The router stays bound to
+  localhost, and the proxy gives the LAN an HTTPS endpoint (TCP 443 on the same
+  machine, given the bind capability). The UIs are API
+  clients themselves: `/dash` polls `/status` and has the load/unload,
+  start/stop and reset buttons, and `/chat` streams `/v1/chat/completions`.
+  Proxied traffic and a local agent's both arrive from 127.0.0.1, so leaving
+  the API open to the UI would leave it open to every agent too. Instead, the
+  proxy authenticates the person and adds `Authorization: Bearer <ui key>` to
+  everything it forwards. The UI key is `admin`, so the dashboard's buttons
+  work over the LAN. The proxy's config therefore holds an admin key in
+  plaintext and must be unreadable by the user the agents run as (for example
+  root:caddy 0640). The proxy must not buffer SSE (Caddy `flush_interval -1`,
+  nginx `proxy_buffering off`), and its read timeout must outlast a lease
+  long-poll. The README gets a worked Caddy example. There is no login page and
+  no session cookie in the router.
+- **Identity.** The key's name is recorded with each history row (a migrated
+  column, like `cache_n`), and with each load row an explicit load or a lease
+  triggered. It is kept on each lease as `key`, beside the client's `holder`.
+  The holder stays the client's string, which external-subagents' contract
+  defines (`esa:<job>@<session>`); the lease id is still the bearer secret
+  for renew and release.
+- **Clients to move** (out of this repo, listed so the deploy can switch auth on):
+  - external-subagents: its path-limited proxy (`src/proxy.ts`) is what the pi
+    agents talk to, so it should hold a `client` key and inject it, keeping the
+    key out of the agents' reach;
+  - pi's `local-models.json` (`apiKey: "local"` today);
+  - fleetd;
+  - Prometheus, if it scrapes `/metrics`;
+  - `soak-exercise.py`, the GPU harness and the benchmark scripts (in this
+    repo: `ROUTER_API_KEY`).
+
+Exit: with a keys file, every non-exempt route answers 401 without a key and
+403 for a client key on an admin route; a reload adds and revokes a key
+without a restart; history rows, load rows and leases carry the key name;
+without a keys file, every existing test passes unchanged. On the box: the
+proxy over HTTPS serves `/dash` and `/chat` with their buttons and a stream
+working; soak passes with a key.
+
+*P2.8-3 status (2026-10-18): built on `p2-8-3-api-keys` (cut from
+`amd-monitoring-param-tags` at `8bf735b`), reviewed (`/code-review high`, the
+fixes below), the default suite green (656), not merged, not deployed. The
+setup and the commands are in `docs/keys-proxy-cheatsheet.md`.*
+
+- `src/auth.py` (the middleware, the header parsing), `config.load_api_keys`
+  and `LoadedConfig.api_keys`, `api.ROUTE_AUTH` and `route_auth`. No keys file
+  means nothing changes: every existing test passes without one.
+- The key name is recorded in history (`key_name`, migrated), in the load
+  rows of explicit and lease-triggered loads (`key_name`), and on leases
+  (`key`, shown in the lease views and the listing only when set).
+- `scripts/router-key.py` (add, remove, list). `soak-exercise.py` takes
+  `--api-key` / `ROUTER_API_KEY`, and its `key` step also checks the router's
+  own 401. The GPU harness and the benchmarks send `ROUTER_API_KEY` when it is
+  set. The harness counts a 401 from `/router` as up.
+- Tests: `tests/contract/test_api_keys.py` and `tests/unit/test_route_auth.py`.
+- Decided while building:
+  - an unauthenticated request is refused before `LeaseHeaderRenewal`, so it
+    cannot renew a lease;
+  - FastAPI's own `/docs`, `/redoc` and `/openapi.json` are `client`;
+  - a known path with the wrong method is classified as the catch-all that
+    answers it, as Starlette routes it;
+  - unloads record no key (they write no row).
+- Review (`/code-review high`, 2026-10-18), and the fixes:
+  - **CSRF:** the proxy adds an admin key to whatever a logged-in browser
+    sends, so a page elsewhere could stop or reload the router with an
+    `<img>` or a form (and on localhost with no keys, it already could).
+    `auth.cross_site` now refuses a browser's cross-site request to any route
+    that is not open, keys or no keys. The four side-effecting GETs (`/router/start`,
+    `/stop`, `/restart`, `/reset_history`) are POST.
+  - **A same-user agent could rewrite the keys file or `router.toml`** and
+    SIGHUP a reload. Decided: the router runs as its own user, which owns the
+    checkout and configs; the agents run as another (README, API keys).
+  - **WebSocket scopes are not checked:** documented in `auth.py` and
+    CLAUDE.md, since the router serves none.
+  - The rest (route matching repeated per request, `HistorySink` typed loosely,
+    `router-key.py`'s path resolution and non-atomic `remove`, the
+    Configuration section's sample) accepted as they are.
+- Weighed after the review: the SameSite=Strict cookie design, a login page
+  in the router instead of a key injected by the proxy. That design would give
+  identity per person (whose key logged in) and keep admin keys out of the
+  proxy config, and SameSite=Strict blocks CSRF by itself. But the LAN still
+  needs the proxy for HTTPS, so the cookie design adds a login page, a session
+  secret and session expiry to the router on top of it. The cross-site check
+  closes CSRF for both designs. **Decided 2026-10-18 (Andrew): keep the key
+  injected by the proxy.**
+- Not done here (the deploy steps, in the cheatsheet's order):
+  - the router's own user (`llama-router`), owning `/opt`'s checkout,
+    configs and `/opt/strata`, with `/opt/llama` root-owned;
+  - Caddy (not installed yet) on TCP 443, its local CA trusted on the LAN's
+    devices, and `router.lan` resolving;
+  - key support in external-subagents (its router client, and its proxy
+    injecting the key for pi's agents) and fleetd. Turning auth on before
+    that breaks them;
+  - the soak with a key, run as that user.
+- Not verified anywhere yet: the Caddy example, the dedicated-user start
+  (sudo relaying Ctrl-C and the tab's hangup), browser-based clients such as
+  extensions being refused as cross-site.
+- Consequences to keep in mind:
+  - deploys hand the branch over as a git bundle, since `llama-router` can't
+    read `~the operator`, and pull code from a checkout agents can commit to, so
+    each deploy is reviewed by a person;
+  - a Claude session can no longer deploy, edit `/opt`'s configs, or start
+    the router without the sudo password;
+  - `/srv/ai` (weights, Strata packs) stays as it is, readable by the
+    router's user and fully the operator's (decided 2026-10-18, Andrew). The
+    reasoning: agents can't read the router's configs to learn which files it
+    loads, and model work outside the router happens only in dedicated
+    sessions while it is stopped. Caveat: the files are out of sight, not
+    hidden. `/srv/ai` is world-listable with directories named like the model
+    ids, and `/proc/<pid>/cmdline` is world-readable, which for the Strata
+    engine lists its pack and GGUF paths. (`GET /props?model=X` returned the
+    full weights path to any client key; it now returns the file name only.
+    A failed load's 502 still carries the worker's own error line, which may
+    name a path.);
+  - the operator's user is in the `lxd` group, root-equivalent should LXD ever be
+    installed.
+
+## P2.9 — Eviction cooldown (decided 2026-10-18, before P4)
+
+Two users alternating between two models that can't share a GPU swap on
+every request: evict, reload, evict. `QUEUE_HEAD_GRACE` orders requests, but
+nothing orders swaps. This rule works under today's count cap, so it ships
+before P4, and P4's byte planner inherits it.
+
+**The rule (Andrew, 2026-10-18).** A model the router evicted *to make room
+for another model's load* (a swap), and that is loaded again within
+`EVICTION_COOLDOWN` seconds of that eviction, is **protected** for
+`EVICTION_COOLDOWN` seconds from the moment that reload is ready, for as long
+as it has demand: requests queued for it, or reading or generating on its
+replicas.
+
+| Point | Decided |
+|---|---|
+| What starts it | Only a swap: an eviction the planner made for another model's load. Not `/models/unload`, a config reload, or a crash |
+| The window | A reload counts only within `EVICTION_COOLDOWN` seconds of its eviction, so a model evicted long ago gets no protection when it comes back |
+| Demand | Requests queued for the model, and requests in flight on it (prefill or generation) |
+| Strength | **Its resources are held.** A load that would need a protected model's room waits until the protection ends; a load that fits beside it goes ahead. Under the count cap the room is the GPU's slot; under P4's byte budget (and P5's placement), it is the model's VRAM and RAM. When the planner has a choice, it evicts unprotected residents first (with `MAX_MODELS_PER_GPU` ≥ 2, or once models share a GPU by fit). Decided 2026-10-18 (Andrew), planning ahead for co-resident models |
+| Arrival order | The cooldown wins over arrival order (`QUEUE_HEAD_GRACE = 0`): the protected model's queue drains as a batch while the other model's requests wait |
+| Overrides | An explicit `/models/unload`, the dashboard's button included; an admin's `force` on `/models/load`; `QUEUE_FORCE_LOAD_TIMEOUT` as the last resort |
+| Leases | A lease with `load` for a model whose load the protection blocks is **queued**, with the cooldown named as what it waits for. It is not refused: the protection isn't a lease |
+| Clock | Starts when the reload is ready, and does not extend with new requests. A fixed window bounds how long the other model waits |
+| Visibility | `/status`'s model row carries `cooldown_until` (absent when not protected) and why; a request or a lease held back by it says so in `waiting_for`, and the log has a line per protection started, ended and overridden |
+| Default | 0 (off) until the thrash test picks one |
+
+**Scope**
+- The state lives in `SchedulerState`, like `evicting` and `loading`:
+  per model, the time of its last swap eviction and the end of its
+  protection. All of it is on the injected clock (`FakeClock` in the tests).
+- `_plan_evictions` orders candidates `(pinned, protected, queued, age)`. A
+  plan that can fit the load only by evicting a protected model defers the
+  load while the protection lasts, as with a GPU that is busy now, unless an
+  override applies. The `QUEUE_FORCE_LOAD_TIMEOUT` path stays the last resort.
+- `lease_conflicts` is unchanged: protection is not a conflict. The lease
+  queue's grant of a `load` waits on the protection like a request does.
+- Read through `self.settings`, so a reload that changes `EVICTION_COOLDOWN`
+  applies at once; a lowered value shortens protections already running.
+
+**Exit criteria**
+- Stateful (Hypothesis): a protected model with demand is never evicted by a
+  swap, unless an override happened in the same step; a protection never
+  outlives its window; and the existing invariants hold.
+- Contract: `/status` shows `cooldown_until`; a queued lease's `waiting_for`
+  names the cooldown; an explicit unload overrides it.
+- On the box, the thrash test: two large models, two users alternating, at
+  `MAX_MODELS_PER_GPU = 1`, no leases. With the cooldown on, there are fewer
+  swaps and the total time is lower than with it off, and the run picks the
+  default.
 
 ## P3 — Footprint, advisory only
 
 Nothing in this phase changes a decision. Its whole job is to be wrong
 visibly.
+
+**Where it stands (2026-10-18).** Built and deployed, all advisory:
+- P3-0, the fdinfo gate (passes on all three engines);
+- P3-1, the process-tree ledger (`footprint/measure.py`);
+- P3-2, the sampler (`footprint/sampler.py`, wired in `main.py`'s monitor loop
+  every 5 s, a 2-hour window in memory, read by nothing yet);
+- P3-3, the GGUF reader;
+- P3-4, the estimator.
+
+Open: P3-5 to P3-8 and the exit checks. Several assumptions below moved with
+P2.5 to P2.8, and each bullet now says what holds today.
 
 **Scope**
 
@@ -980,53 +1193,79 @@ visibly.
   batch/activation buffers, misc — with the KV term computed **per layer** from
   each model's attention pattern (full attention, sliding-window, or a
   fixed-size linear/recurrent state). The mix is per-architecture metadata read
-  from the model; nothing may be hardcoded to one model's ratio.
-- Per-tier measurement: VRAM summed over the **process tree** (a Strata replica
-  holds its VRAM in a child, `src/router.py:855`), read from DRM fdinfo
-  (`/proc/<pid>/fdinfo/*` → `drm-memory-vram`, deduplicated by
-  `drm-client-id`) — the ledger decided in `scheduler-budgets.md`. First task of
-  the phase: confirm fdinfo reports a **Vulkan** `llama-server`'s VRAM on this box
-  (`rocm-smi --showpids` only sees KFD/ROCm clients and likely reads it as 0).
-  NVML process lists are the NVIDIA fallback. Device-wide used minus the sum of
-  trees is reported as an `unattributed` row. Anonymous RAM from
-  `/proc/<pid>/smaps_rollup` (`RssAnon` + `Swap`), mapped/paged tracked
-  separately, fault-rate deltas.
-- `GET /router/footprint`: projected vs measured per model, per tier, plus the
-  correction factor (EWMA of measured / estimated).
+  from the model; nothing may be hardcoded to one model's ratio. *Done (P3-4).*
+- Per-tier measurement over the **process tree**, read from DRM fdinfo
+  (`drm-memory-vram`, deduplicated by `(drm-pdev, drm-client-id)`): the ledger
+  decided in `scheduler-budgets.md`. A Strata replica holds its VRAM in its
+  engine child (`SignalMode.SESSION_GROUP`, `procs.py`); a llama.cpp replica
+  holds it in the worker, a grandchild. Device-wide used minus the sum of trees
+  is reported as `unattributed` (~147 MiB per HIP process that fdinfo does not
+  see). Anonymous RAM is `smaps_rollup`'s `Anonymous + Swap`; mapped is
+  `Rss - Anonymous`, tracked separately, with fault-rate deltas. *Done (P3-0 to
+  P3-2).* NVML process lists as the NVIDIA fallback are **not built**: this box
+  has no NVIDIA card, so they wait for one.
+- **Serve the footprint** (P3-6): projected vs measured per model and tier, the
+  correction factor (EWMA of measured / estimated), `unattributed` and device
+  used/total. `/status` and `/metrics` now exist and are what the dashboard,
+  the fleet and scrapers read. P3-6 therefore either adds a `footprint` block
+  to `/status`'s model rows plus `llama_router_footprint_*` gauges, or serves
+  `GET /router/footprint` that they link to; the card decides. Neither may
+  cache an estimate across a reload. The sampler's window is keyed by model id
+  and survives a reload, so samples taken under an old `[args]` must be dropped
+  or marked when the model's spawn shape changes (`ConfigDiff.affected`).
 - Rolling window, p95, and a margin — not a one-shot post-load delta.
-- Diff the estimator against llama.cpp's own fit oracle — `llama-fit-params` as a
-  subprocess, or the `llama_params_fit:` projected-use lines in a supervisor's
-  startup log — for the same model and config. Agreement moves the estimator to a
-  fallback for the terms the oracle does not model; disagreement says which of the
-  two is wrong, and that is the whole point of the phase.
-- Read Strata's expert term off the engine instead of estimating it — from the
-  engine's **log file** (the config's `log` key), not from HTTP. The startup
-  `INFO` line reports `expert_slots`, `expert_cache_mib`, `vram_free_mib` and
-  `arena_mib` (`../Strata/src/program/generate.cpp:7182-7199`), but it is the
-  engine's stdout and `serve` consumes it (`server.py:612-615`); `GET /v1/status`
-  exposes `vram` only after a `VRAM` command has run (`server.py:830`), so on a
-  non-elastic replica that block is empty. The pre-load projection is then the
-  fixed terms plus the residual the router's own reserve implies — not a guessed
-  fraction of the expert table.
+- Diff the estimator against llama.cpp's own fit oracle, `llama-fit-params`
+  run standalone. Its projection lines are `common_params_fit_impl: projected
+  to use N MiB ...` (`tests/fixtures/fit/`). The supervisor's own fit pass
+  never runs here: every deployed llama.cpp model sets `ngl = 99`, so each
+  worker logs `failed to fit params ... abort`, and router.log has 29 of those
+  lines. The fixtures predate the deployed presets: the 27B (IQ3_S-mtp) and
+  35B-A3B (Nail) files are gone and gpt-oss-20b has none, so P3-7 needs fresh
+  fits.
+- **Strata's engine-reported terms come over HTTP now, not from its log.** In
+  Strata 0.1.41 (deployed) serve parses every `INFO k=v` line the engine prints
+  into `engine.info`, and serves it in `GET /metrics`'s `engine` block
+  (`serve/server.py:667`, `:3098`): `expert_slots`, `expert_cache_mib`,
+  `vram_free_mib`, `arena_mib`, `context`, ... The router already fetches that
+  block for every ready Strata replica, and `/status` shows it as
+  `replicas[].stats.extras.engine` (`engine_stats.strata_stats`). Only the
+  sizing breakdown is log-only: the `expert cache auto: ... -> N slots` line
+  and the `expert cache N slots, X GiB of VRAM` line after it. Both are engine
+  stderr, prefixed `strata generate: `, in the JSON's `log` file
+  (`StrataRef.log`, read by the loader, used nowhere yet). That file is
+  appended across starts, so a parser starts after the last `[strata] <ts>
+  engine started:` marker. The Strata checkout is at 0.1.45, where the INFO
+  line begins `INFO logit_bias=1 context=...`, so parse key=value pairs, never
+  positions.
 
 **Exit criteria**
 
-- Strata models report nonzero VRAM (proves the process-tree sum works).
-- Projected within tolerance of measured for llama.cpp models over a week of
-  real traffic.
-- KV projection lands within tolerance of measured for a **dense** model and
-  for a hybrid one (the 3:1 DeltaNet case, where the uniform
-  `n_layer x n_kv_head` formula would be ~4x off). Both, or the estimator has
-  only fitted one architecture.
-- The n-gram table shows up as mapped, not as anonymous RAM.
+- ~~Strata models report nonzero VRAM~~: **met** at P3-0's hardware step
+  (32033 MiB in the engine, within 0.5% of sysfs).
+- Projected within tolerance of measured for the llama.cpp models, over a load
+  count per model rather than a week (see "Rollout from P2").
+- **KV per architecture, against the fit oracle**, for a 3:1 hybrid (the 27B or
+  35B-A3B, where the uniform `n_layer x n_kv_head` formula would be ~4x off)
+  and the sliding-window gpt-oss-20b. *Changed 2026-10-18:* the original pair
+  was "a dense model and a hybrid", but no deployed model has dense attention
+  (the 27B is a hybrid too), and fdinfo measures a client's total, not its KV.
+  llama.cpp prints no KV buffer sizes at default verbosity either (none in
+  router.log). So the per-term check is the fresh fits (P3-7) and the
+  total-VRAM check is fdinfo. A dense model's KV stays pinned by the
+  hand-computed unit cases.
+- The n-gram table shows up as mapped, not as anonymous RAM. Read it beside
+  `arena_mib`: Flash-Next runs `--resident-experts`, so ~25 GiB of experts the
+  GPU does not hold sit in anonymous RAM next to the table.
 - For a Strata model with the expert tier on, the projected expert term matches
-  the engine's reported `expert_cache_mib` within tolerance — read from the
-  engine's log, since `/v1/status` does not carry it until a `VRAM` command runs.
-  Or the gap is explained by what else was on the card when it started, which
-  confirms the residual rule rather than excusing the estimator.
-- The sizing line (`expert cache auto: 19.06 GiB free, 620 MiB reserved (+218 MiB
-  for the draft head) -> 7356 slots`) parses into the same units the estimator
-  uses; if it cannot, the estimator has no ground truth to be diffed against.
+  the engine's `expert_cache_mib` (from `/metrics`'s `engine` block) within
+  tolerance. Or the gap is explained by what else was on the card when it
+  started, which confirms the residual rule rather than excusing the estimator.
+- The sizing line parses into the estimator's units, knowing what each figure
+  means. "N MiB reserved" is only `--vram-reserve-mib`; the engine's actual
+  reserve adds `prefill_mib` and the first pipe buffer. "-> N slots" counts
+  max-size blobs; with a native pack and a profile the cache is re-sized per
+  pair, and the real figure is the next line (`expert cache 13215 slots,
+  25.09 GiB of VRAM` against 10117 on the auto line).
 
 ### P3-0 fdinfo probe (gate): dev box results (2026-10-10)
 
@@ -1211,108 +1450,205 @@ and the facts above were read by Claude.
 Eviction optimizes reload cost, and it cannot be calibrated before it is
 recorded.
 
+**Where it stands (2026-10-18).** The recorders are built and deployed
+(P3.5-1 page-cache residency, P3.5-2 the `loads` table, `/opt` since
+2026-10-10). Every load since then is a row: trigger (`request`, `explicit`,
+`reload_after_crash`, `reload`, `lease`), outcome, `evicted`, `spawn_s`,
+`load_s`, `total_s`, and the model files' page-cache residency read at decision
+time. `GET /router/loads` serves them, and `/metrics` counts them. What `/opt`'s
+table shows so far (successful loads):
+
+| model | engine | total_s | page-cache residency at decision |
+|---|---|---|---|
+| Qwen3.8-Flash-Next | Strata | 15.2-27.7 (~19 avg) | ≤ 0.04: not a signal (the engine does not leave its weights in the page cache) |
+| Qwen3-Coder-Next | llama.cpp ROCm, `lm = none` | 12.3-36.3 (~18 avg) | 0.0 on all 14 loads |
+| Qwen3.8-27B | llama.cpp Vulkan | 4.1-10.3 | 0-1.0 |
+| Qwen3.6-35B-A3B | llama.cpp Vulkan | 7.1-12.3 (~9 avg) | 0-0.34 |
+
 **Scope**
 
-- Time every unload -> ready transition, per engine, **warm** (page cache
-  resident) and **cold**.
-- Record page-cache residency for each model file at decision time.
+- Time every load, per engine, **warm** and **cold**. Recorded, with the gaps
+  below fixed before the table is trusted.
+- Record page-cache residency for each model file at decision time. Done, as
+  one total per load.
+- Gaps found 2026-10-18:
+  - `total_s` runs from the decision to ready. It includes the wait for the
+    GPU lease, the residency read and the evictions. Split those out (a
+    `wait_s` and an `evict_s`), or the cost table charges a load for the queue
+    it sat in.
+  - Unloads are not timed on their own (0.4-0.9 s per kill, measured earlier).
+  - `pagecache._strata_model_files` misses a split `--native` GGUF's later
+    shards. Flash-Next's 36 GiB second shard is not counted, so its total is the
+    pack, shard 1 and the MTP only. Expand shards as the llama.cpp path does.
+  - `spawn_s` and `load_s` are quantized to `HEALTH_CHECK_INTERVAL` /
+    `LOAD_POLL_INTERVAL` (1.0 s; see "Still open"). Lower them before
+    collecting the table, or every figure carries up to a second of poll.
+  - Collection: `benchmark-prompt-cache.py` reloads through `/models/unload` +
+    `/models/load`. Those get a 409 while any lease pins the model, and
+    under P2.8-3 they need an admin key. Cold is `POSIX_FADV_DONTNEED` on
+    `model_files`, which also misses Flash-Next's second shard until the fix.
 
 **Exit criteria**
 
-- A reproducible cost table per engine, consistent with the measured ~35 s Strata
-  restart and the slower llama.cpp 80B load.
-- Warm and cold reload of the same model differ by an order of magnitude, or the
-  page-cache signal is wrong.
+- A reproducible cost table per engine, from the `loads` rows with the queue
+  wait taken out. *Changed 2026-10-18:* the original check, "consistent with
+  the measured ~35 s Strata restart and the slower llama.cpp 80B load", is not
+  borne out. Strata reloads in 15-28 s, and Coder-Next is as fast on average.
+- For llama.cpp models loaded through mmap, warm and cold reload of the same
+  model differ by an order of magnitude, or the page-cache signal is wrong. For
+  Strata and for `lm = none` models, residency is not a cost signal, and the
+  table says so instead of ranking on it.
 
 ## P4 — Budget eviction replaces the count cap
 
 **Scope**
 
-- `_plan_evictions()` (`src/router.py:533`) takes bytes, not counts, and keeps
-  P2.7's pinned set (leased models) as a hard input: a plan that needs to evict
-  one is a lease conflict, not a choice.
-- Reuse value (recency-decayed frequency) ranks victims; reload cost breaks ties
-  and sets escalation order; escalation into hot models is an explicit tier with
-  a stated reason.
-- Eviction cooldown against thrash.
-- The plan is a typed value with a per-eviction reason, surfaced in
-  `/router/models` and the dashboard.
+- `_plan_evictions(model_id, loaded, pinned)` (`scheduler.py`) takes bytes, not
+  counts. Today it sorts by `(m in pinned, m in queued, age)` and counts
+  overflow against `MAX_MODELS_PER_GPU`.
+- P2.7's pinned set stays a hard input: a plan that needs to evict a pinned
+  model is a lease conflict, not a choice. `lease_conflicts` remains the one
+  conflict rule. It calls the planner with **hypothetical** residency, the
+  pinned models counted as resident whether loaded or not. A leased model that
+  is not loaded has no measured bytes, so the byte planner takes its bytes
+  from the estimator (`footprint/estimate.py`) and the measured window (P3-2),
+  with the correction factor (P3-6). The sampler only covers live replicas.
+- Two lease-path assumptions to keep or redo:
+  - `_settle_lease_conflicts` assumes pinning only orders the eviction
+    candidates and never changes how much room a load needs. Under bytes, a
+    forced revoke may need a re-plan.
+  - `sweep_leases` asks the same rule with nothing resident.
+- Reuse value (recency-decayed frequency) ranks victims; reload cost (P3.5's
+  table) breaks ties and sets escalation order; escalation into hot models is
+  an explicit tier with a stated reason.
+- Eviction cooldown against thrash: **P2.9** (decided 2026-10-18), built
+  before P4 on the count cap. P4's byte planner keeps its candidate order
+  (pinned, protected, queued, age) and its overrides. A protected model's
+  bytes are held: a load that needs them waits, and one that fits beside it
+  does not.
+- The plan is a typed value with a per-eviction reason. `LoadPlan` (target
+  GPUs, affected GPUs, evictions, spawns) is the value to extend with bytes and
+  reasons. It is surfaced where clients look now: `/status` (the dashboard
+  polls it every 2 s), the load rows (`evicted` is already there; add the
+  reasons), and `/metrics`, rather than only in `/router/models`, which is now
+  a thin listing.
+- Reload: `MAX_MODELS_PER_GPU` is live-reloadable, and lowering it revokes the
+  later of two grants that now conflict (`_revoke_conflicting_grants`, revoked
+  by `conflict`). Every budget knob P4 adds needs the same treatment, and it
+  is read through `self.settings`, never cached.
 - `MAX_MODELS_PER_GPU` stays as a secondary constraint for one release, so both
   policies can be compared on the same box.
 
 **Exit criteria**
 
 - A request that cannot fit fails with *needs 31 GiB, 24 GiB free, evicting X and
-  Y frees 18 GiB, still short* — not a child process dying of CUDA OOM.
+  Y frees 18 GiB, still short* — not a child process dying of OOM.
 - **The thrash case is the acceptance test**: two large models, two users,
-  alternating. If byte-budget eviction does not beat the count cap there, this
-  phase is not done.
+  alternating, **with no leases held**. If byte-budget eviction does not beat
+  the count cap there, this phase is not done. With a lease, the second user
+  gets a 409 `model_leased`, not a swap: that is a separate case, and the test
+  says which one it runs.
 - Every eviction in the log carries a reason a user can read.
 
 ## P5 — Placement becomes a decision
 
-`model_gpus` is computed once at `src/router.py:257` and treated as immutable by
-everything downstream. This is the seam.
+The seam: `Placement` (`replicas.py`), a frozen value built from the config at
+startup and rebuilt on every reload, at the startup GPU count, then swapped
+under the exclusive lease (`Scheduler._reload`). Its docstring already says "P5
+makes it scheduler-owned state". A model with no `gpus` resolves to `(0,)`
+today.
+
+**What changed since this was written** (2026-10-18):
+- the Vulkan map is per engine (`[engines.<name>].vulkan_devices`), not
+  `ROUTER.VULKAN_DEVICES`;
+- the idle metadata supervisor is gone (P2.5);
+- the Strata spawn is `replicas.strata_command`, still only `--engine strata
+  --config --host 127.0.0.1 --port --gpu`, with `STRATA_API_KEY` in its
+  environment;
+- the router now **parses** the Strata JSON it points at (`StrataRef`:
+  `vram_reserve_mib`, `expert_cache`, `resident_experts`, `log`, `native`,
+  `parallel`, and a hash for reload) but still neither owns nor copies it.
+
+The box (2026-10-18) has one discrete card, the R9700, plus the iGPU. `/opt`
+sets `NUM_GPUS = 2` and every model pins `[0]`. GPU detection is NVML-only
+(`detect_num_gpus`), so on AMD the count is `NUM_GPUS`, which is restart-only.
+The spare RX 560 (Vulkan only) is earmarked for a vision sidecar and not
+installed. Until a second card is in, P5's multi-GPU cases can be built and
+tested only over the fakes; on the box, P5 means Strata's reservation and the
+ordering rule on one card.
 
 **Scope**
 
 - Config `gpus` becomes a preference/constraint, not truth; placement is derived
-  state owned by the scheduler.
+  state owned by the scheduler. That touches the reload rules: `ConfigDiff.affected`
+  counts a `gpus` edit as a spawn-shape change, and the stateful invariant
+  "every live child's command, preset and env are what the current config
+  would spawn it with" must become "what the current placement would spawn it
+  with". It also touches the leases: a placement is planned with the pinned
+  set as input, like evictions, and `lease_conflicts` must answer for the
+  placement the plan would choose. A model under P2.9's eviction cooldown
+  holds its VRAM and RAM the same way: a placement may go beside it, never
+  into its room.
 - Ordering rules enforced: resident-first claim, and a self-sizing engine is first
   on a GPU that must host others only when its spawn carries a reservation —
   `--vram-reserve-mib` for Strata, the `--fit-*` family for llama.cpp.
 - Headroom is a per-engine value on the replica type, not a comment: the router
-  computes the reservation, hands it to the engine that knows how to honor it.
-  For Strata that means writing it into the config JSON the router already points
-  at with `--config` (`src/router.py:802`) — `args: ["--vram-reserve-mib", "N"]`,
-  plus `"vram_elastic": true` when live resize is wanted — not onto the serve
-  command line.
+  computes the reservation and hands it to the engine that knows how to honor
+  it. For Strata that means a **derived copy** of the model's JSON (the P2.5
+  decision: "Strata's JSON stays the engine's, by reference, until P5 needs a
+  derived copy"), written with `--vram-reserve-mib N` in its `args`, plus
+  `"vram_elastic": true` when live resize is wanted. It never goes on the serve
+  command line. The copy goes into the scheduler's temp directory, like the
+  llama.cpp presets (`_write_preset`); the reload hash stays the source file's.
 - The reservation is always passed explicitly. Left at its default, Strata lowers
-  its own reserve on a tight card (`generate.cpp:3854-3871`), which would
-  silently invalidate the budget the placement was computed from.
+  its own reserve on a tight card (Strata 0.1.45 `generate.cpp:5772-5790`),
+  which would silently invalidate the budget the placement was computed from.
+  The deployed JSON (`/opt/strata/strata-swift-iq3_s.json`) hardcodes
+  `--vram-reserve-mib 620` with `--expert-cache auto` and `--resident-experts`,
+  and has no `vram_elastic`.
 - Elastic capability is read back, not assumed: `--vram-elastic` switches itself
   off for a layer split, helper caches on other GPUs, a sub-64 MiB segment, or a
-  non-NVIDIA card (`generate.cpp:3943-3957`), so `/v1/vram` may only be planned
-  against a replica whose `/v1/status` reports `vram.elastic`.
+  non-NVIDIA card (`generate.cpp:5890-5907`), so `/v1/vram` may only be planned
+  against a replica whose `/v1/status` reports `vram.elastic`. On this box it
+  is always off (HIP).
 - Know which lever a config can actually take: `--vram-elastic` and
   `--resident-experts` are mutually exclusive for the `VRAM` command
-  (`generate.cpp:7284-7287`), and the live config uses the latter —
-  `../Strata/strata-iq3_s.json` sets `--expert-cache auto` and hardcodes
-  `--vram-reserve-mib 620`. So today the router can only reserve at spawn, and
-  the number it needs is sitting in a file it merely points at; making a replica
-  movable is a deliberate config change, not a runtime option.
+  (`generate.cpp:10596-10605`, which also refuses while a prompt's loan is
+  out). So on the deployed config the router can only reserve at spawn, and
+  making a replica movable is a deliberate config change, not a runtime option.
 - Prefer the synchronous path: set the reserve on an *unloaded* replica, where it
   is applied at load, rather than resizing a live one — and know that a live
-  shrink bottoms out at the prompt path's floor (`generate.cpp:7302-7312`), below
+  shrink bottoms out at the prompt path's floor (`generate.cpp:10618-10627`), below
   which the bytes come back only by restarting the replica.
 - The reservation is a spawn-time floor, not a durable one: the engine defends it
-  only while the expert cache opens (`generate.cpp:4030-4036`), and the prompt
-  path's buffers, the draft bind and the batch slots land after it. But free and
-  reserve are stated in different ledgers — allocator versus sysfs — and on the
+  only while the expert cache opens (`generate.cpp:6000-6016`), and the prompt
+  path's buffers, the draft bind and the batch slots land after it. Free and
+  reserve are stated in different ledgers (allocator versus sysfs), and on the
   live box they differ by ~290 MiB. Placement picks one ledger and reads it; it
-  does not subtract across them.
-- Account for VRAM per process, not by what a process has open. The router's idle
-  metadata supervisor (`src/router.py:1177-1206`) runs with an empty GPU mask,
-  holds render-node fds on both cards, and uses no VRAM at all — measured: 12 KiB
-  moved when it exited. `rocm-smi --showpids` is the ledger; fd inspection is
-  not. The empty mask is itself a tool: it keeps a llama.cpp process off a card.
-- Answered 2026-10-08 (see "Where we are"): Vulkan ignores the CUDA/HIP mask,
-  honors `GGML_VK_VISIBLE_DEVICES`, but numbers devices differently (iGPU first),
-  so placement needs a router-index → per-backend-index map. Original question:
-  does a Vulkan llama.cpp build honor the CUDA/HIP mask the router sets
-  (`src/router.py:790-793`)? The only llama.cpp that ran here asked for no GPUs.
+  does not subtract across them. The engine's own post-load figures
+  (`vram_free_mib`, `expert_cache_mib`) arrive over HTTP now (P3 Scope), so
+  reading them back costs nothing.
+- Account for VRAM per process tree from fdinfo's `drm-memory-vram`, never from
+  which render nodes a process has open. The removed idle supervisor held fds
+  on both cards and used 12 KiB, which is what P3-0's dedup and the
+  `unattributed` row are for. An empty GPU mask still keeps a process off every
+  card, if P5 ever needs a GPU-less helper.
+- Router GPU index → backend index: the per-engine `vulkan_devices` map handles
+  Vulkan's numbering (iGPU first). P5 may derive it from PCI bus ids, robust
+  to two identical cards; the monitor's AMD indexing (`AMDGPUMonitor`, PCI
+  order, the iGPU included) must agree with whatever it picks.
 - Reload **order** is part of the plan, because evicting A and reloading it after
   B can produce a split in which neither fits.
 
 **Exit criteria**
 
-- A model with no `gpus` entry places correctly.
+- A model with no `gpus` entry places correctly (today it means `[0]`).
 - Two orderings of the same model set are both feasible, or the plan says which
   one to use and why.
 - A Strata replica spawned with `--vram-reserve-mib N` leaves at least N MiB for
   the next resident — the ordering rule, measured instead of asserted. Note the
   engine *enforces* that by shrinking its own expert pool
-  (`generate.cpp:3982-4035`), so the measurement is really of the fixed terms: a
+  (`generate.cpp:5955-6017`), so the measurement is really of the fixed terms: a
   replica that leaves the room by ending up with no expert tier is a placement
   failure, not a pass.
 - A `/v1/vram` reservation change is not counted as freed bytes until the replica
@@ -1322,6 +1658,9 @@ everything downstream. This is the seam.
   boundary, the request is only the intent.
 - A replica reporting `vram.elastic: false` is never planned through `/v1/vram` —
   it is placed with a spawn-time reservation, or not at all.
+- The stateful machines run with derived placement: reloads, leases and crashes
+  under it keep every invariant, with "what the current config would spawn"
+  restated against the placement.
 
 ## Unplanned — Non-LLM engines as GPU tenants
 
@@ -1341,14 +1680,21 @@ sequenced; this project decides both.
   LoRAs should be cheap. Engine choice (ComfyUI, stable-diffusion.cpp, other) is
   open.
 - The fleet's scheduler reads residency and swap state from the router, so the
-  new tenants should appear there (`/router`, and `/status` once it exists) like
-  llama.cpp models.
+  new tenants should appear there (`/router` and `/status`, whose model rows
+  carry `engine`) like the LLMs do.
 
 **To settle when scoped**
 
-- This reverses the README's "only speaks `llama.cpp`, which is intentional";
-  whether that stance changes or the engines sit behind a separate supervisor
-  type with the router still owning placement.
+- The README's "only speaks `llama.cpp`" is already out of date with Strata,
+  and engines are now a closed union in every layer:
+  - the config's `LlamaCppEngine | StrataEngine`;
+  - `Replica = LlamaCppReplica | StrataReplica`;
+  - `routes.engine_type`;
+  - each engine's paths in `routes.INFERENCE`.
+
+  A non-LLM tenant is one more arm in each, which keeps the router the owner of
+  placement. `/v1/images/*` and `/v1/audio/*` are the route table's 404 today,
+  and P2.8-3's keys and scopes cover them once they are listed.
 - Request shapes per engine (OpenAI-style `/v1/images`, `/v1/audio/speech`,
   `/v1/audio/transcriptions`, or the engine's own API proxied).
 - Footprint and reload cost for each engine, the way P3 and P3.5 measure them
@@ -1369,21 +1715,23 @@ being empty.
 
 ## Sequencing
 
-| Phase | Risk | Value | Blocks |
-|---|---|---|---|
-| P0 specs + fake server | none | unblocks all testing | P1-P5 |
-| P1 config | low | kills the `cost`/`pricing` class | P4 |
-| P2 state collapse | high (rewrites the scheduler core) | makes P4 safe to write | P4, P5 |
-| P2.5 one model, one file | mid (config format, idle supervisor removed) | one place per model; metadata for every model | P2.6, P3-4 |
-| P2.6 config hot reload | mid (an owner op over live replicas) | config edits without a restart | — |
-| P2.7 model leases | mid (new scheduling constraint, clock seam) | external-subagents and fleetd can hold a model | P4 (planner input) |
-| P2.8-1 router chat UI, dashboard, `/status`, `/metrics` | low (new read paths, UI) | one UI for both engines; the fleet's `/status` | P2.8-2 |
-| P2.8-2 `/instance` retired | low | no pass-through to a replica left | P2.8-3 |
-| P2.8-3 router API keys, UI auth | mid (every route, a login) | clients identified and revocable | — |
-| P3 footprint, advisory | low | earns the confidence P4 needs | P4 |
-| P3.5 reload cost | low | the number eviction actually optimizes | P4 |
-| P4 budget eviction | high | the actual feature | P5 |
-| P5 dynamic placement | high | removes fixed GPU allocation | — |
+| Phase | Status (2026-10-18) | Risk | Value | Blocks |
+|---|---|---|---|---|
+| P0 specs + fake server | deployed | none | unblocks all testing | P1-P5 |
+| P1 config | deployed | low | kills the `cost`/`pricing` class | P4 |
+| P2 state collapse | deployed | high (rewrites the scheduler core) | makes P4 safe to write | P4, P5 |
+| P2.5 one model, one file | deployed | mid (config format, idle supervisor removed) | one place per model; metadata for every model | P2.6, P3-4 |
+| P2.6 config hot reload | deployed | mid (an owner op over live replicas) | config edits without a restart | — |
+| P2.6a default reasoning effort applied | deployed | low | the advertised default is what a request gets | — |
+| P2.7 model leases | deployed | mid (new scheduling constraint, clock seam) | external-subagents and fleetd can hold a model | P4 (planner input) |
+| P2.8-1 router chat UI, dashboard, `/status`, `/metrics` | deployed | low (new read paths, UI) | one UI for both engines; the fleet's `/status` | P2.8-2 |
+| P2.8-2 `/instance` retired | deployed | low | no pass-through to a replica left | P2.8-3 |
+| P2.8-3 router API keys, two scopes, UI behind a proxy | **next** | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
+| P2.9 eviction cooldown | decided, not started | mid (a new deferral in the planner) | two alternating users stop thrashing | — (P4 inherits it) |
+| P3 footprint, advisory | P3-0 to P3-4 deployed; P3-5 to P3-8 open | low | earns the confidence P4 needs | P4 |
+| P3.5 reload cost | recorders deployed; gaps and the cost table open | low | the number eviction actually optimizes | P4 |
+| P4 budget eviction | not started | high | the actual feature | P5 |
+| P5 dynamic placement | not started | high | removes fixed GPU allocation | — |
 
 P3 is the highest value-to-risk item in the list and the one to do first after
 P0/P1.
@@ -1402,8 +1750,9 @@ and reports what to run.
 `amd-monitoring-param-tags` (what `/opt` tracks), fast-forwarded to
 `p3-footprint`'s tip (`81ad92b`); `p3-footprint` is retired. Each phase (P2.5,
 P2.6, then P3-4 onward) is a short branch cut from the integration branch and
-merged back with `--no-ff`, the way `claude/deflake-inflight-stop` was. Each is
-still reviewable on its own and carries its own exit criteria.
+merged back with `--no-ff`, the way `claude/deflake-inflight-stop` was (P2.7
+and P2.8 were `claude/*` branches cut the same way). Each is still reviewable
+on its own and carries its own exit criteria.
 
 ## Open questions
 
@@ -1450,73 +1799,59 @@ Answered:
   left is policy, not mechanism: what reserve the router demands per GPU, and
   whether a config is allowed to trade resident mode for a movable reservation.
 
-Decided (2026-10-08):
+Decided (2026-10-08; references updated 2026-10-18):
 
-- **Router GPU index → Vulkan index: explicit `ROUTER.VULKAN_DEVICES` map** (see
-  "Where we are"); automatic PCI-id derivation deferred to P5.
+- **Router GPU index → Vulkan index: an explicit map**, now per engine
+  (`[engines.<name>].vulkan_devices`, P2.5; `/opt`'s Vulkan engine has `[1]`,
+  the ROCm and Strata engines need none). Automatic PCI-id derivation is
+  deferred to P5.
 - **Reserve policy: adopt the engine's rule.** The router passes an explicit
-  `--vram-reserve-mib`, reads `vram_free_mib` back from the engine's startup
-  `INFO` line, and if free is under the 512 MiB target raises the reserve by
-  `reserve + 512 − free` (`generate.cpp:7157-7159`) for the next spawn — one
-  iteration, the same arithmetic as the `LOW` line. When 512 MiB is not
-  available to give, the load fails admission with the shortfall stated rather
-  than spawning with a smaller target.
+  `--vram-reserve-mib`, reads `vram_free_mib` back after the start (now from
+  Strata's `/metrics` `engine` block, see P3 Scope), and if free is under the
+  512 MiB target raises the reserve by `reserve + 512 − free` (Strata 0.1.45
+  `generate.cpp:10403`) for the next spawn — one iteration, the same arithmetic
+  as the `LOW` line. When 512 MiB is not available to give, the load fails
+  admission with the shortfall stated rather than spawning with a smaller
+  target. Nothing implements this yet (P5).
 - **Spawn-time levers only on this box.** `--vram-elastic` is NVIDIA-only
-  (`generate.cpp:3943-3957`) and the box is AMD, so live resize via `/v1/vram` is
+  (`generate.cpp:5890-5907`) and the box is AMD, so live resize via `/v1/vram` is
   unavailable whatever the config says. P5 plans with spawn-time reservations;
   the `/v1/vram` path is built only behind the `vram.elastic` capability check
   and is untested here.
-- **Eviction cooldown is a knob:** `EVICTION_COOLDOWN` (seconds) in the `ROUTER`
-  section, 0 disables. Default chosen in P4 from the thrash test.
+- **Eviction cooldown is a knob:** `EVICTION_COOLDOWN` (seconds) in
+  `[router]`, typed and unread until P2.9, 0 disables. Its meaning and
+  overrides are P2.9's rule (decided 2026-10-18); the default comes from the
+  thrash test.
 - **VRAM ledger:** device-wide free gates admission; per-process-tree DRM fdinfo
   measures footprints; engine allocator figures are read only for what only the
   engine knows. Rationale in `scheduler-budgets.md` (Ledger).
 - **Strata's logs are not llama.cpp's.** Strata borrows ggml's quant block
   layouts (useful for the estimator's weight terms) but its runtime is its own
-  `generate.cpp`: no `llama_params_fit`, its own `INFO` / `LOW` lines. Two log
-  parsers, each pinned by fixture lines in tests.
+  `generate.cpp`: no `llama_params_fit`, its own `INFO` / `LOW` lines. Two
+  parsers, each pinned by fixture lines in tests. Since the `INFO` facts come
+  over HTTP (P3 Scope), Strata's parser only reads the log's sizing lines, and
+  llama.cpp's reads `llama-fit-params` output.
+
+Answered since (2026-10-17/18):
+
+- **`GET /status`** is the router's own (P2.8-1, built on P2.7's
+  `model_snapshot()`). It aggregates every configured model: state, in-flight,
+  slots, queued, idle, leases, recent rates, plus `gpu_status`, `lease_queue`
+  and each ready replica's live stats. It takes `?stats=0`, not `?model=`.
+  Strata's engine-native `/status` shape (`busy`, `phase`, `tail`, ...) was not
+  copied; a replica's `phase` and rates are in its stats. Strata's own
+  `/status` is the route table's 404.
+- **The 27B's advertised window.** `/opt`'s model file no longer sets
+  `context_length`; the derived `c / np` = 50000 wins, and
+  `max_output_tokens` is 16384.
 
 Still open:
 
 - Reuse value per model or per model-per-GPU (P4).
-- Cooldown default for `EVICTION_COOLDOWN` (P4, from the thrash test).
+- Cooldown default for `EVICTION_COOLDOWN` (P2.9, from the thrash test).
 - n-gram table page-cache protection (`mlock` / `vmtouch`) — deferred.
-- `GET /status` is Strata's endpoint (`serve/server.py`, the `/status` branch;
-  `docs/DETAILS.md`: "what the model is doing right now"). The router has no
-  such route, so it 404s through the catch-all for llama.cpp models while a
-  Strata replica answers it. fleetd reads it, so serve the same shape for
-  non-Strata models. Strata's body: `busy`, `queued` always; while busy also
-  `phase` (`reading the prompt` / `thinking` / `answering` / `writing a tool
-  call: NAME` / `tool call complete`), `tool`, `generated`, `elapsed_s`,
-  `tokens_per_s`, `tokens_per_s_mean`, `tail` (last ~600 chars of output),
-  `reasoning_recoveries`; it is behind the API key check. Mapping: `busy`/
-  `queued` from the scheduler (in-flight, queue length); `phase` and `tail`
-  would need the stream forwarder to note SSE deltas (`reasoning_content` vs
-  `content` vs `tool_calls`), `elapsed_s` and `tokens_per_s` from the same
-  forward task; `reasoning_recoveries` is a Strata feature, omit it or `0`.
-  Open: with `MAX_MODELS_PER_GPU >= 2` or several replicas the router has more
-  than one "what the model is doing", so decide whether the route aggregates
-  or takes `?model=`. Register it before the catch-all, off the RWLock (it is
-  a read of scheduler state, like `/instance`, and must not become a reader).
-  Strata's alias now matches the router id by config; no runtime translation.
-  P2.7's per-model snapshot (`inflight`, `queued`, `idle_s`) is the scheduler
-  half of this; build `/status` on it.
-- **Fixed 2026-10-16:** `/opt`'s 27B model file now says
-  `context_length = 50000`, with a comment giving the reason; it takes effect
-  at the next router start. Still open: its `max_output_tokens = 65536` is
-  above that window. The original finding:
-- **The 27B advertises twice the context a request can use** (found
-  2026-10-16).
-  `/opt/.../configs/models/Qwen3.8-27B.toml` has `[args] c = 100000`,
-  `np = 2` and no `kv-unified`. llama.cpp enables a unified KV only when the
-  slot count is auto (`common/arg.cpp`, `--kv-unified`), so each slot gets
-  50000. But `[openai].context_length = 100000`, which `/v1/models` reports
-  (and mirrors into `max_model_len` and `meta.n_ctx`), so a client that fills
-  to the advertised window overruns its slot. Fix it one of two ways:
-  `context_length = 50000`, or `kv-unified = true` with
-  `kv-unified-per-slot = 100000` and a `c` that holds two of them (Coder-Next
-  is set up that way). Either way it is a file edit and a `POST
-  /router/reload`.
+- `pagecache._strata_model_files` misses a split `--native` GGUF's later shards
+  (P3.5 Scope).
 - **Swap time is partly poll quantization** (measured 2026-10-16 from 100
   rows of `/router/loads`, not acted on). Every llama.cpp load's `spawn_s` is
   1.01 s, which is `HEALTH_CHECK_INTERVAL` (1.0): the first `/health` probe
@@ -1524,7 +1859,7 @@ Still open:
   second. `load_s` lands at whole seconds plus ~0.05, which is
   `LOAD_POLL_INTERVAL` (1.0). Lowering both (e.g. 0.1-0.25 s) should take up
   to ~1.5 s off each 5-19 s swap at the cost of more polling; worth a
-  measured try on the box.
+  measured try on the box, and before P3.5's cost table.
 - **A newer llama.cpp may already work under the router** (2026-10-16). `/opt`
   stayed on build 11399 because a newer Vulkan build needs
   `GGML_VK_VISIBLE_DEVICES` to hide the iGPU. The router already sets that
@@ -1534,15 +1869,20 @@ Still open:
   `[engines.llama-vulkan-next]`, `vulkan_devices = [1]`) and point one model
   file at it; rolling back is a one-line `engine =` edit and a reload. Its
   `--list-devices` startup log is deliberately unmasked and will list the iGPU.
-- **Not yet seen on real engines** (2026-10-16 deploy):
+  The stats fixtures pin llama.cpp 27c7a769d's `/metrics` and `/slots`, so a
+  new build is also a re-record of `tests/fixtures/engine_stats/`.
+- **Strata 0.1.45** is in the checkout; `/opt` runs 0.1.41 (fb58e0db), which
+  the stats fixtures and the borrowed chat UI pin. Deploying it re-records
+  the fixtures (the `INFO` line gained a `logit_bias=1` prefix).
+- **Not yet seen on real engines** (2026-10-16 deploy, re-checked 2026-10-18):
   - SIGHUP as reload under systemd: no unit exists yet, and `/opt` runs from a
     terminal, where SIGHUP shuts down.
-  - An engine `env` on a real llama-server.
+  - An engine `env` on a real llama-server (`/opt` sets none).
   - A reload rolled back by a real load failure.
   - Whether each model's chat template does something sensible with the
-    `reasoning_effort` P2.6a now fills in: `xhigh` on the 27B and
-    Flash-Next, `high` on the 35B. Requests without an effort used to get the
-    template's own default.
+    `reasoning_effort` P2.6a fills in: now `medium` on the 27B and Flash-Next
+    (`xhigh` stays an option), `high` on the 35B. Requests without an effort
+    used to get the template's own default.
 
 Deferred by decision:
 
