@@ -10,12 +10,12 @@ on real weights:
   key       only the router can reach a replica: every socket of its process
             tree (llama-server's workers included) listens on loopback, and
             each engine refuses a request without the router's key while
-            /health stays open and /instance/{port}/ still answers (one
-            llama.cpp model, one Strata model)
+            /health stays open (one llama.cpp model, one Strata model)
   drop      a client that disconnects mid-stream frees the GPU and the
-            llama.cpp slot
-  unload    an unload completes while /instance/{port}/ UI traffic polls (the
-            reader-starvation case), and with nothing loaded no engine process runs
+            llama.cpp slot (the slots as GET /status reports them)
+  unload    an unload completes while GET /status polls (it reads the replicas
+            off the queue and the GPU locks: the reader-starvation case), and
+            with nothing loaded no engine process runs
   crash     kill -9 a replica's leader; its whole tree dies and the next request
             reloads the model (one llama.cpp model, one Strata model)
   stop      (--stop only) SIGTERM the router: exit 0, no engine process left,
@@ -195,9 +195,6 @@ class Exercise:
         self.run.check(f"{model} refuses a request without the router's key",
                        refused and all(c == 401 for c in refused.values()), f"/props without a key: {refused}")
         self.run.check(f"{model} /health stays open", health == 200, f"{health}")
-        proxied = await self.c.get(f"{self.base}/instance/{port}/props", params={"model": model})
-        self.run.check(f"{model} answers through /instance/{port}/", proxied.status_code == 200,
-                       f"{proxied.status_code}")
 
     async def drop(self, model: str) -> None:
         say("== client drops mid-stream ==")
@@ -211,23 +208,24 @@ class Exercise:
                     break
         t = time.monotonic()
         gpu_idle, busy = False, None
-        # llama.cpp notices the closed socket on its next write, so give it a moment.
+        # llama.cpp notices the closed socket on its next write, so give it a moment; the
+        # router's stats are up to a second old.
         while time.monotonic() - t < 10:
-            s = await self.status()
-            gpu_idle = all(v == "idle" for v in s["gpu_status"].values())
-            port = self.ports_of(s, model)[0]
-            slots = (await self.c.get(f"{self.base}/instance/{port}/slots", params={"model": model})).json()
-            busy = [sl["id"] for sl in slots if sl.get("is_processing")]
-            if gpu_idle and not busy:
+            st = (await self.c.get(f"{self.base}/status")).json()
+            gpu_idle = all(v == "idle" for v in st["gpu_status"].values())
+            slots = [sl for rep in st["replicas"] or [] if rep["model"] == model
+                     for sl in ((rep["stats"] or {}).get("slots") or {}).get("items", [])]
+            busy = [sl["id"] for sl in slots if sl["busy"]] if slots else None
+            if gpu_idle and slots and not busy:
                 break
             await asyncio.sleep(0.25)
         dt = time.monotonic() - t
         self.run.check("GPU idle after drop", gpu_idle, f"{dt:.2f}s after reading {n} chunks")
-        self.run.check("llama.cpp slot freed after drop", not busy, f"processing slots={busy} after {dt:.2f}s")
+        self.run.check("llama.cpp slot freed after drop", busy == [],
+                       f"processing slots={busy} after {dt:.2f}s (None: /status reported no slots)")
 
     async def unload_under_polling(self, model: str) -> None:
-        say("== unload while /instance UI traffic polls ==")
-        port = self.ports_of(await self.status(), model)[0]
+        say("== unload while /status polls ==")
         stop = asyncio.Event()
         hits = 0
 
@@ -235,7 +233,7 @@ class Exercise:
             nonlocal hits
             while not stop.is_set():
                 try:
-                    await self.c.get(f"{self.base}/instance/{port}/props")
+                    await self.c.get(f"{self.base}/status")
                     hits += 1
                 except httpx.HTTPError:
                     pass
@@ -249,7 +247,7 @@ class Exercise:
         stop.set()
         await asyncio.gather(*pollers)
         s = await self.status()
-        self.run.check("unload completes under UI polling", r.status_code == 200 and dt < 20 and not s["instances"],
+        self.run.check("unload completes under /status polling", r.status_code == 200 and dt < 20 and not s["instances"],
                        f"{r.status_code} in {dt:.1f}s, {hits} polls, instances={s['instances']}")
         await asyncio.sleep(1.0)
         self.run.check("no engine process with nothing loaded", not self.router_children(),

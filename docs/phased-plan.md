@@ -918,6 +918,26 @@ the P2.8-1 stats, then delete `instance_proxy`, its injected shim and
 router (accepted: P2.8-1 carries over what it showed). Exit: no `/instance`
 route; soak passes on the deployed code.
 
+*P2.8-2 status (2026-10-17): built on a side branch off
+`amd-monitoring-param-tags`, the default suite green, not merged, not
+deployed; the soak half of the exit is still open.*
+
+- `instance_proxy`, `_INSTANCE_SHIM`, `INSTANCE_WRITES` and
+  `LLMRouter.replica_auth` (only the proxy used it) are gone; `/instance/...`
+  is the catch-all's `unknown_url` 404 (`test_replica_key.py`), and the
+  direct-to-replica 401 check stays.
+- The GPU harness's `slots_snapshot` / `slot_count` / `SlotMonitor` read
+  `GET /status`'s `replicas[].stats.slots.items` (`busy` per slot), by port.
+  The stats are cached for a second, so the monitor's 0.1 s samples repeat:
+  peak occupancy is unaffected for multi-second generations, and
+  `busy_drop_after` (printed, not asserted) can read up to a second late.
+- `soak-exercise.py`: `drop` reads the slots from `/status`, `unload` polls
+  `/status` instead of `/instance/{port}/props` (a stats read, off the queue
+  and the locks, so still the reader-starvation case), `key` no longer checks
+  the proxy.
+- Not verified: the soak run and the GPU tier on real weights (both take the
+  GPU); only `pytest -m gpu --collect-only` was run.
+
 **P2.8-3 — Router API keys and web UI auth.** Named keys (several, so one client
 can be revoked without rotating the others) in a 0600 file that `router.toml`
 points at, applied on reload; `Authorization: Bearer` or `X-Api-Key`; `/health`
