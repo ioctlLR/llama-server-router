@@ -6,7 +6,7 @@ fake sysfs (FOOTPRINT_SYSFS_ROOT) and one model whose sparse GGUF the
 estimator can read. It pins the wire shapes: GET /router/footprint with
 nothing loaded (the projection, the device and unattributed MiB, the
 unreadable model's projected_error) and with a replica up (the measured
-MiB, the correction), plus the footprint fields on /status and the
+MiB; no correction, since the fake's 0 VRAM is not folded in), plus the footprint fields on /status and the
 llama_router_footprint_* gauges on /metrics.
 """
 
@@ -103,18 +103,17 @@ def test_footprint_served_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert measured["replicas"] == 1 and measured["samples"] >= 1
         assert measured["vram"] == {"last": 0.0, "p95": 0.0, "max": 0.0}
         assert measured["host"]["last"] > 0
-        assert report["models"][MODEL]["correction"]["vram"] == 0.0
-        assert report["models"][MODEL]["correction"]["samples"] >= 1
+        # the fake holds no GPU memory: a 0 VRAM point measures nothing about the
+        # estimate and is not folded in (P3-6 review 2), so there is no correction yet
+        assert report["models"][MODEL]["correction"] is None
 
         status = httpx.get(base + "/status", timeout=10.0).json()
         fp = status["models"][MODEL]["footprint"]
-        assert fp["measured_vram_p95_mib"] == 0.0 and fp["correction"] == 0.0
+        assert fp["measured_vram_p95_mib"] == 0.0 and fp["correction"] is None
         fams = parse_prometheus(httpx.get(base + "/metrics", timeout=10.0).text)
         measured_samples = [s for s in fams["llama_router_footprint_measured_mib"].samples
                             if s[1]["model"] == MODEL]
         assert len(measured_samples) == 9
-        correction = {labels["model"]: value
-                      for _, labels, value in fams["llama_router_footprint_correction"].samples}
-        assert correction[MODEL] == 0.0
+        assert "llama_router_footprint_correction" not in fams, "no correction, so no gauge"
     finally:
         proc.stop()
