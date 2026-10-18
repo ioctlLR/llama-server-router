@@ -90,6 +90,12 @@ def test_footprint_served_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert status["models"][MODEL]["footprint"] == {
             "projected_vram_mib": pytest.approx(expected.total("vram")),
             "measured_vram_p95_mib": None, "correction": None}
+        # /status's top-level footprint: the cards, /router/footprint's shape, with ?stats=0 too
+        # (it reads the sampler's window, never a replica), so /dash need poll nothing new
+        cards = {"unattributed": report["unattributed"], "device": report["device"]}
+        assert status["footprint"] == cards
+        light = httpx.get(base + "/status", params={"stats": "0"}, timeout=10.0).json()
+        assert light["replicas"] is None and light["footprint"] == cards
         fams = parse_prometheus(httpx.get(base + "/metrics", timeout=10.0).text)
         models = {labels["model"] for _, labels, _ in fams["llama_router_footprint_projected_mib"].samples}
         assert models == {MODEL}
