@@ -121,14 +121,15 @@ createApp({
 
     // The row's compact footprint, per replica, from /status's model `footprint` block: projected VRAM, the
     // sampler's p95 and the correction, a null a dash. Measured p95 and the correction outlive the replica
-    // (the 2 h window, the EWMA), so an unloaded row marks them as history.
+    // (the 2 h window, the EWMA), so a row with no replica ready (unloaded, or loading) dims them as history.
     function footprintLine(fp, state) {
       fp = fp || {};
       return {
         projected: fmtMib(fp.projected_vram_mib),
         p95: fmtMib(fp.measured_vram_p95_mib),
         correction: fp.correction == null ? '–' : '×' + Number(fp.correction).toFixed(2),
-        history: state === 'unloaded',
+        // the line is dimmed (no added text: the column is 268 px) while nothing serves and a window is kept
+        history: (state === 'unloaded' || state === 'loading') && fp.measured_vram_p95_mib != null,
       };
     }
 

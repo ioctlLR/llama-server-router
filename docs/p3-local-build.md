@@ -8,7 +8,7 @@ them, and the rules every build session carries.
 - P3.5-1 and P3.5-2, the recorders;
 - P3-0, the fdinfo gate, passed on all three engines;
 - P3-1, P3-2 and P3-3;
-- P3-4, the estimator, merged 2026-10-16;
+- P3-4, the estimator, merged 2026-10-16.
 
 Built, merged 2026-10-18, not deployed:
 - P3-5, the engine-reported terms and log parsers;

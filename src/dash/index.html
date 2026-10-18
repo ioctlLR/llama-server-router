@@ -145,9 +145,9 @@
                 </button>
               </div>
               <div class="model-line model-stats mono" :class="{ dim: m.footprint.history }"
-                :title="'VRAM per replica. Projected sums the known terms only (an unloaded Strata model leaves out its expert cache, compute and MTP until it loads). p95 is the sampler\'s 2 hour window and the correction an EWMA of measured over projected; both outlive an unload' + (m.footprint.history ? ', so they are history here' : '') + '.'">
+                :title="'VRAM per replica. Projected sums the known terms only (an unloaded Strata model leaves out its expert cache, compute and MTP until it loads). p95 is the sampler\'s 2 hour window and the correction an EWMA of measured over projected; both outlive an unload' + (m.footprint.history ? ', so they are history here (the last window)' : '') + '.'">
                 <span class="st"><span class="st-k">vram</span><span class="st-v">{{ m.footprint.projected }}</span><span class="st-k">proj</span></span>
-                <span class="st"><span class="st-v">{{ m.footprint.p95 }}</span><span class="st-k">p95{{ m.footprint.history ? ' (last window)' : '' }}</span></span>
+                <span class="st"><span class="st-v">{{ m.footprint.p95 }}</span><span class="st-k">p95</span></span>
                 <span class="st"><span class="st-v">{{ m.footprint.correction }}</span><span class="st-k">corr</span></span>
               </div>
               <div v-if="m.plainTags.length" class="model-line wrap">
