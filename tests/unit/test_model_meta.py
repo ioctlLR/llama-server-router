@@ -244,7 +244,7 @@ def test_props_come_from_the_files_like_the_row(tmp_path: Path) -> None:
     cache = MetaCache()
     v = props_report(cfg.models["V"], cache.read(cfg.models["V"]), loaded=False)
     assert v["default_generation_settings"] == {"n_ctx": 4096, "params": {"n_predict": 512}}, "c / np, like the row"
-    assert (v["model_alias"], v["model_path"], v["total_slots"]) == ("V", str(weights), 2)
+    assert (v["model_alias"], v["model_path"], v["total_slots"]) == ("V", weights.name, 2), "the name, never the path"
     assert v["modalities"] == {"vision": True, "video": False, "audio": False}
     assert v["chat_template"] == PLAIN and v["is_sleeping"] is True
     assert v["model_ftype"] == "Q5_K - Medium"
@@ -257,4 +257,4 @@ def test_props_come_from_the_files_like_the_row(tmp_path: Path) -> None:
 
     s = props_report(cfg.models["S"], cache.read(cfg.models["S"]), loaded=False)
     assert s["default_generation_settings"]["n_ctx"] == 32768 and s["total_slots"] == 4
-    assert s["modalities"]["vision"] is True and s["model_path"] == str(weights)
+    assert s["modalities"]["vision"] is True and s["model_path"] == weights.name

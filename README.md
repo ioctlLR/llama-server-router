@@ -298,7 +298,7 @@ The router answers llama.cpp's discovery routes itself, from its config and the 
 | Endpoint | Returns |
 | --- | --- |
 | `GET /health`, `GET /v1/health` | `{"status": "ok"}`, 503 while the router is inactive or down |
-| `GET /props?model=<id>` | llama-server's props for that model, loaded or not: `default_generation_settings.n_ctx` (the same per-request window as `/v1/models`), `total_slots` (one replica's `np`, absent when llama-server picks it), `modalities`, `chat_template` (the one the engine renders), `model_path`, `model_ftype`, and `is_sleeping` while no replica holds the model |
+| `GET /props?model=<id>` | llama-server's props for that model, loaded or not: `default_generation_settings.n_ctx` (the same per-request window as `/v1/models`), `total_slots` (one replica's `np`, absent when llama-server picks it), `modalities`, `chat_template` (the one the engine renders), `model_path` (the weights' file name only, never the directory), `model_ftype`, and `is_sleeping` while no replica holds the model |
 | `GET /props` | llama-server's router-mode answer (`role = "router"`, the stub keys its web UI reads) plus `models`, the configured ids |
 
 ### Status and metrics
@@ -363,7 +363,7 @@ A lease keeps a model resident for a client that will come back to it (an agent 
 
 `GET /router` adds, beside its existing fields, `models`: one entry per model that is loaded or leased, with `inflight` (requests on its replicas), `slots` (the preset's `np`, or a Strata JSON's `parallel`, times `instances`; null when the engine picks the count: `np` unset or -1), `queued` (requests waiting for it), `idle_s` (since its last request; null if none) and `leases: [{holder, state, age_s, idle_s}]`; and `lease_queue: [{holder, model, state, position, queued_s, waiting_for}]`.
 
-Scheduler settings live in `router.toml`'s `[router]` table beside `api_port` (default 8000) and `llm_base_port` (required): `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), `api_keys_file` (path, unset = no auth; see API keys), `EVICTION_COOLDOWN` (seconds, default 0 = off: how long a model reloaded after an eviction cannot be evicted again while requests are queued for it; declared now, read by budget eviction later), plus the health-check/load/unload timings shown in `examples/router.toml`.
+Scheduler settings live in `router.toml`'s `[router]` table beside `api_port` (default 8000) and `llm_base_port` (required): `MAX_MODELS_PER_GPU` (default 1), `EVICTION_POLICY` (`lru`/`fifo`), `QUEUE_HEAD_GRACE` (seconds, default 0), `QUEUE_FORCE_LOAD_TIMEOUT` (seconds, default 300), `NUM_GPUS` (optional override), `STRICT_OPENAI_MODELS` (bool, default false), `api_keys_file` (path, unset = no auth; see API keys), `EVICTION_COOLDOWN` (seconds, default 0 = off: how long a model swapped out and back in is protected while it has queued or running requests; declared now, read from P2.9 on), plus the health-check/load/unload timings shown in `examples/router.toml`.
 
 ## Design docs
 

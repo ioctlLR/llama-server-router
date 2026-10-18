@@ -72,7 +72,7 @@ class RouterSettings(_Strict):
     GRACEFUL_KILL_TIMEOUT: NonNegativeFloat = 5.0 # seconds to wait after SIGTERM before SIGKILL
     MAX_MODELS_PER_GPU: PositiveInt = 1 # resident-model cap PER GPU (not global)
     EVICTION_POLICY: Literal["lru", "fifo"] = "lru" # "lru" (last request) or "fifo" (load time)
-    EVICTION_COOLDOWN: NonNegativeFloat = 0.0 # seconds a model reloaded after an eviction is not evicted again while requests queue for it (0 disables); read from P4 on
+    EVICTION_COOLDOWN: NonNegativeFloat = 0.0 # seconds a model swapped out and back in is protected while it has demand (0 disables); read from P2.9 on
     QUEUE_FORCE_LOAD_TIMEOUT: NonNegativeFloat = 300.0 # seconds a queued request may starve before its model is force-loaded
     QUEUE_HEAD_GRACE: NonNegativeFloat = 0.0 # seconds a blocked head tolerates cache hits jumping it (0 = arrival order is absolute)
     NUM_GPUS: PositiveInt | None = None # override for GPU detection

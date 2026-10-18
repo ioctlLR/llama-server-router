@@ -15,6 +15,7 @@ OpenRouter's /v1/models shape where the convention exists.
 
 from __future__ import annotations
 
+import os
 from decimal import Decimal
 from typing import Any
 
@@ -319,7 +320,8 @@ def props_report(cfg: ModelCfg, files: FileMeta | None, loaded: bool) -> dict[st
     props: dict[str, Any] = {
         "default_generation_settings": {"n_ctx": row.get("context_length") or 0, "params": params},
         "model_alias": cfg.id,
-        "model_path": (cfg.strata.native if cfg.strata is not None else cfg.facts.model) or "",
+        # The file's name only: where the weights live is the box's business, not any client's (P2.8-3)
+        "model_path": os.path.basename((cfg.strata.native if cfg.strata is not None else cfg.facts.model) or ""),
         "modalities": {"vision": "image" in inputs, "video": False, "audio": "audio" in inputs},
         "chat_template": (files.template_text if files is not None else None) or "",
         "is_sleeping": not loaded,

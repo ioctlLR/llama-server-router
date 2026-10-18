@@ -74,9 +74,13 @@ use `sudo -u llama-router --preserve-env=ROCR_VISIBLE_DEVICES ...`.
   model work happening only in dedicated sessions while the router is
   stopped. It does not rest on the paths being secret, because they aren't:
   - `/srv/ai` is world-listable;
-  - `GET /props?model=X` returns `model_path` to any client key;
   - `/proc/<pid>/cmdline` shows the Strata engine's pack and GGUF paths to
-    everyone.
+    everyone;
+  - a failed load's 502 carries the worker's own error line, which may name
+    a path.
+
+  (`GET /props?model=X` returned the full weights path; it now returns only
+  the file name.)
 
   If that changes, `sudo chown -R root:root /srv/ai` closes it (downloads
   then need sudo).
@@ -291,7 +295,6 @@ unattended deploy authority of 2026-10-10 ends with this deploy.
 ## Still open (decide when you get there)
 
 - external-subagents and fleetd need their key support written first.
-- The eviction cooldown's details (`phased-plan.md`, P4).
 
 Decided 2026-10-18: the proxy-injected key stays (no cookie login), and
 `/srv/ai` stays yours (above).

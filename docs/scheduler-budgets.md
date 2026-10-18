@@ -250,11 +250,12 @@ tiebreaker, not the denominator.
 **Thrash is the failure mode to design for.** Two large models used in
 alternation will oscillate under a byte budget — evict, reload, evict.
 `QUEUE_HEAD_GRACE` orders requests; nothing orders swaps. Add an eviction
-cooldown. Ruled 2026-10-18 (Andrew, open to discussion): a model that was
-evicted and is loaded again cannot be evicted again for `EVICTION_COOLDOWN`
-seconds from that reload, as long as requests are queued for it. The
-evict-then-reload is the thrash signal, so a first load gets no cooldown, and
-a reloaded model nobody waits on stays evictable (`phased-plan.md`, P4).
+cooldown, decided 2026-10-18 (`phased-plan.md`, P2.9, which has the full
+rule). A model swapped out and loaded again within the window is protected
+for `EVICTION_COOLDOWN` seconds from when it is ready, while it has queued or
+in-flight requests. It is the last eviction candidate, and the cooldown wins
+over arrival order. An explicit unload, an admin `force` and
+`QUEUE_FORCE_LOAD_TIMEOUT` override it. It ships before the byte budget.
 
 ## Every decision is a typed plan
 
@@ -600,7 +601,7 @@ So "query instead of predicting" is only partly true:
   shortfall named.
 - **Live resize:** not available on this box (`--vram-elastic` is NVIDIA-only), so
   P5 uses spawn-time reservations; the resident-vs-elastic question is moot here.
-- **Eviction cooldown:** a `[router]` knob, `EVICTION_COOLDOWN` seconds, 0 disables; a model reloaded after an eviction is not evicted again within it while requests are queued for it.
+- **Eviction cooldown:** a `[router]` knob, `EVICTION_COOLDOWN` seconds, 0 disables; the rule is `phased-plan.md`'s P2.9.
 - **Log parsers:** Strata and llama.cpp each get their own, pinned by fixture
   lines — Strata shares ggml's quant layouts, not llama.cpp's log formats.
 - `--tensor-split` is out of scope for v1. Keep whole-model-on-one-GPU and

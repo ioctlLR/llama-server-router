@@ -39,7 +39,8 @@ P2.8). The dashboard's live model rows (rolling decode/prefill rates from the
 history's new `prompt_ms`/`predicted_ms`, `8bf735b`) were fast-forwarded into
 `/opt` 2026-10-18; the router was left stopped. **Next: P2.8-3** (router API
 keys, decided 2026-10-18: before autonomous non-Anthropic agents use the
-router much), **then P3-5**. The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
+router much), **then P3-5 and P2.9** (the eviction cooldown, decided
+2026-10-18, before P4). The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
 P4, P5) were re-checked against the code on 2026-10-18 and their sections
 rewritten where the recent work moved their assumptions; each says what
 changed.
@@ -1111,11 +1112,64 @@ setup and the commands are in `docs/keys-proxy-cheatsheet.md`.*
     loads, and model work outside the router happens only in dedicated
     sessions while it is stopped. Caveat: the files are out of sight, not
     hidden. `/srv/ai` is world-listable with directories named like the model
-    ids; `GET /props?model=X` returns `model_path` to any client key; and
-    `/proc/<pid>/cmdline` is world-readable, which for the Strata engine
-    lists its pack and GGUF paths;
+    ids, and `/proc/<pid>/cmdline` is world-readable, which for the Strata
+    engine lists its pack and GGUF paths. (`GET /props?model=X` returned the
+    full weights path to any client key; it now returns the file name only.
+    A failed load's 502 still carries the worker's own error line, which may
+    name a path.);
   - the operator's user is in the `lxd` group, root-equivalent should LXD ever be
     installed.
+
+## P2.9 — Eviction cooldown (decided 2026-10-18, before P4)
+
+Two users alternating between two models that can't share a GPU swap on
+every request: evict, reload, evict. `QUEUE_HEAD_GRACE` orders requests, but
+nothing orders swaps. This rule works under today's count cap, so it ships
+before P4, and P4's byte planner inherits it.
+
+**The rule (Andrew, 2026-10-18).** A model the router evicted *to make room
+for another model's load* (a swap), and that is loaded again within
+`EVICTION_COOLDOWN` seconds of that eviction, is **protected** for
+`EVICTION_COOLDOWN` seconds from the moment that reload is ready, for as long
+as it has demand: requests queued for it, or reading or generating on its
+replicas.
+
+| Point | Decided |
+|---|---|
+| What starts it | Only a swap: an eviction the planner made for another model's load. Not `/models/unload`, a config reload, or a crash |
+| The window | A reload counts only within `EVICTION_COOLDOWN` seconds of its eviction, so a model evicted long ago gets no protection when it comes back |
+| Demand | Requests queued for the model, and requests in flight on it (prefill or generation) |
+| Strength | **Soft:** protected models are the last eviction candidates (after unprotected ones, before leased models, which are never candidates). Some models can share a GPU, so with `MAX_MODELS_PER_GPU` ≥ 2 the planner evicts an unprotected resident first. **To confirm:** when the protected model is the only resident that frees the room (always the case at `MAX_MODELS_PER_GPU = 1`, the two-large-models case), soft alone protects nothing. The intended reading is that the load then waits until the protection ends, with the overrides below as the way past it |
+| Arrival order | The cooldown wins over arrival order (`QUEUE_HEAD_GRACE = 0`): the protected model's queue drains as a batch while the other model's requests wait |
+| Overrides | An explicit `/models/unload`, the dashboard's button included; an admin's `force` on `/models/load`; `QUEUE_FORCE_LOAD_TIMEOUT` as the last resort |
+| Leases | A lease with `load` for a model whose load the protection blocks is **queued**, with the cooldown named as what it waits for. It is not refused: the protection isn't a lease |
+| Clock | Starts when the reload is ready, and does not extend with new requests. A fixed window bounds how long the other model waits |
+| Visibility | `/status`'s model row carries `cooldown_until` (absent when not protected) and why; a request or a lease held back by it says so in `waiting_for`, and the log has a line per protection started, ended and overridden |
+| Default | 0 (off) until the thrash test picks one |
+
+**Scope**
+- The state lives in `SchedulerState`, like `evicting` and `loading`:
+  per model, the time of its last swap eviction and the end of its
+  protection. All of it is on the injected clock (`FakeClock` in the tests).
+- `_plan_evictions` orders candidates `(pinned, protected, queued, age)`. A
+  plan that can fit the load only by evicting a protected model defers the
+  load while the protection lasts, as with a GPU that is busy now, unless an
+  override applies. The `QUEUE_FORCE_LOAD_TIMEOUT` path stays the last resort.
+- `lease_conflicts` is unchanged: protection is not a conflict. The lease
+  queue's grant of a `load` waits on the protection like a request does.
+- Read through `self.settings`, so a reload that changes `EVICTION_COOLDOWN`
+  applies at once; a lowered value shortens protections already running.
+
+**Exit criteria**
+- Stateful (Hypothesis): a protected model with demand is never evicted by a
+  swap, unless an override happened in the same step; a protection never
+  outlives its window; and the existing invariants hold.
+- Contract: `/status` shows `cooldown_until`; a queued lease's `waiting_for`
+  names the cooldown; an explicit unload overrides it.
+- On the box, the thrash test: two large models, two users alternating, at
+  `MAX_MODELS_PER_GPU = 1`, no leases. With the cooldown on, there are fewer
+  swaps and the total time is lower than with it off, and the run picks the
+  default.
 
 ## P3 — Footprint, advisory only
 
@@ -1467,18 +1521,9 @@ table shows so far (successful loads):
 - Reuse value (recency-decayed frequency) ranks victims; reload cost (P3.5's
   table) breaks ties and sets escalation order; escalation into hot models is
   an explicit tier with a stated reason.
-- Eviction cooldown against thrash. **Ruled 2026-10-18 (Andrew, open to
-  discussion):** a model that was evicted and is loaded again is protected
-  from eviction for `EVICTION_COOLDOWN` seconds from that reload, as long as
-  requests are queued for it. The thrash signal is the evict-then-reload, so
-  a first load gets no cooldown, and a reloaded model nobody is waiting on can
-  still go. `EVICTION_COOLDOWN` is typed in `[router]` and unread until P4.
-  Left for P4 to settle:
-  - a protected model is a hard input like a pinned one, so a load that
-    needs its room waits for the cooldown or the queue to drain, and
-    `QUEUE_FORCE_LOAD_TIMEOUT` stays the last resort;
-  - whether a lease conflict reports it (it is not a lease);
-  - the default, from the thrash test.
+- Eviction cooldown against thrash: **P2.9** (decided 2026-10-18), built
+  before P4 on the count cap. P4's byte planner keeps its candidate order
+  (pinned, protected, queued, age) and its overrides.
 - The plan is a typed value with a per-eviction reason. `LoadPlan` (target
   GPUs, affected GPUs, evictions, spawns) is the value to extend with bytes and
   reasons. It is surfaced where clients look now: `/status` (the dashboard
@@ -1678,6 +1723,7 @@ being empty.
 | P2.8-1 router chat UI, dashboard, `/status`, `/metrics` | deployed | low (new read paths, UI) | one UI for both engines; the fleet's `/status` | P2.8-2 |
 | P2.8-2 `/instance` retired | deployed | low | no pass-through to a replica left | P2.8-3 |
 | P2.8-3 router API keys, two scopes, UI behind a proxy | **next** | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
+| P2.9 eviction cooldown | decided, not started | mid (a new deferral in the planner) | two alternating users stop thrashing | — (P4 inherits it) |
 | P3 footprint, advisory | P3-0 to P3-4 deployed; P3-5 to P3-8 open | low | earns the confidence P4 needs | P4 |
 | P3.5 reload cost | recorders deployed; gaps and the cost table open | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | not started | high | the actual feature | P5 |
@@ -1769,10 +1815,9 @@ Decided (2026-10-08; references updated 2026-10-18):
   the `/v1/vram` path is built only behind the `vram.elastic` capability check
   and is untested here.
 - **Eviction cooldown is a knob:** `EVICTION_COOLDOWN` (seconds) in
-  `[router]`, typed and unread, 0 disables. Default chosen in P4 from the
-  thrash test. Its meaning, ruled 2026-10-18: a model reloaded after an
-  eviction cannot be evicted again within the window while requests are
-  queued for it (P4 Scope).
+  `[router]`, typed and unread until P2.9, 0 disables. Its meaning and
+  overrides are P2.9's rule (decided 2026-10-18); the default comes from the
+  thrash test.
 - **VRAM ledger:** device-wide free gates admission; per-process-tree DRM fdinfo
   measures footprints; engine allocator figures are read only for what only the
   engine knows. Rationale in `scheduler-budgets.md` (Ledger).
@@ -1799,7 +1844,7 @@ Answered since (2026-10-17/18):
 Still open:
 
 - Reuse value per model or per model-per-GPU (P4).
-- Cooldown default for `EVICTION_COOLDOWN` (P4, from the thrash test); its meaning is ruled (P4 Scope).
+- Cooldown default for `EVICTION_COOLDOWN` (P2.9, from the thrash test), and whether a protected model that is the only way to free the room defers the load (P2.9, to confirm).
 - n-gram table page-cache protection (`mlock` / `vmtouch`) — deferred.
 - `pagecache._strata_model_files` misses a split `--native` GGUF's later shards
   (P3.5 Scope).
