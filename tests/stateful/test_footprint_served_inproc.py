@@ -129,7 +129,8 @@ def test_reload_forgets_only_the_affected_models(h: Inproc) -> None:
     assert report["models"]["B"]["correction"] == b_correction
     # nothing derived from the config outlives the reload: the projection is the new config's (q8_0 K cache)
     assert report["models"]["A"]["projected"] == json.loads(json.dumps(estimate("A", h.router.config).to_dict()))
-    assert report["models"]["A"]["projected"] != report["models"]["B"]["projected"]
+    # A's q8_0 K cache is smaller than B's f16 one, same weights: the totals, not the rows (they name their model)
+    assert report["models"]["A"]["projected"]["totals"]["vram"] < report["models"]["B"]["projected"]["totals"]["vram"]
 
     tomlw.edit(h.models_dir / "B.toml", lambda d: d.__setitem__("openai", {"context_length": 4096}))
     h.run(h.router.reload())
