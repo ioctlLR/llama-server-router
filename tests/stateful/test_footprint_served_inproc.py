@@ -300,3 +300,41 @@ def test_a_ready_replica_holding_no_vram_does_not_fold_a_zero(h: Inproc) -> None
     assert s.report()["models"]["A"]["vram_bytes"]["last"] == 0
     after = h.run(h.router.footprint_report())["models"]["A"]["correction"]
     assert after == before, f"a 0 VRAM sample was folded in as a ratio of 0: {before} -> {after}"
+
+
+# ---------------------------------------------------------------------------
+# P3-6 review 3: one test per defect (docs/reviews/p3-6-review-3.md)
+# ---------------------------------------------------------------------------
+
+
+def test_metrics_footprint_compares_a_two_replica_model_like_with_like(h: Inproc) -> None:
+    """Review 3, finding 1: round 2 made /status's measured VRAM per replica, but
+    /metrics still exports the replicas' sum as llama_router_footprint_measured_mib
+    beside one replica's llama_router_footprint_projected_mib, with no replica
+    count to divide by, so a panel of measured / projected reads twice the
+    correction gauge for a two-replica model. The gauges must compare like with
+    like, as /status now does: measured / projected is the correction."""
+    from core.fakeproc import FakeWorld as ProcWorld
+    from footprint.sampler import FootprintSampler
+
+    write_inproc_model(h.work_dir, "A", {**h.models["A"], "instances": 2})
+    h.run(h.router.reload())
+    pw = ProcWorld(h.work_dir / "proc", h.work_dir / "sys")
+    pw.spawn("A", 9001, 500, vram=40 * MiB)
+    pw.spawn("A", 9003, 700, vram=40 * MiB)
+    s = FootprintSampler(proc_root=pw.proc_root, sysfs_root=pw.sysfs_root, on_sample=h.router.footprint_sample)
+    h.router.footprint_sampler = s
+    s.sample(pw.snapshot())
+    fams = parse_prometheus(h.run(h.router.metrics_text()))
+
+    def gauge(name: str, **labels: str) -> float:
+        found = [v for _, l, v in fams[name].samples if all(l.get(k) == want for k, want in labels.items())]
+        assert len(found) == 1, (name, labels, found)
+        return found[0]
+
+    projected = gauge("llama_router_footprint_projected_mib", model="A", tier="vram")
+    measured = gauge("llama_router_footprint_measured_mib", model="A", tier="vram", stat="last")
+    correction = gauge("llama_router_footprint_correction", model="A")
+    assert correction == pytest.approx(40.0 / projected)
+    assert measured / projected == pytest.approx(correction), (
+        f"/metrics exports measured {measured} MiB (both replicas) beside projected {projected:.2f} MiB (one replica)")
