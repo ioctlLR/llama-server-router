@@ -949,6 +949,12 @@ deployed; the soak half of the exit is still open.*
   1.87 against bars of 1.35 / 1.35 / 1.55: the two-slot stages clear their bar
   by 0.01 on this model (gemma-4-26B-A4B measured 1.61), a model property and
   not the scheduler, but close enough that they may flake.
+- Merged into `amd-monitoring-param-tags` (`20eec36`) and **deployed to
+  `/opt` 2026-10-17** together with P2.8-1 and the route table / replica key
+  commits (backup `~/backups/llama-server-router-opt-2026-10-17.tar.gz`), no
+  new dependencies, the configs unchanged. Started under `run.sh | tee`:
+  `/health`, `/status`, `/metrics`, `/chat` and `/dash` answer, `/instance/...`
+  is a 404. The soak on the deployed code (the exit's second half) is not run.
 
 **P2.8-3 — Router API keys and web UI auth.** Named keys (several, so one client
 can be revoked without rotating the others) in a 0600 file that `router.toml`
