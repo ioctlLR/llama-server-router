@@ -158,3 +158,88 @@ def test_status_rows_and_metrics_carry_the_footprint(h: Inproc) -> None:
     tiers = {labels["tier"] for _, labels, _ in fams["llama_router_footprint_projected_mib"].samples
              if labels["model"] == "A"}
     assert tiers == {"vram", "host", "mapped"}
+
+
+# ---------------------------------------------------------------------------
+# P3-6 review 1: one test per defect (docs/reviews/p3-6-review-1.md)
+# ---------------------------------------------------------------------------
+
+
+def test_correction_of_a_two_replica_model_is_per_replica(h: Inproc) -> None:
+    """Review 1, finding 1: the sampler's point sums every ready replica's tree,
+    while estimate() projects one replica, so a model with instances = 2 whose
+    replicas each measure exactly X reads a correction of 2X / projection. Two
+    identical replicas must give the same ratio as one."""
+    from core.fakeproc import FakeWorld as ProcWorld
+    from footprint.sampler import FootprintSampler
+
+    write_inproc_model(h.work_dir, "A", {**h.models["A"], "instances": 2})
+    h.run(h.router.reload())
+    assert h.router.config.models["A"].instances == 2
+    pw = ProcWorld(h.work_dir / "proc", h.work_dir / "sys")
+    pw.spawn("A", 9001, 500, vram=40 * MiB)
+    pw.spawn("A", 9003, 700, vram=40 * MiB)
+    s = FootprintSampler(proc_root=pw.proc_root, sysfs_root=pw.sysfs_root, on_sample=h.router.footprint_sample)
+    h.router.footprint_sampler = s
+    s.sample(pw.snapshot())
+    proj = estimate("A", h.router.config).total("vram")
+    row = h.run(h.router.footprint_report())["models"]["A"]
+    assert row["measured"]["replicas"] == 2
+    assert row["correction"]["vram"] == pytest.approx(40.0 / proj), (
+        "each replica measures 40 MiB against a one-replica projection; the correction compares the "
+        f"two replicas' sum with one replica's projection ({row['correction']['vram']:.4f} vs {40.0 / proj:.4f})")
+
+
+def test_strata_engine_reported_experts_join_the_projection(h: Inproc) -> None:
+    """Review 1, finding 2: P3-5 leaves the Strata expert cache's VRAM term
+    (mib None, source "engine (P3-5)") to "P3-6's join". The report serves
+    engine_reported beside the projection but never joins it, so the
+    projection, its VRAM total, /status's projected_vram_mib and the
+    correction's denominator all leave out a cache the engine reports (512 MiB
+    from the fake) and the measured VRAM includes."""
+    native = dense_gguf(h.work_dir / "s-native.gguf")
+    (h.work_dir / "strata" / "S.json").write_text(json.dumps(
+        {"model_name": "S", "args": ["--native", str(native), "--expert-cache", "64"]}))
+    h.run(h.router.reload())
+    h.send("S")
+    row = h.run(h.router.footprint_report())["models"]["S"]
+    assert row["projected_error"] is None, row["projected_error"]
+    assert row["engine_reported"] and row["engine_reported"][0]["expert_cache_mib"] == 512
+    experts = [t for t in row["projected"]["terms"] if t["name"] == "experts" and t["tier"] == "vram"]
+    assert len(experts) == 1
+    assert experts[0]["mib"] == 512, (
+        f"the engine reports a 512 MiB expert cache; the projection's experts/vram term is {experts[0]['mib']!r}")
+    unjoined = estimate("S", h.router.config).total("vram")
+    assert row["projected"]["totals"]["vram"] == pytest.approx(unjoined + 512)
+
+
+def test_a_reload_starts_the_correction_at_the_swap(h: Inproc) -> None:
+    """Review 1, finding 3: LLMRouter.reload() forgets the affected models only
+    after Scheduler.reload() returns, which is after every affected resident
+    model has been loaded again. A sample of a model's new replica taken while
+    the reload is still loading another model is folded into the old config's
+    EWMA (mixing the two shapes), and then dropped with it. The new config's
+    samples must start the correction from the swap and survive the reload."""
+    h.send("A")
+    h.send("B")
+    h.router.footprint_sample("A", {"t": 1.0, "vram_bytes": 40 * MiB, "anon_bytes": 0, "mapped_bytes": 0})
+    assert h.run(h.router.footprint_report())["models"]["A"]["correction"]["samples"] == 1
+
+    for mid in ("A", "B"):
+        write_inproc_model(h.work_dir, mid, {**h.models[mid], "args": {"model": str(h.weights), "ctk": "q8_0"}})
+    h.world.hold_load("B")
+    task = h.loop.create_task(h.router.reload())
+    h.run(h.world.loads_parked("B"))  # A is back on the new config; B's reload is still loading
+    try:
+        assert h.router.model_ports("A"), "A is loaded again before B"
+        proj = estimate("A", h.router.config).total("vram")  # the new config's (q8_0 K cache)
+        h.router.footprint_sample("A", {"t": 2.0, "vram_bytes": 80 * MiB, "anon_bytes": 0, "mapped_bytes": 0})
+        during = h.run(h.router.footprint_report())["models"]["A"]["correction"]
+    finally:
+        h.world.release_load("B")
+        result = h.run(task)
+    assert not result.rolled_back
+    after = h.run(h.router.footprint_report())["models"]["A"]["correction"]
+    expected = {"vram": pytest.approx(80.0 / proj), "samples": 1}
+    assert during == expected, f"mid-reload, the new replica's sample was folded into the old EWMA: {during}"
+    assert after == expected, f"the new config's sample did not survive the reload: {after}"
