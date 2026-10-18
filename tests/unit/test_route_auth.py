@@ -130,11 +130,33 @@ def http_scope(method: str, path: str) -> dict:
     ("POST", "/router/reload", auth.ADMIN),
     ("POST", "/models/load", auth.ADMIN),
     ("POST", "/models/unload", auth.ADMIN),
-    ("GET", "/router/stop", auth.ADMIN),
-    ("GET", "/router/reset_history", auth.ADMIN),
+    ("POST", "/router/stop", auth.ADMIN),
+    ("POST", "/router/reset_history", auth.ADMIN),
+    # they were GETs before P2.8-3; a GET now falls to the catch-all's 404
+    ("GET", "/router/stop", auth.CLIENT),
     # a known path with a method it does not take falls to the catch-all, as Starlette routes it
     ("GET", "/models/load", auth.CLIENT),
     ("POST", "/no/such/path", auth.CLIENT),
 ])
 def test_a_request_is_classified_as_routed(method: str, path: str, need: str) -> None:
     assert api.route_auth(http_scope(method, path)) == need
+
+
+@pytest.mark.parametrize("headers, refused", [
+    ([], False),                                                       # curl, httpx, an SDK
+    ([(b"sec-fetch-site", b"same-origin")], False),                    # the router's own pages
+    ([(b"sec-fetch-site", b"none")], False),                           # typed or bookmarked
+    ([(b"sec-fetch-site", b"cross-site")], True),
+    ([(b"sec-fetch-site", b"same-site")], True),                       # another host on the same site
+    ([(b"origin", b"https://router.lan"), (b"host", b"router.lan")], False),
+    ([(b"origin", b"https://router.lan"), (b"host", b"router.lan:443")], False),
+    ([(b"origin", b"http://127.0.0.1:11434"), (b"host", b"127.0.0.1:11434")], False),
+    ([(b"origin", b"https://evil.example"), (b"host", b"router.lan")], True),
+    ([(b"origin", b"http://127.0.0.1:8080"), (b"host", b"127.0.0.1:11434")], True),
+    ([(b"origin", b"null"), (b"host", b"router.lan")], True),
+    ([(b"origin", b"https://router.lan")], True),                      # no Host to compare with
+    # Sec-Fetch-Site decides when both are sent
+    ([(b"sec-fetch-site", b"same-origin"), (b"origin", b"https://x"), (b"host", b"y")], False),
+])
+def test_a_cross_site_browser_request_is_recognized(headers: list[tuple[bytes, bytes]], refused: bool) -> None:
+    assert (auth.cross_site(headers) is not None) == refused

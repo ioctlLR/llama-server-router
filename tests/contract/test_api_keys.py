@@ -1,7 +1,9 @@
 """
 P2.8-3: the router's API keys, over the real router and the fake llama-server
 
-With a keys file, every route but health and the UI's static files wants a key
+A browser's cross-site request to a route that is not open is a 403 with or
+without a keys file, an admin key included, so a page elsewhere cannot drive
+the router through a logged-in proxy or on localhost. With a keys file, every route but health and the UI's static files wants a key
 (401 without one, or with an unknown one), the admin routes want an admin key
 (403 for a client key), and either header carries it. The key's name lands in
 the history row, the load row and the lease. A reload re-reads the file: a
@@ -96,7 +98,7 @@ def test_a_client_key_reads_and_serves_by_either_header(keyed: Any) -> None:
 def test_a_client_key_is_refused_the_admin_routes(keyed: Any) -> None:
     proc, _ = keyed
     for method, path, body in (("POST", "/router/reload", None), ("POST", "/models/load", {"model": M1}),
-                               ("POST", "/models/unload", {"model": M0}), ("GET", "/router/reset_history", None)):
+                               ("POST", "/models/unload", {"model": M0}), ("POST", "/router/reset_history", None)):
         resp = httpx.request(method, f"{proc.base_url}{path}", json=body, headers=bearer(CLIENT_KEY), timeout=10.0)
         assert resp.status_code == 403, path
         assert resp.json()["error"]["code"] == "insufficient_scope"
@@ -144,3 +146,32 @@ def test_a_reload_revokes_and_adds_keys(keyed: Any) -> None:
     finally:
         write_keys(keys, original)
         httpx.post(f"{proc.base_url}/router/reload", headers=admin, timeout=30.0)
+
+
+CROSS_SITE = {"Sec-Fetch-Site": "cross-site"}
+
+
+def test_a_cross_site_request_is_refused_whatever_its_key(keyed: Any) -> None:
+    proc, _ = keyed
+    for headers in ({**bearer(ADMIN_KEY), **CROSS_SITE},
+                    {**bearer(ADMIN_KEY), "Origin": "https://evil.example"}):
+        resp = httpx.post(f"{proc.base_url}/router/reload", headers=headers, timeout=10.0)
+        assert resp.status_code == 403 and resp.json()["error"]["code"] == "cross_site_request"
+    same = {**bearer(CLIENT_KEY), "Sec-Fetch-Site": "same-origin"}
+    assert httpx.get(f"{proc.base_url}/status", headers=same, timeout=10.0).status_code == 200
+    # the static pages stay open to a cross-site navigation (a link to the dashboard)
+    assert httpx.get(f"{proc.base_url}/dash", headers=CROSS_SITE, timeout=10.0).status_code == 200
+
+
+def test_a_cross_site_request_is_refused_without_a_keys_file(fake_router: Any) -> None:
+    """A router on localhost with no keys answers any page the browser visits, unless it refuses cross-site"""
+    for method, path in (("POST", "/router/stop"), ("POST", "/router/reload"), ("POST", "/v1/chat/completions")):
+        resp = httpx.request(method, f"{fake_router.base_url}{path}", headers=CROSS_SITE, timeout=10.0)
+        assert resp.status_code == 403, path
+    assert httpx.get(f"{fake_router.base_url}/status", timeout=10.0).status_code == 200
+
+
+def test_the_side_effect_routes_are_post_only(keyed: Any) -> None:
+    proc, _ = keyed
+    for path in ("/router/stop", "/router/start", "/router/restart", "/router/reset_history"):
+        assert httpx.get(f"{proc.base_url}{path}", headers=bearer(ADMIN_KEY), timeout=10.0).status_code == 404, path

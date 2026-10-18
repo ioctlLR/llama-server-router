@@ -253,7 +253,7 @@ async def router_status():
         "lease_queue": snapshot["lease_queue"],
     }
 
-@app.get("/router/start")
+@app.post("/router/start")
 async def router_start():
     """Starts the router if it is inactive or errored."""
     r = get_router()
@@ -262,7 +262,7 @@ async def router_start():
     await r.start()
     return {"success": True, "status": r.status.value}
 
-@app.get("/router/stop")
+@app.post("/router/stop")
 async def router_stop():
     """Stops the router unless it is already inactive or errored."""
     r = get_router()
@@ -271,7 +271,7 @@ async def router_stop():
     await r.stop()
     return {"success": True, "status": r.status.value}
 
-@app.get("/router/restart")
+@app.post("/router/restart")
 async def router_restart():
     """Restarts the router by stopping and starting again."""
     r = get_router()
@@ -534,7 +534,7 @@ async def router_history(
     limit = max(0, min(limit, 100000))
     return await r.get_history(model, limit, since, until)
 
-@app.get("/router/reset_history")
+@app.post("/router/reset_history")
 async def router_reset_history():
     """Clears all request history."""
     r = get_router()

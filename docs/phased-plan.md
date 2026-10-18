@@ -1063,9 +1063,35 @@ reviewed, not merged, not deployed.*
   - a known path with the wrong method is classified as the catch-all that
     answers it, as Starlette routes it;
   - unloads record no key (they write no row).
-- Not done here: the proxy on the box, provisioning keys to external-subagents,
-  pi, fleetd and Prometheus, and the soak with a key. These are the deploy
-  steps.
+- Review (`/code-review high`, 2026-10-18), and the fixes:
+  - **CSRF:** the proxy adds an admin key to whatever a logged-in browser
+    sends, so a page elsewhere could stop or reload the router with an
+    `<img>` or a form (and on localhost with no keys, it already could).
+    `auth.cross_site` now refuses a browser's cross-site request to any route
+    that is not open, keys or no keys. The four side-effecting GETs (`/router/start`,
+    `/stop`, `/restart`, `/reset_history`) are POST.
+  - **A same-user agent could rewrite the keys file or `router.toml`** and
+    SIGHUP a reload. Decided: the router runs as its own user, which owns the
+    checkout and configs; the agents run as another (README, API keys).
+  - **WebSocket scopes are not checked:** documented in `auth.py` and
+    CLAUDE.md, since the router serves none.
+  - The rest (route matching repeated per request, `HistorySink` typed loosely,
+    `router-key.py`'s path resolution and non-atomic `remove`, the
+    Configuration section's sample) accepted as they are.
+- Weighed after the review: the SameSite=Strict cookie design, a login page
+  in the router instead of a key injected by the proxy. That design would give
+  identity per person (whose key logged in) and keep admin keys out of the
+  proxy config, and SameSite=Strict blocks CSRF by itself. But the LAN still
+  needs the proxy for HTTPS, so the cookie design adds a login page, a session
+  secret and session expiry to the router on top of it. The cross-site check
+  closes CSRF for both designs. Kept: the key injected by the proxy, pending
+  Andrew's call.
+- Not done here (the deploy steps):
+  - the router's own user (`llama-router`), owning `/opt`'s checkout and
+    configs;
+  - the proxy on the box (TCP 443);
+  - keys for external-subagents, pi, fleetd and Prometheus;
+  - the soak with a key, run as that user.
 
 ## P3 — Footprint, advisory only
 

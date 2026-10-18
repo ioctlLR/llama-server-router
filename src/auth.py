@@ -13,6 +13,18 @@ The check is a pure-ASGI middleware, so a streamed reply and the disconnect
 watcher pass through untouched. It hands the key's name on in the request's
 state (`request.state.api_key_name`), which history rows, load rows and leases
 record.
+
+It also refuses a browser's cross-site request to any route that is not open,
+with or without a keys file (cross_site). The proxy adds an admin key to
+whatever a logged-in browser sends, and a router on localhost with no keys
+answers any page the browser visits, so without this a page elsewhere could
+stop the router or reload it. The router serves no CORS headers, so no
+legitimate browser client calls it cross-origin; non-browser clients send
+neither Sec-Fetch-Site nor Origin and are unaffected.
+
+Only HTTP is checked: the router serves no WebSocket route. Adding one means
+adding the "websocket" scope here first (refuse the handshake the same way),
+or it is reachable without a key.
 """
 
 from __future__ import annotations
@@ -42,6 +54,41 @@ def presented_key(headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes]
         elif name == b"x-api-key" and value.strip():
             api_key = value.decode("latin-1").strip()
     return api_key
+
+
+def _authority(host: str, scheme: str) -> str:
+    """host[:port] lowercased, the scheme's default port dropped, so an Origin and a Host compare as one."""
+    host = host.strip().lower()
+    default = {"http": ":80", "https": ":443"}.get(scheme)
+    return host[:-len(default)] if default and host.endswith(default) else host
+
+
+def cross_site(headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes], ...]) -> str | None:
+    """
+    Why a request is a browser's cross-site one, or None
+
+    Sec-Fetch-Site (every current browser sends it) other than same-origin or
+    none (typed, bookmarked) is cross-site; without it, an Origin whose host
+    and port differ from the request's Host, or an opaque "null" Origin, is.
+    """
+    fetch_site = origin = host = None
+    for name, value in headers:
+        if name == b"sec-fetch-site":
+            fetch_site = value.decode("latin-1").strip().lower()
+        elif name == b"origin":
+            origin = value.decode("latin-1").strip()
+        elif name == b"host":
+            host = value.decode("latin-1")
+    if fetch_site is not None:
+        return None if fetch_site in ("same-origin", "none") else f"Sec-Fetch-Site: {fetch_site}"
+    if origin is None:
+        return None
+    o_scheme, sep, o_host = origin.partition("://")
+    if origin == "null" or not sep:
+        return f"Origin: {origin}"
+    if host is None or _authority(o_host, o_scheme.lower()) != _authority(host, o_scheme.lower()):
+        return f"Origin: {origin}, Host: {host}"
+    return None
 
 
 def _error_body(message: str, code: str) -> bytes:
@@ -74,15 +121,21 @@ class ApiKeyAuth:
         self.classify = classify
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        # HTTP only: no WebSocket route exists. Before adding one, check "websocket" scopes here too.
         if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        keys = self.keys()
-        if keys is None:
             await self.app(scope, receive, send)
             return
         need = self.classify(scope)
         if need == OPEN:
+            await self.app(scope, receive, send)
+            return
+        why = cross_site(scope.get("headers", ()))
+        if why is not None:
+            await _deny(send, 403, f"Cross-site browser requests are refused ({why}); call the router from "
+                                   f"its own pages or from a client that is not a browser.", "cross_site_request")
+            return
+        keys = self.keys()
+        if keys is None:
             await self.app(scope, receive, send)
             return
         presented = presented_key(scope.get("headers", ()))
