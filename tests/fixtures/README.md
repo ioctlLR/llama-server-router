@@ -61,10 +61,41 @@ order, at the versions the router runs.
 - `strata-metrics.json`: Strata 0.1.41 (`/opt/strata`, fb58e0db),
   `Service.metrics()` in `serve/server.py`: `live` while generating with one
   queued, two `requests` rows as the DONE handler appends them (newest
-  first), `conversation_cache_view`, `totals`, an `engine` of the INFO keys
-  the Monitor tab reads.
+  first), `conversation_cache_view`, `totals`. Its `engine` block is a live
+  capture (P3-5, 2026-10-18; see below).
 - `strata-metrics.prom`: Strata's own `serve/prometheus.py` `render()` run
   over `strata-metrics.json`, with `Latencies` observed from its two rows
   (`?format=prometheus`, the text the router relabels).
 - `strata-slots.json`: `GET /slots` for an engine without `--batch` (one
   entry, `n_prompt_tokens` = the running prompt).
+
+# P3-5 captures (2026-10-18)
+
+Taken by Claude from `/opt` at `8bf735b`, Flash-Next loaded by one chat
+request on the otherwise idle router.
+
+- `engine_stats/strata-metrics.json`'s `engine` block: verbatim from `GET
+  /status` (`replicas[0].stats.extras.engine`, which is Strata 0.1.41's
+  `/metrics` `engine` with only scalars kept; the raw block is all scalars
+  but for a `vram` dict a VRAM rebalance adds). The serializer-built block it
+  replaced had only the Monitor tab's keys: no `context`, `vram_free_mib`,
+  `arena_mib`, `expert_*_primary` or the rest of the INFO line. Strata types
+  an INFO value as an int when it is all digits, so `pcie_frac` and
+  `spec_min_p` are strings. The rest of the file is still serializer-built.
+- `strata_log/swift-iq3_s.log`: lines 1160-1304 of
+  `/opt/strata/strata-swift-iq3_s.log` (engine 0.1.41): the tail of one run,
+  then two starts. The first (`--max-context 262144 --kv-resident 32768`)
+  sized 10220 / 13346 slots, the last 10117 / 13215 with 510 MiB free after
+  loading.
+- `strata_log/low.log`, `reserve-adapted.log`, `starting.log`: **written by
+  hand**, no such start being in the deployed log. Each line is a format
+  string from the deployed engine (`strings /opt/strata/engine/strata`, the
+  same text as `src/program/generate.cpp` at 0.1.45) with numbers filled in
+  the way the engine computes them: the LOW line's reserve is
+  `--vram-reserve-mib + 512 - free`, and the WARNING line follows the
+  "reserve leaves too few slots" line of the `reserve_adapted` path.
+  `starting.log` ends in a start that has not reached its sizing lines yet.
+- `fit/abort.router-tail.txt`: lines 98-101 of `/opt/llama-server-router/router.log`,
+  a llama.cpp worker's stderr as the router echoes it (`[pid] ` prefixed),
+  with the `failed to fit params ... n_gpu_layers already set by user to 99,
+  abort` line every `ngl = 99` worker logs (`common/fit.cpp` at `27c7a769d`).

@@ -1,0 +1,4 @@
+[46237] 
+[46237] 0.00.017.276 I srv    load_model: loading model '/srv/ai/models/unsloth/Qwen3-Coder-Next-GGUF/Qwen3-Coder-Next-UD-IQ4_XS.gguf'
+[46237] 0.00.230.234 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 99, abort
+[46237] 0.00.291.921 W load: control-looking token: 128247 '</s>' was not control-type; this is probably a bug in the model. its type will be overridden

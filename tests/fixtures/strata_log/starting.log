@@ -1,0 +1,7 @@
+[strata] 2026-10-18 09:30:00 engine started: /opt/strata/engine/strata --serve --pack /srv/ai/strata-data/packs/swift-iq3_s --expert-cache auto --prefill auto --max-context 50000 --kv int8 --vram-reserve-mib 620
+strata generate: expert cache auto: 25.91 GiB free, 620 MiB reserved (+218 MiB for the draft head) -> 10117 slots
+strata generate: expert cache 13215 slots, 25.09 GiB of VRAM; policy is
+strata serve: 510 MiB of VRAM free with everything loaded
+[strata] 2026-10-18 09:31:15 engine started: /opt/strata/engine/strata --serve --pack /srv/ai/strata-data/packs/swift-iq3_s --expert-cache auto --prefill auto --max-context 50000 --kv int8 --vram-reserve-mib 620
+strata generate: PCIe probe: 28.8 GB/s host->device (best of 28.7 28.8 28.7 28.7) -> pcie_frac 0.55 (default 0.55)
+strata generate: GPU 0: AMD Radeon AI PRO R9700 (gfx1201)
