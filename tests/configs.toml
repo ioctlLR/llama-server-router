@@ -51,16 +51,16 @@ per_slot_ctx = 24576
 
 [Models.model_0]
 id = "TestModel0"
-dir = "/srv/ai/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF"
-weights = "gemma-4-26B-A4B-it-QAT-Q4_0.gguf"
+dir = "/srv/ai/models/unsloth/gpt-oss-20b-GGUF"
+weights = "gpt-oss-20b-UD-Q6_K_XL.gguf"
 gpus = [0]
 b = 4096
 ub = 512
 
 [Models.model_1]
 id = "TestModel1"
-dir = "/srv/ai/models/lmstudio-community/Qwen3.6-35B-A3B-GGUF"
-weights = "Qwen3.6-35B-A3B-Q4_K_M.gguf"
+dir = "/srv/ai/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF"
+weights = "Qwen3.6-35B-A3B-UD-Q4_K_S.gguf"
 gpus = [0]
 b = 4096
 ub = 512
@@ -79,7 +79,10 @@ expanded_sequence = [0, 1, 0, 1, 0]
 # min_speedup compares the batch's wall clock against running the same users one at a time,
 # so a scheduler that takes turns scores 1.0 no matter how fast the model is. One stream of
 # this model already saturates a 3090's bandwidth, so the measured ceiling is 1.50 at two
-# slots and 1.72 at four, and the bars sit under those.
+# slots and 1.72 at four, and the bars sit under those. The speedup is model dependent
+# (on the R9700, gemma-4-26B-A4B measured 1.61 at two slots, gpt-oss-20b 1.36), so a
+# speedup failure is a regression only once the previous branch passes with the same
+# model and parameters. The overlap and slot checks are the router's and model independent.
 [Concurrency]
 max_tokens = 2700
 min_tokens = 2000

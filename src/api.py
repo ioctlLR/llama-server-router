@@ -1,6 +1,5 @@
 import asyncio
 import json
-import re
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
@@ -10,7 +9,7 @@ from fastapi.responses import JSONResponse, StreamingResponse, Response, HTMLRes
 from fastapi.staticfiles import StaticFiles
 from config import ConfigError, RestartRequired
 from router import LLMRouter, Envelope, HistoryRow, ReloadResult
-from scheduler import CLIENT_AUTH_HEADERS, ModelLeased, RouterStopping, UnknownModel
+from scheduler import ModelLeased, RouterStopping, UnknownModel
 import leases
 from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
@@ -528,7 +527,7 @@ async def chat_page():
     The router's own chat (P2.8-1, borrowed from Strata's web app): any
     configured model, streamed through POST /v1/chat/completions, so it goes
     through the queue and the leases like any client and works the same on
-    both engines. It makes no /instance request.
+    both engines.
 
     Raises:
         HTTPException: 404 if the chat HTML is missing
@@ -557,139 +556,6 @@ async def status(stats: bool = True):
 async def metrics():
     """Prometheus text: the router's llama_router_* metrics, then its ready replicas' own, labelled with model and port."""
     return Response(content=await get_router().metrics_text(), media_type=PROMETHEUS_CONTENT_TYPE)
-
-# Rewrites the proxied llama.cpp UI's absolute API paths to /instance/{port}/* so they
-# stay pinned to this replica. __PORT__ is substituted per request.
-_INSTANCE_SHIM = """<script>
-(function () {
-  var P = '/instance/__PORT__';
-  function rw(u) {
-    if (typeof u !== 'string') return u;
-    var s = u;
-    if (s.indexOf(location.origin) === 0) s = s.slice(location.origin.length);
-    if (s.charAt(0) !== '/') return u;              // relative or cross-origin, leave
-    if (s === P || s.indexOf(P + '/') === 0) return u;  // already prefixed
-    return P + s;
-  }
-  if (window.fetch) {
-    var of = window.fetch;
-    window.fetch = function (input, init) {
-      try {
-        if (typeof input === 'string') input = rw(input);
-        else if (input && input.url) { var n = rw(input.url); if (n !== input.url) input = new Request(n, input); }
-      } catch (e) {}
-      return of.call(this, input, init);
-    };
-  }
-  if (window.EventSource) {
-    var OE = window.EventSource;
-    window.EventSource = function (u, c) { return new OE(rw(u), c); };
-    window.EventSource.prototype = OE.prototype;
-  }
-  if (window.XMLHttpRequest) {
-    var oo = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function (m, u) {
-      try { u = rw(u); } catch (e) {}
-      return oo.call(this, m, u, arguments[3], arguments[4], arguments[5]);
-    };
-  }
-})();
-</script>"""
-
-# What /instance/{port}/ forwards besides GET and HEAD: the chat of the embedded UIs (llama.cpp's
-# and Strata's dashboard: a completion, its stop control, llama.cpp's resumable-stream lookup and
-# drop). The rest would change a replica behind the scheduler (llama.cpp's own /models/load and
-# /models/unload, slot save/restore/erase, POST /props, /lora-adapters, /tools; Strata's /config,
-# /settings, /load, /unload), and the proxy carries the router's key.
-INSTANCE_WRITES = frozenset({
-    ("POST", "/v1/chat/completions"),
-    ("POST", "/v1/chat/completions/control"),
-    ("POST", "/v1/streams/lookup"),
-    ("DELETE", "/v1/stream"),
-})
-
-@app.api_route("/instance/{port}/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"])
-async def instance_proxy(port: int, path: str, request: Request):
-    """
-    Same-origin pass-through proxy to a single llama-server replica
-
-    Forwards the request straight to http://127.0.0.1:{port}/{path} WITHOUT
-    touching router.add_request / the RWLock, so the embedded chat UI's polling
-    and streaming never take reader slots that would starve unload. Keeping it on
-    the router's own port (rather than the raw instance port) is what lets it work
-    over Tailscale and behind a reverse proxy. The instance's index HTML is
-    buffered so the API-path shim can be injected; everything else streams through
-    (SSE included, so tok/s tick live).
-
-    Args:
-        port (int)          : The replica port; must be a live instance
-        path (str)          : The remaining path to forward to that replica
-        request (Request)   : The incoming request to forward
-
-    Only reads and the embedded UIs' chat pass (INSTANCE_WRITES): the
-    proxy holds the router's key, so anything else would change the replica
-    behind the scheduler.
-
-    Raises:
-        HTTPException: 404 if no live instance owns that port, 403 for a write
-            INSTANCE_WRITES does not list, 502 if the instance is unreachable
-    """
-    r = get_router()
-    if port not in r.ports():
-        raise HTTPException(status_code=404, detail=f"No live instance on port {port}")
-    target = "/" + path.rstrip("/")
-    if request.method not in ("GET", "HEAD") and (request.method, target) not in INSTANCE_WRITES:
-        raise HTTPException(status_code=403, detail=f"{request.method} {target} would change instance {port} "
-                                                    f"behind the router; /instance/ forwards reads and chat only")
-
-    url = f"http://127.0.0.1:{port}/{path}"
-    if request.url.query:
-        url += f"?{request.url.query}"
-    fwd_headers = {k: v for k, v in request.headers.items()
-                   if k.lower() not in ("host", "content-length", *CLIENT_AUTH_HEADERS)}
-    fwd_headers.update(r.replica_auth()) # added here, so the embedded UI never asks for a key
-    body = await request.body()
-
-    client = httpx.AsyncClient(timeout=None)
-    try:
-        upstream = client.build_request(request.method, url, content=body, headers=fwd_headers)
-        resp = await client.send(upstream, stream=True)
-    except Exception as exc:
-        await client.aclose()
-        raise HTTPException(status_code=502, detail=f"Instance {port} unreachable: {exc}")
-
-    content_type = cast(str, resp.headers.get("content-type", ""))
-
-    # HTML index: buffer, decompress (httpx decodes .aread()), inject the shim.
-    if "text/html" in content_type:
-        raw = await resp.aread()
-        status = resp.status_code
-        await resp.aclose()
-        await client.aclose()
-        text = raw.decode("utf-8", "replace")
-        shim = _INSTANCE_SHIM.replace("__PORT__", str(port))
-        # Inject right after the opening <head> so it runs before the app bundle.
-        new_text, n = re.subn(r"(<head[^>]*>)", r"\1" + shim, text, count=1, flags=re.IGNORECASE)
-        text = new_text if n else shim + text
-        return HTMLResponse(text, status_code=status)
-
-    # Everything else streams through raw (content-encoding preserved).
-    safe_headers = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-length", "transfer-encoding", "connection", "keep-alive")}
-
-    async def stream_upstream():
-        try:
-            async for chunk in resp.aiter_raw():
-                yield chunk
-        finally:
-            await resp.aclose()
-            await client.aclose()
-
-    return StreamingResponse(
-        stream_upstream(),
-        status_code=resp.status_code,
-        media_type=content_type or None,
-        headers=safe_headers,
-    )
 
 @app.get("/router/models")
 async def router_models():

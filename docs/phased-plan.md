@@ -918,6 +918,38 @@ the P2.8-1 stats, then delete `instance_proxy`, its injected shim and
 router (accepted: P2.8-1 carries over what it showed). Exit: no `/instance`
 route; soak passes on the deployed code.
 
+*P2.8-2 status (2026-10-17): built on a side branch off
+`amd-monitoring-param-tags`, the default suite green, not merged, not
+deployed; the soak half of the exit is still open.*
+
+- `instance_proxy`, `_INSTANCE_SHIM`, `INSTANCE_WRITES` and
+  `LLMRouter.replica_auth` (only the proxy used it) are gone; `/instance/...`
+  is the catch-all's `unknown_url` 404 (`test_replica_key.py`), and the
+  direct-to-replica 401 check stays.
+- The GPU harness's `slots_snapshot` / `slot_count` / `SlotMonitor` read
+  `GET /status`'s `replicas[].stats.slots.items` (`busy` per slot), by port.
+  The stats are cached for a second, so the monitor's 0.1 s samples repeat:
+  peak occupancy is unaffected for multi-second generations, and
+  `busy_drop_after` (printed, not asserted) can read up to a second late.
+- `soak-exercise.py`: `drop` reads the slots from `/status`, `unload` polls
+  `/status` instead of `/instance/{port}/props` (a stats read, off the queue
+  and the locks, so still the reader-starvation case), `key` no longer checks
+  the proxy.
+- Soak on this build (worktree code, `/opt`'s configs, its own history DB),
+  2026-10-17: `soak-exercise.py --card card0 --llama Qwen3.8-27B --strata
+  Qwen3.8-Flash-Next --log ... --stop` passed 31/31. The drop step saw the
+  slot freed 1.03 s after the disconnect (through `/status`); the unload took
+  0.3 s under 236 `/status` polls. Not yet on the deployed code (the exit's
+  wording).
+- GPU tier on the R9700, 2026-10-17: 6/6 in 8 min 56 s with `SlotMonitor`
+  reading `/status` (peak busy 2 of 2, 2 of 2, 4 of 4; the dropped client's
+  slot seen free 1.3 s after the drop). The 2026-10-08 weights are gone, so
+  `tests/configs.toml` now names gpt-oss-20b UD-Q6_K_XL (model 0: cancel and
+  concurrency) and Qwen3.6-35B-A3B UD-Q4_K_S (model 1). Speedups 1.36 / 1.36 /
+  1.87 against bars of 1.35 / 1.35 / 1.55: the two-slot stages clear their bar
+  by 0.01 on this model (gemma-4-26B-A4B measured 1.61), a model property and
+  not the scheduler, but close enough that they may flake.
+
 **P2.8-3 — Router API keys and web UI auth.** Named keys (several, so one client
 can be revoked without rotating the others) in a 0600 file that `router.toml`
 points at, applied on reload; `Authorization: Bearer` or `X-Api-Key`; `/health`

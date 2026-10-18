@@ -510,50 +510,53 @@ async def replica_port(base_url: str, model: str) -> int | None:
 
 def _busy(slot: dict[str, Any]) -> bool:
     """
-    Decides whether one slot from llama.cpp's /slots is generating
+    Decides whether one slot from GET /status is generating
 
     Args:
-        slot: One entry of the /slots array.
+        slot: One entry of a replica's stats.slots.items.
 
     Returns:
         True while the slot holds a task.
     """
-    if "is_processing" in slot:
-        return bool(slot["is_processing"])
-    return int(slot.get("state", 0)) != 0
+    return bool(slot.get("busy"))
 
 
 async def slots_snapshot(
-    client: httpx.AsyncClient, base_url: str, port: int, model: str
+    client: httpx.AsyncClient, base_url: str, port: int | None, model: str
 ) -> list[dict[str, Any]] | None:
     """
-    Reads one replica's slot array, which is keyed by model on this llama.cpp build
+    Reads one replica's slots from the router's GET /status
 
-    The spawned process is llama.cpp's own router, so /slots without a model name
-    is a 400 and the reply describes the child that actually holds the weights.
-    It goes through the router's /instance/{port}/ proxy: a replica refuses a
-    request without the router's key, which only the router holds.
+    A replica refuses a request without the router's key, which only the
+    router holds, so the slots come from the stats the router reads itself
+    (replicas[].stats.slots.items: id, n_ctx, busy, phase, ...). The replica
+    is the one on port, or the first of model's when port is None. The router
+    caches a replica's stats for a second, so a faster poll sees repeats.
 
     Args:
         client: The client used for the probe.
         base_url: The router's API root.
-        port: The replica's port.
+        port: The replica's port, or None for any replica of model.
         model: The model id whose slots to read.
 
     Returns:
-        The slot entries, or None when the endpoint does not answer.
+        The slot entries, or None when the replica is not ready or reports none.
     """
     try:
-        resp = await client.get(f"{base_url}/instance/{port}/slots", params={"model": model})
+        resp = await client.get(f"{base_url}/status")
     except httpx.HTTPError:
         return None
     if resp.status_code != 200:
         return None
     try:
-        slots = resp.json()
+        replicas = resp.json().get("replicas") or []
     except json.JSONDecodeError:
         return None
-    return slots if isinstance(slots, list) and slots else None
+    replica = next((r for r in replicas if r.get("model") == model
+                    and (port is None or r.get("port") == port)), None)
+    slots = ((replica or {}).get("stats") or {}).get("slots") or {}
+    items = slots.get("items")
+    return items if isinstance(items, list) and items else None
 
 
 async def slot_count(base_url: str, port: int, model: str) -> int | None:
@@ -579,6 +582,7 @@ class SlotMonitor:
 
     A router that serializes leaves one slot busy while the rest sit idle, so
     this separates a stalled queue from a replica that only has one slot.
+    It reads GET /status (slots_snapshot), whose stats are at most a second old.
     """
 
     def __init__(self, base_url: str, port: int | None, model: str, interval: float = 0.1) -> None:
