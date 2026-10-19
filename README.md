@@ -277,11 +277,7 @@ The proxy can take TCP 443 on the router's own machine: Caddy's packaged service
 
 Step by step, with the commands for this box: `docs/keys-proxy-cheatsheet.md`.
 
-**Run the router as its own user.** A key protects nothing from an agent that can change what the router reads: an agent running as the router's user can add its own hash to the keys file, or drop `api_keys_file` from `router.toml`, then send SIGHUP. Give the router a system user (e.g. `llama-router`, in the `render` and `video` groups for the GPU device nodes) that owns the checkout (code, venv, `configs/` with `router.toml`, the model files and the keys file, the history DB) and whatever the Strata JSON's `log` names, and that the agents do not run as. The agents' user may read the weights but writes none of it. A different user also stops the agents signalling the router or its replicas.
-- Start: `sudo -u llama-router sh -c './run.sh 2>&1 | tee -i -a router.log'` in a terminal (sudo relays Ctrl-C and the terminal's hangup).
-- Deploy: `sudo -u llama-router git -C /opt/llama-server-router pull --ff-only ...`, and install dependencies into its venv the same way.
-- Reload: `POST /router/reload` with an admin key, or SIGHUP sent as that user when it runs without a terminal.
-- `scripts/soak-exercise.py` kills replica leaders and reads their `/proc`, so it runs as that user too: `sudo -u llama-router env ROUTER_API_KEY=<admin key> scripts/soak-exercise.py ...`.
+**Keep the agents away from the router's files.** A key protects nothing from an agent that can change what the router reads: one that can write the router's checkout can add its own hash to the keys file, or drop `api_keys_file` from `router.toml`, then reload; one that runs as the router's user can also read the replicas' environment (the replica key) and signal them. On this box the router runs as the operator's user (the operator's user), which owns the checkout, the engines and the weights, and the agents are what is fenced off: external-subagents' sandbox children see none of `/opt`, `/srv` and its own config, and fleetd gets an account of its own. (A dedicated router user was tried and reverted: every deploy and edit needed `sudo`, and the kernel hides page-cache residency from a process that can't write the file, so the loads table recorded every load as fully cached.) Anything that runs unsandboxed as the router's user is trusted with it.
 - An agent can read any key kept where its user can read it (external-subagents' config, for example), so give those clients `client` keys and keep admin keys out of the agents' user's reach.
 
 ### Engine endpoints
@@ -378,6 +374,6 @@ Scheduler settings live in `router.toml`'s `[router]` table beside `api_port` (d
 | `docs/ollama-compat.md` | Ollama discovery endpoints (phase 1) and the native chat translation (phase 2) | phase 1 implemented |
 | `docs/scheduler-budgets.md` | replacing the `MAX_MODELS_PER_GPU` count cap with VRAM/RAM budgets: memory tiers, how each engine claims VRAM, load ordering, reload cost, eviction policy | design agreed |
 | `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0 to P2.8-3 and P3-0 to P3-8 done; P3.5's cost table next |
-| `docs/keys-proxy-cheatsheet.md` | setting up and using API keys, the reverse proxy and the router's own user; deploys from P2.8-3 on | active |
+| `docs/keys-proxy-cheatsheet.md` | setting up and using API keys and the reverse proxy, who the router runs as, deploys | active |
 | `specs/openai-models.yaml` | the vendored OpenAI models API schema; `src/openai_spec.py` mirrors it and `tests/unit/test_openai_spec.py` fails on drift | active |
 

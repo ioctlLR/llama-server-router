@@ -1078,6 +1078,14 @@ merged tree; not deployed.** The setup and the commands are in
   - **A same-user agent could rewrite the keys file or `router.toml`** and
     SIGHUP a reload. Decided: the router runs as its own user, which owns the
     checkout and configs; the agents run as another (README, API keys).
+    *Reverted 2026-10-18 (Andrew), after one night:* every deploy, config
+    edit, start, soak and llama.cpp rebuild needed `sudo`, and the kernel
+    hides page-cache residency from a process that can't write the file
+    (`mincore` reports every page resident, `cachestat` refuses), so P3.5's
+    rows read 100% cached. The router runs as the operator's user again; the agents are
+    fenced off instead: external-subagents hides `/opt/*`, `/srv/*`, its own
+    config and other sensitive paths from its sandbox children, and fleetd
+    gets its own account. The API keys stay.
   - **WebSocket scopes are not checked:** documented in `auth.py` and
     CLAUDE.md, since the router serves none.
   - The rest (route matching repeated per request, `HistorySink` typed loosely,
@@ -1092,23 +1100,22 @@ merged tree; not deployed.** The setup and the commands are in
   closes CSRF for both designs. **Decided 2026-10-18 (Andrew): keep the key
   injected by the proxy.**
 - Not done here (the deploy steps, in the cheatsheet's order):
-  - the router's own user (`llama-router`), owning `/opt`'s checkout,
-    configs and `/opt/strata`, with `/opt/llama` root-owned;
+  - ~~the router's own user (`llama-router`), owning `/opt`'s checkout,
+    configs and `/opt/strata`, with `/opt/llama` root-owned~~ (deployed,
+    then reverted the same night; above);
   - Caddy (not installed yet) on TCP 443, its local CA trusted on the LAN's
     devices, and `router.lan` resolving;
   - key support in external-subagents (its router client, and its proxy
     injecting the key for pi's agents) and fleetd. Turning auth on before
     that breaks them;
-  - the soak with a key, run as that user.
-- Not verified anywhere yet: the Caddy example, the dedicated-user start
-  (sudo relaying Ctrl-C and the tab's hangup), browser-based clients such as
-  extensions being refused as cross-site.
+  - the soak with a key.
+- Not verified anywhere yet: browser-based clients such as extensions being
+  refused as cross-site. (The Caddy setup has run since 2026-10-18.)
 - Consequences to keep in mind:
-  - deploys hand the branch over as a git bundle, since `llama-router` can't
-    read `~the operator`, and pull code from a checkout agents can commit to, so
-    each deploy is reviewed by a person;
-  - a Claude session can no longer deploy, edit `/opt`'s configs, or start
-    the router without the sudo password;
+  - ~~deploys hand the branch over as a git bundle; a Claude session can't
+    deploy, edit `/opt`'s configs or start the router without the sudo
+    password~~ (gone with the revert). Deploys still pull code from a
+    checkout agents can commit to, so each deploy is reviewed by a person;
   - `/srv/ai` (weights, Strata packs) stays as it is, readable by the
     router's user and fully the operator's (decided 2026-10-18, Andrew). The
     reasoning: agents can't read the router's configs to learn which files it
@@ -1801,7 +1808,7 @@ being empty.
 | P2.7 model leases | deployed | mid (new scheduling constraint, clock seam) | external-subagents and fleetd can hold a model | P4 (planner input) |
 | P2.8-1 router chat UI, dashboard, `/status`, `/metrics` | deployed | low (new read paths, UI) | one UI for both engines; the fleet's `/status` | P2.8-2 |
 | P2.8-2 `/instance` retired | deployed | low | no pass-through to a replica left | P2.8-3 |
-| P2.8-3 router API keys, two scopes, UI behind a proxy | deployed (as user `llama-router`) | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
+| P2.8-3 router API keys, two scopes, UI behind a proxy | deployed (the router's own user reverted; it runs as the operator's user) | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
 | P2.9 eviction cooldown | decided, not started | mid (a new deferral in the planner) | two alternating users stop thrashing | — (P4 inherits it) |
 | P3 footprint, advisory | P3-0 to P3-8 deployed, P3-7's hardware run done; exit checks on live traffic open | low | earns the confidence P4 needs | P4 |
 | P3.5 reload cost | **next**: recorders deployed; four gaps fixed (`p35-cost-gaps`); collection and the cost table open | low | the number eviction actually optimizes | P4 |

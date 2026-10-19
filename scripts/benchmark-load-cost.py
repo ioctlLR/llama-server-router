@@ -35,8 +35,9 @@ skipped), without loading anything.
 RUNNING the cycles takes the GPU for the duration and swaps out whatever
 else shares a model's GPUs; a model a lease pins elsewhere answers 409 and
 its cycles are reported failed. It needs an admin key (ROUTER_API_KEY) and
-read access to the model files and the config, so on the box it runs as the
-router's own user (docs/keys-proxy-cheatsheet.md).
+read access to the model files and the config. Its own residency check is
+truthful only for files it owns or could write (the kernel's rule for
+mincore), so run it as the user that owns the weights.
 
 Usage:
     scripts/benchmark-load-cost.py [--instance-url URL] [--config PATH] [--cycles N]

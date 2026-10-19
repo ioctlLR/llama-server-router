@@ -1,13 +1,13 @@
-# Cheatsheet: API keys, the reverse proxy, the router's own user (P2.8-3)
+# Cheatsheet: API keys and the reverse proxy (P2.8-3)
 
 What changed with P2.8-3, how to set it up on this box, and the commands for
 everyday use. The reasons are in the README ("API keys") and `phased-plan.md`
-(P2.8-3). This file was written 2026-10-18, before the first deploy, so the
-setup below has **not been run yet**. Correct it as you go.
+(P2.8-3). Written 2026-10-18 and deployed the same day. The router ran as
+its own user (`llama-router`) for a few hours and went back to the operator's user the
+same night: see "Who the router runs as".
 
 The box: my-host, `192.0.2.10` on `eth0`; the router on `127.0.0.1:11434`.
-The commands assume a router user named `llama-router` and a LAN name
-`router.lan`; substitute your own.
+The commands assume a LAN name `router.lan`; substitute your own.
 
 ## What is different
 
@@ -20,7 +20,7 @@ The commands assume a router user named `llama-router` and a LAN name
 | `GET /router/start`, `/stop`, `/restart`, `/reset_history` | **POST** only. A GET is the catch-all's 404 |
 | The UI reached the router directly | Over the LAN, the UI goes through a reverse proxy (HTTPS on 443) that logs you in and adds an admin key |
 | History rows and leases did not say who sent them | `key_name` on history rows and on load rows (explicit and lease-triggered loads); `key` on leases, beside the client's `holder` |
-| The router ran as the operator's user | It runs as its own user, so agents running as the operator's user can't rewrite its keys or config, signal it, or read its replicas' environment (which holds the replica key) |
+| Agents could read and edit the router's files | The router still runs as the operator's user; the agents are kept away from it instead: ESA's sandbox children see none of `/opt`, `/srv` and the other sensitive paths, and fleetd will get its own account |
 | Scripts sent no key | `soak-exercise.py` takes `--api-key`, and it, the GPU harness and the benchmarks read `ROUTER_API_KEY` |
 
 **With no keys file, nothing changes except** the cross-site refusal and the
@@ -33,93 +33,89 @@ Auth goes on last. Every client must hold its key before the router starts
 asking for one.
 
 1. Merge and deploy the code as usual. Auth stays off.
-2. Create the router's user and hand it the files.
-3. Create the keys. The file isn't referenced yet, so auth is still off.
-4. Give each client its key: external-subagents, pi, fleetd, Prometheus,
+2. Create the keys. The file isn't referenced yet, so auth is still off.
+3. Give each client its key: external-subagents, pi, fleetd, Prometheus,
    your shell.
-5. Set up the proxy.
-6. Set `api_keys_file` and reload.
-7. Soak, with an admin key, as the router's user.
+4. Set up the proxy.
+5. Set `api_keys_file` and reload.
+6. Soak, with an admin key.
 
-## 1–2. The router's own user
+## Who the router runs as
 
-```bash
-sudo useradd --system --home-dir /opt/llama-server-router --shell /usr/sbin/nologin \
-     --groups render,video llama-router
-sudo chown -R llama-router:llama-router /opt/llama-server-router
-# What the router executes or reads as config must not be writable by the operator (the agents).
-# The llama.cpp builds only need reading; Strata may write beside its JSON (its log, caches), so it gets the user.
-sudo chown -R root:root /opt/llama
-sudo chown -R llama-router:llama-router /opt/strata
-```
+The router, its checkout, `/opt/llama`, `/opt/strata` and `/srv/ai` all
+belong to the operator's user. A dedicated `llama-router` user was tried on 2026-10-18
+and reverted the same night:
+- every deploy, config edit, start, soak and llama.cpp rebuild needed `sudo`,
+  and upstream llama.cpp moves fast;
+- the kernel hides page-cache residency (`mincore`, `cachestat`) from a
+  process that can't write the file, so a router that doesn't own the weights
+  records every load as 100% cached (P3.5's residency column).
 
-Check before the first start:
+The boundary sits around the agents instead:
+- ESA hides `/opt/*`, `/srv/*`, its own config and other sensitive paths from
+  its sandbox children, so a local-model agent can't read or edit the
+  router's config, keys file or weights, or learn which files it loads;
+- fleetd will run in its own account, with a `client` key;
+- until then, anything that runs unsandboxed as the operator's user is trusted with the
+  router. Same-uid processes can read the router's environment and its
+  replicas' (`/proc/<pid>/environ` holds the replica key), signal them, and
+  edit `configs/`. That covers your shell and Claude Code sessions, never a
+  bare pi.
 
-```bash
-sudo -u llama-router env | grep ROCR_VISIBLE_DEVICES
-sudo -u llama-router test -r /srv/ai/models && echo weights readable
-sudo -u llama-router test -w /opt/strata/strata-swift-iq3_s.log && echo strata log writable
-```
-
-`run.sh` refuses to start without `ROCR_VISIBLE_DEVICES`. sudo reads
-`/etc/environment` through PAM on Ubuntu, so it should be set; if it isn't,
-use `sudo -u llama-router --preserve-env=ROCR_VISIBLE_DEVICES ...`.
-
-**Still writable by the operator, on purpose:**
-- `/srv/ai/models` and `/srv/ai/strata-data` stay yours, readable by the
-  router (decided 2026-10-18). An agent *could* swap a weights file or a
-  Strata pack (its `chat_template.jinja` included; the router renders
-  templates in jinja2's sandbox, so it changes what a model says, not what
-  the router runs). The decision rests on agents not going there, and on
-  model work happening only in dedicated sessions while the router is
-  stopped. It does not rest on the paths being secret, because they aren't:
-  - `/srv/ai` is world-listable;
-  - `/proc/<pid>/cmdline` shows the Strata engine's pack and GGUF paths to
-    everyone;
-  - a failed load's 502 carries the worker's own error line, which may name
-    a path.
-
-  (`GET /props?model=X` returned the full weights path; it now returns only
-  the file name.)
-
-  If that changes, `sudo chown -R root:root /srv/ai` closes it (downloads
-  then need sudo).
-- The dev checkout `~/src/vendor/llama-server-router`, which deploys pull
-  from. Review what you deploy (below).
-
-The configs still go unreadable to the operator. They name every path and the
-engine binaries:
+Keep `configs/` and the Strata JSON private anyway (they name every path and
+the engine binaries), and the keys file must be mode 0600 or the router
+refuses it:
 
 ```bash
-sudo chmod -R go-rwx /opt/llama-server-router/configs
-sudo chmod 600 /opt/strata/strata-swift-iq3_s.json
+chmod -R go-rwx /opt/llama-server-router/configs
+chmod 600 /opt/strata/strata-swift-iq3_s.json
 ```
 
-Groups to know about: the operator's user is in `lxd`. LXD isn't installed, but if it
-ever is, that membership is root-equivalent and undoes all of this. `sudo`
-asks for a password (checked 2026-10-18), so agents can't use it.
+the operator's user is in the `lxd` group. LXD isn't installed, but if it ever is, that
+membership is root-equivalent.
+
+### Reverting the router's own user (2026-10-18)
+
+```bash
+# 1. stop the router: Ctrl-C in its terminal tab
+# 2. hand everything back
+sudo chown -R the operator:the operator /opt/llama-server-router /opt/llama /opt/strata
+sudo chgrp the operator /srv/ai
+# 3. anything else the router's user made or was given (HF cache dirs, group grants)
+sudo find / /srv/ai -xdev \( -user llama-router -o -group llama-router \) -print 2>/dev/null
+# 4. drop the temporary benchmark key
+cd /opt/llama-server-router && .venv/bin/python scripts/router-key.py remove bench --file configs/api-keys.toml && rm -f configs/bench.key
+# 5. the account itself, once step 3 lists nothing you still need
+sudo userdel llama-router; sudo groupdel llama-router 2>/dev/null
+```
+
+Then undo the `HF_HOME`/`LLAMA_CACHE` workaround in `configs/router.toml`'s
+engine `env` if it points at directories made for `llama-router` (or leave
+it, if those directories now belong to you), and start the router as
+yourself (below).
 
 ## 3. Keys
 
-Run the script as the router's user, from the `/opt` checkout, so the file is
-created there with the right owner and mode 0600:
+Run the script from the `/opt` checkout, so the file is created there with
+mode 0600:
 
 ```bash
 cd /opt/llama-server-router
-sudo -u llama-router .venv/bin/python scripts/router-key.py add proxy-ui --scope admin --file configs/api-keys.toml
-sudo -u llama-router .venv/bin/python scripts/router-key.py add andrew --scope admin --file configs/api-keys.toml
-sudo -u llama-router .venv/bin/python scripts/router-key.py add external-subagents --scope client --file configs/api-keys.toml
-sudo -u llama-router .venv/bin/python scripts/router-key.py add fleetd --scope client --file configs/api-keys.toml
-sudo -u llama-router .venv/bin/python scripts/router-key.py list --file configs/api-keys.toml
+.venv/bin/python scripts/router-key.py add proxy-ui --scope admin --file configs/api-keys.toml
+.venv/bin/python scripts/router-key.py add andrew --scope admin --file configs/api-keys.toml
+.venv/bin/python scripts/router-key.py add external-subagents --scope client --file configs/api-keys.toml
+.venv/bin/python scripts/router-key.py add fleetd --scope client --file configs/api-keys.toml
+.venv/bin/python scripts/router-key.py list --file configs/api-keys.toml
 ```
 
 - Each `add` prints the key **once**, on stdout. Store it where its client
   reads it; the router keeps only the hash.
 - Rotate a key with `remove` then `add`, then reload.
 - `remove` rewrites the file and drops its comments; `add` appends.
-- Keep admin keys (`andrew`, `proxy-ui`) out of anything the operator-readable.
-  Agents can read whatever the operator can read. A client key in an
-  the operator-readable config is acceptable: that's what the scope is for.
+- Keep admin keys (`andrew`, `proxy-ui`) out of anything an agent can read:
+  out of the paths ESA's sandbox children see, and out of fleetd's account.
+  A client key in an agent's config is acceptable: that's what the scope is
+  for.
 
 ## 4. Clients (outside this repo)
 
@@ -228,7 +224,7 @@ Start, in a terminal tab you can watch. Ctrl-C stops it, and so does closing
 the tab:
 
 ```bash
-cd /opt/llama-server-router && sudo -u llama-router sh -c './run.sh 2>&1 | tee -i -a router.log'
+cd /opt/llama-server-router && ./run.sh 2>&1 | tee -i -a router.log
 ```
 
 With `ROUTER_API_KEY` set to an admin key:
@@ -245,56 +241,35 @@ curl -s -H "$H" 'http://127.0.0.1:11434/router/history?limit=5' | jq '.[] | {mod
 - **Add or revoke a key:** `router-key.py add|remove` as above, then the reload.
   A keys file that fails to load answers 400 and keeps the keys in force.
 - **SIGHUP:** from a terminal start, SIGHUP shuts the router down; under
-  systemd it reloads. As the operator you can't signal the router any more; use
-  `sudo -u llama-router kill -HUP <pid>`, or the reload route.
+  systemd it reloads. Use the reload route from a terminal start.
 - **Soak** (it kills replica leaders and reads their `/proc`, so it runs as
-  the router's user):
+  the router's user, you):
 
   ```bash
   cd /opt/llama-server-router
-  sudo -u llama-router env ROUTER_API_KEY="$ROUTER_API_KEY" .venv/bin/python scripts/soak-exercise.py \
+  .venv/bin/python scripts/soak-exercise.py \
        --card card0 --llama Qwen3.8-27B --strata Qwen3.8-Flash-Next --log router.log --stop
   ```
 
   Its `key` step now also checks that the router refuses a keyless request.
-- **Benchmarks:** `ROUTER_API_KEY=<key> scripts/benchmark-*.py ...`.
-  `benchmark-prompt-cache.py` loads and unloads, so it needs an admin key and
-  no lease on the model.
-- **`scripts/fdinfo-probe.py <router pid>`** reads another user's `/proc` now:
-  run it with `sudo -u llama-router`.
+- **Benchmarks:** `scripts/benchmark-*.py ...` with `ROUTER_API_KEY` set.
+  `benchmark-prompt-cache.py` and `benchmark-load-cost.py` load and unload,
+  so they need an admin key and no lease in the way.
 - **The dashboard and chat:** `https://router.lan/dash`, `https://router.lan/chat`.
 
-## Deploying, from now on
-
-`/opt` belongs to `llama-router`, which can't read `~the operator`
-(`~` is mode 0750). Hand it the branch as a bundle:
+## Deploying
 
 ```bash
-git -C ~/src/vendor/llama-server-router bundle create /tmp/router.bundle amd-monitoring-param-tags
-git -C ~/src/vendor/llama-server-router log --oneline "$(sudo -u llama-router git -C /opt/llama-server-router rev-parse HEAD)"..amd-monitoring-param-tags
-# read what is about to run as the router (the dev checkout is the operator-writable, so agents can commit to it)
-sudo tar -C /opt -czf ~/backups/llama-server-router-opt-$(date +%F).tar.gz --exclude=.venv llama-server-router
-sudo -u llama-router git -C /opt/llama-server-router pull --ff-only /tmp/router.bundle amd-monitoring-param-tags
-sudo -u llama-router /opt/llama-server-router/.venv/bin/pip install -r /opt/llama-server-router/requirements.txt   # if it changed
-rm /tmp/router.bundle
+git -C ~/src/vendor/llama-server-router log --oneline "$(git -C /opt/llama-server-router rev-parse HEAD)"..amd-monitoring-param-tags
+git -C /opt/llama-server-router pull --ff-only ~/src/vendor/llama-server-router amd-monitoring-param-tags
+/opt/llama-server-router/.venv/bin/pip install -r /opt/llama-server-router/requirements.txt   # if it changed
 ```
 
-Then restart and soak as above. Edits to `/opt/.../configs/` need
-`sudo -u llama-router` too (`sudoedit` works), and so do rebuilds of
-`/opt/llama` (root) and Strata updates in `/opt/strata`.
-
-Not yet checked: closing the terminal tab should still shut the router down
-cleanly (sudo relays the hangup; the router sees a terminal on stdin). Watch
-the first time, and confirm no `llama-server` is left and the R9700 is back to
-~57 MiB.
-
-**What this costs:** a Claude session can no longer deploy to `/opt`, edit its
-configs, or start or stop the router without your sudo password. The
-unattended deploy authority of 2026-10-10 ends with this deploy.
+Then restart (a reload re-reads the config, not the code) and soak as above.
 
 ## Still open (decide when you get there)
 
 - external-subagents and fleetd need their key support written first.
 
-Decided 2026-10-18: the proxy-injected key stays (no cookie login), and
-`/srv/ai` stays yours (above).
+Decided 2026-10-18: the proxy-injected key stays (no cookie login), `/srv/ai`
+stays yours, and so does the router (above).
