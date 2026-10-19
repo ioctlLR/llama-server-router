@@ -471,6 +471,7 @@ class LoadFacts:
     spawns: int = 0                       # children this load spawned
     spawns_at_read: int | None = None     # spawns before the residency read ran
     rows: int = 0                         # rows this load recorded
+    unloads: list[dict[str, Any]] = field(default_factory=list)  # the unloads rows its evictions wrote
     result: str | None = None             # None while the load is still running
 
 
@@ -493,7 +494,17 @@ class LoadEventChecks:
       timings     the row's spawn_s/load_s pair is one replica's and fits inside
                   total_s; load_s is null wherever spawn_s is; both null when no
                   spawn attempt ran (a lease wait is not a spawn); load_s null for
-                  Strata, which loads before it listens
+                  Strata, which loads before it listens; wait_s is always measured,
+                  all of total_s for a load that never got its lease; evict_s is
+                  null exactly when the load started no eviction; wait, evictions
+                  and the spawn pair together fit total_s
+      unloads     every kill writes one unloads row with a known trigger and outcome,
+                  kill_s measured; a swap row is written inside the load of the model
+                  it names in evicted_for and has no wait of its own, an unload or
+                  reload row has its wait and no evicted_for; an ok row leaves no
+                  replica of its model tracked; a load's evicted list is the swap
+                  rows its evictions wrote that stop() did not cut short (all of
+                  them, for an ok load)
       residency   cache_resident_bytes/cache_total_bytes are read before the load's
                   first spawn, i.e. at decision time
       shape       engine and gpus describe the model the row is for
@@ -513,6 +524,7 @@ class LoadEventChecks:
         self.violations: list[str] = []
         self.loads: list[LoadFacts] = []
         self.rows: list[dict[str, Any]] = []
+        self.unload_rows: list[dict[str, Any]] = []
         self.deaths: list[tuple[float, str, bool, str]] = []  # (loop time, model, ready, crash|kill)
         self.consumed: dict[str, float] = {}                  # model -> last mark consume
         self.attach()
@@ -588,6 +600,19 @@ class LoadEventChecks:
                 await orig_sink(event)
 
         sched._record_load = sink
+
+        orig_unload_sink = sched._record_unload
+
+        async def unload_sink(event: dict[str, Any]) -> None:
+            facts = _current_load.get()
+            if facts is not None and event["trigger"] == "swap":
+                facts.unloads.append(dict(event))
+            self.unload_rows.append(dict(event))
+            self.check_unload_row(event, facts)
+            if orig_unload_sink is not None:
+                await orig_unload_sink(event)
+
+        sched._record_unload = unload_sink
 
         for name in ("forget", "mark_loaded"):  # the two calls that consume a crash mark
             orig_state = getattr(sched.state, name)
@@ -683,6 +708,27 @@ class LoadEventChecks:
                 self.bad(f"{model} ok: spawn_s null for a load that settled a replica")
             if ev["engine"] == "llama.cpp" and load_s is None:
                 self.bad(f"{model} ok: load_s null for a llama.cpp load that settled a replica")
+        wait_s, evict_s = ev["wait_s"], ev["evict_s"]
+        if not (isinstance(wait_s, (int, float)) and wait_s >= 0):
+            self.bad(f"{model}: wait_s {wait_s}")
+        elif plan is None and wait_s != total_s:
+            self.bad(f"{model}: wait_s {wait_s} for a load that never got its lease is not total_s {total_s}")
+        elif total_s and wait_s + (evict_s or 0.0) + (spawn_s or 0.0) + (load_s or 0.0) > total_s + 1e-6:
+            self.bad(f"{model}: wait_s {wait_s} + evict_s {evict_s} + spawn_s {spawn_s} + load_s {load_s} "
+                     f"exceeds total_s {total_s}")
+        if evict_s is not None and not evict_s >= 0:
+            self.bad(f"{model}: evict_s {evict_s}")
+        if ev["evicted"] and evict_s is None:
+            self.bad(f"{model}: evicted {ev['evicted']} with evict_s null")
+        if evict_s is not None and (plan is None or not plan.evict):
+            self.bad(f"{model}: evict_s {evict_s} for a load that planned no eviction")
+        # A kill that raised still counts as evicted (the load moves on); one stop() cut short does not.
+        swapped = sorted(r["model"] for r in facts.unloads if r["outcome"] != "cancelled")
+        if ev["outcome"] == "ok" and ev["evicted"] != swapped:
+            self.bad(f"{model} ok: evicted {ev['evicted']} is not its swap unloads {swapped}")
+        elif not set(ev["evicted"]) <= set(swapped):
+            self.bad(f"{model} {ev['outcome']}: evicted {ev['evicted']} beyond its swap unloads {swapped}")
+
         if ev["outcome"] == "cancelled" and ev["error"] is not None:
             self.bad(f"{model} cancelled: carries error {ev['error']!r}")
         if ev["outcome"] == "failed" and not ev["error"]:
@@ -694,6 +740,31 @@ class LoadEventChecks:
         elif facts.spawns_at_read > 0:
             self.bad(f"{model}: the residency pair was read after {facts.spawns_at_read} "
                      f"spawn(s) of this load, not at decision time")
+
+    def check_unload_row(self, ev: dict[str, Any], facts: LoadFacts | None) -> None:
+        model, trigger = ev["model"], ev["trigger"]
+        if trigger not in ("swap", "unload", "reload"):
+            self.bad(f"{model}: unload trigger {trigger!r}")
+        if ev["outcome"] not in ("ok", "failed", "cancelled"):
+            self.bad(f"{model}: unload outcome {ev['outcome']!r}")
+        if not (isinstance(ev["kill_s"], (int, float)) and ev["kill_s"] >= 0):
+            self.bad(f"{model}: kill_s {ev['kill_s']}")
+        if ev["replicas"] < 1:
+            self.bad(f"{model}: an unload row for {ev['replicas']} replicas")
+        if trigger == "swap":
+            if facts is None or facts.model != ev["evicted_for"]:
+                self.bad(f"{model}: swap row evicted_for {ev['evicted_for']} written outside that model's load")
+            if ev["wait_s"] is not None:
+                self.bad(f"{model}: swap row has wait_s {ev['wait_s']} (its load's row has it)")
+        else:
+            if ev["evicted_for"] is not None:
+                self.bad(f"{model}: {trigger} row names evicted_for {ev['evicted_for']}")
+            if not (isinstance(ev["wait_s"], (int, float)) and ev["wait_s"] >= 0):
+                self.bad(f"{model}: {trigger} row wait_s {ev['wait_s']}")
+        if ev["outcome"] == "ok":
+            left = [r.port for r in self.router.scheduler.state.replicas.values() if r.model == model]
+            if left:
+                self.bad(f"{model}: ok {trigger} row with replicas {left} still tracked")
 
     def check(self) -> None:
         """The invariants that hold at every instant, including a load in flight"""

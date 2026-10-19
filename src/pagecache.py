@@ -237,6 +237,34 @@ def resident_bytes(paths: list[Path | str]) -> tuple[int, int, list[str]]:
     return resident, total, missing
 
 
+def drop_cache(paths: list[Path | str]) -> list[str]:
+    """
+    Asks the kernel to drop the given files' pages from the page cache (POSIX_FADV_DONTNEED)
+
+    Only clean pages nothing maps are dropped, so a model's files go cold once
+    its replicas are gone; on tmpfs nothing drops (the pages are the file).
+    Read access is enough. Missing or unreadable files are reported, not raised.
+
+    Args:
+        paths: The files to drop (model_files' output)
+
+    Returns:
+        The paths that could not be opened
+    """
+    missing: list[str] = []
+    for path in paths:
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+        except OSError:
+            missing.append(str(path))
+            continue
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    return missing
+
+
 def model_files(model_id: str, config: LoadedConfig) -> list[Path]:
     """
     Resolve a model's weight files from its config.
@@ -245,7 +273,8 @@ def model_files(model_id: str, config: LoadedConfig) -> list[Path]:
     siblings) and `mmproj` if set.
 
     For Strata: every path-valued arg in the model's engine JSON that exists
-    (`--pack`, `--native`, `--ple-gguf`, `--mtp`, `--expert-profile`).
+    (`--pack`, `--native`, `--ple-gguf`, `--mtp`, `--expert-profile`), a split
+    `--native` GGUF with its later shards.
 
     Args:
         model_id: The model identifier
@@ -273,18 +302,7 @@ def _llama_cpp_model_files(cfg: ModelCfg) -> list[Path]:
         return []
 
     model_path = Path(preset.model)
-    files: list[Path] = [model_path]
-
-    parent = model_path.parent
-    match = re.match(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", model_path.name)
-    if match:
-        base = match.group(1)
-        total = int(match.group(3))
-
-        for i in range(1, total + 1):
-            shard_path = parent / f"{base}-{i:05d}-of-{total:05d}.gguf"
-            if shard_path.is_file():
-                files.append(shard_path)
+    files: list[Path] = [model_path, *_split_shards(model_path)]
 
     if preset.mmproj:
         mmproj_path = Path(preset.mmproj)
@@ -292,6 +310,16 @@ def _llama_cpp_model_files(cfg: ModelCfg) -> list[Path]:
             files.append(mmproj_path)
 
     return sorted(dict.fromkeys(files))
+
+
+def _split_shards(path: Path) -> list[Path]:
+    """The existing shards of a split GGUF (`<base>-0000i-of-0000N.gguf`) path names one of; [] if it is not split."""
+    match = re.match(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", path.name)
+    if not match:
+        return []
+    base, total = match.group(1), int(match.group(3))
+    shards = (path.parent / f"{base}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1))
+    return [shard for shard in shards if shard.is_file()]
 
 
 def _strata_model_files(args: list[str]) -> list[Path]:
@@ -308,6 +336,8 @@ def _strata_model_files(args: list[str]) -> list[Path]:
                 p = Path(args[i + 1])
                 if p.exists():
                     files.append(p)
+                if arg == "--native":
+                    files.extend(_split_shards(p))
             i += 2
         else:
             i += 1

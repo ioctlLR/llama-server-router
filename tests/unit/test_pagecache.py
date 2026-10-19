@@ -158,6 +158,20 @@ def test_dontneed_drops_residency(pc, disk_dir: Path) -> None:
         time.sleep(0.1)
 
 
+def test_drop_cache_drops_residency_and_reports_missing(pc, disk_dir: Path) -> None:
+    """drop_cache is the DONTNEED above over a file list; a missing file is reported, not raised"""
+    f = disk_dir / "cold.gguf"
+    f.write_bytes(os.urandom(DROP_SIZE))
+    os.sync()
+    with open(f, "rb") as fh:
+        fh.read()
+    assert pc.drop_cache([f, disk_dir / "absent.gguf"]) == [str(disk_dir / "absent.gguf")]
+    deadline = time.monotonic() + DROP_DEADLINE_S
+    while pc.resident_bytes([f])[0] >= DROP_SIZE:
+        assert time.monotonic() < deadline, "drop_cache never dropped residency"
+        time.sleep(0.1)
+
+
 def test_directory_sums_its_files_recursively(pc, tmp_path: Path) -> None:
     """A directory's total and residency are the sums over every file under it"""
     (tmp_path / "models").mkdir()
@@ -292,6 +306,25 @@ def test_strata_files_are_the_existing_path_args(pc, tmp_path: Path) -> None:
         "",
     )
     assert pc.model_files("Flash", loaded) == sorted([pack, native, ple, profile])
+
+
+def test_strata_split_native_gguf_counts_every_shard(pc, tmp_path: Path) -> None:
+    """Strata: a split --native GGUF names its first shard; the later shards are its weights too (Flash-Next's 36 GiB second one)"""
+    data = tmp_path / "strata-data"
+    data.mkdir()
+    pack = data / "pack.bin"
+    shard1 = data / "native-00001-of-00002.gguf"
+    shard2 = data / "native-00002-of-00002.gguf"
+    unrelated = data / "native-00001-of-00003.gguf"  # another split's shard, not this one's
+    for f in (pack, shard1, shard2, unrelated):
+        f.write_bytes(b"gguf")
+    strata_cfg = tmp_path / "flash-strata.json"
+    strata_cfg.write_text(json.dumps({
+        "exe": "/fake/strata", "args": ["--pack", str(pack), "--native", str(shard1)],
+        "cwd": str(tmp_path), "model_name": "Flash", "port": 8080,
+    }))
+    loaded = write_config(tmp_path, {"Flash": {"engine": "strata", "config": str(strata_cfg)}}, "")
+    assert pc.model_files("Flash", loaded) == sorted([pack, shard1, shard2])
 
 
 def test_cold_file_does_not_report_negative_resident(pc, disk_dir: Path) -> None:

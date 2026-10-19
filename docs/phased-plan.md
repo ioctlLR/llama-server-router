@@ -1215,8 +1215,8 @@ visibly.
 - P3-8, the `/dash` replica popover's footprint (projected vs p95 measured
   VRAM, the correction, `unattributed` per card) and the docs.
 
-P3-5 to P3-8 are built and not deployed. Open: the deploy, P3-7's hardware
-run and the exit checks. Several assumptions below moved with
+P3-5 to P3-8 are deployed (`/opt` at `ffe8689`), and P3-7's hardware run is
+done. Open: the exit checks. Several assumptions below moved with
 P2.5 to P2.8, and each bullet now says what holds today.
 
 **Scope**
@@ -1503,22 +1503,33 @@ table shows so far (successful loads):
   below fixed before the table is trusted.
 - Record page-cache residency for each model file at decision time. Done, as
   one total per load.
-- Gaps found 2026-10-18:
-  - `total_s` runs from the decision to ready. It includes the wait for the
-    GPU lease, the residency read and the evictions. Split those out (a
-    `wait_s` and an `evict_s`), or the cost table charges a load for the queue
-    it sat in.
-  - Unloads are not timed on their own (0.4-0.9 s per kill, measured earlier).
-  - `pagecache._strata_model_files` misses a split `--native` GGUF's later
-    shards. Flash-Next's 36 GiB second shard is not counted, so its total is the
-    pack, shard 1 and the MTP only. Expand shards as the llama.cpp path does.
-  - `spawn_s` and `load_s` are quantized to `HEALTH_CHECK_INTERVAL` /
-    `LOAD_POLL_INTERVAL` (1.0 s; see "Still open"). Lower them before
-    collecting the table, or every figure carries up to a second of poll.
-  - Collection: `benchmark-prompt-cache.py` reloads through `/models/unload` +
-    `/models/load`. Those get a 409 while any lease pins the model, and
-    under P2.8-3 they need an admin key. Cold is `POSIX_FADV_DONTNEED` on
-    `model_files`, which also misses Flash-Next's second shard until the fix.
+- Gaps found 2026-10-18, the first four fixed the same day (branch
+  `p35-cost-gaps`):
+  - ~~`total_s` includes the lease wait, the residency read and the
+    evictions~~: a loads row now has `wait_s` (decision to the GPUs' lease
+    held; all of `total_s` for a load that never got it) and `evict_s` (the
+    evictions' kills, null when none). A load's cost is `total_s - wait_s`;
+    `/metrics` adds `load_wait_seconds_total` and `load_evict_seconds_total`.
+  - ~~Unloads are not timed~~: an `unloads` table (`GET /router/unloads`), one
+    row per model the scheduler kills, trigger `swap` (with `evicted_for`),
+    `unload` or `reload`, with `kill_s` (first SIGTERM to the last exit) and
+    the lease wait; `unloads_total` / `unload_seconds_total` in `/metrics`. A
+    stop's kills and crashes are not rows.
+  - ~~`pagecache._strata_model_files` misses a split `--native` GGUF's later
+    shards~~: expanded as the llama.cpp path does, so Flash-Next's total counts
+    its 36 GiB second shard.
+  - ~~`spawn_s` and `load_s` are quantized to 1.0 s polls~~:
+    `HEALTH_CHECK_INTERVAL` and `LOAD_POLL_INTERVAL` default to 0.1 s (and
+    `examples/router.toml` says so). A deployed `router.toml` that sets them
+    to 1.0 keeps the old quantization until it is edited.
+  - Collection: `scripts/benchmark-load-cost.py` (2026-10-18), not
+    `benchmark-prompt-cache.py`, whose reloads are only its own reset. Warm
+    and cold unload/load cycles per model through the admin routes (a 409
+    while a lease pins a model in the way; it needs an admin key), cold by
+    `POSIX_FADV_DONTNEED` on `model_files` (`pagecache.drop_cache`) for the
+    mmap'd llama.cpp models only, and the table built from the router's own
+    rows with `wait_s` taken out. Open: running it on the box once this
+    branch is deployed.
 
 **Exit criteria**
 
@@ -1732,6 +1743,38 @@ sequenced; this project decides both.
 - Footprint and reload cost for each engine, the way P3 and P3.5 measure them
   for llama.cpp and Strata, before P4's budget eviction can plan around them.
 
+## Unplanned — llama.cpp replicas in serve mode
+
+Added 2026-10-18. Not scoped, not sequenced.
+
+**Need**
+
+- A llama.cpp replica runs llama-server's router mode (`--models-preset` with
+  one model, `--no-models-autoload`, `replicas.llama_command`), though the
+  router does all routing. Router mode's startup does work we don't want: it
+  scans the HF cache (`HF_HOME`/`LLAMA_CACHE`), and an unreadable cache is
+  fatal. That surfaced 2026-10-18 when the router moved to its own user and
+  `/etc/environment`'s `HF_HOME=/srv/ai/cache` was the operator's user-only. Group access
+  to that cache was not enough; the workaround is the engine's `env` pointing
+  `HF_HOME`/`LLAMA_CACHE` at directories of the router's own.
+- Plain serve mode (`-m` plus flags, one model per process) drops the
+  supervisor, the extra process and the cache scan.
+
+**To settle when scoped**
+
+- What router mode gives today and serve mode must replace:
+  - `[args]` passes through as the preset INI, `[*]` cascade included, with no
+    key-to-flag translation; serve mode needs that translation, or a preset
+    serve mode accepts.
+  - The load failure carries the worker's stderr line via `/models`'
+    `failed`/`exit_code`; in serve mode it is the process exit plus
+    `last_error_line()`, like Strata's arm.
+  - `LlamaCppReplica.load` (`POST /models/load` + poll) becomes readiness on
+    `/health`, which makes the two arms' load paths alike.
+- The stats reader's `?model=` on `/metrics` and `/slots`, the fake server's
+  router-mode endpoints, and the stateful invariant that a child's preset is
+  `[*]` plus its own section.
+
 ## Test strategy
 
 Three tiers, and the first two must run on a machine with no GPU and no weights.
@@ -1758,10 +1801,10 @@ being empty.
 | P2.7 model leases | deployed | mid (new scheduling constraint, clock seam) | external-subagents and fleetd can hold a model | P4 (planner input) |
 | P2.8-1 router chat UI, dashboard, `/status`, `/metrics` | deployed | low (new read paths, UI) | one UI for both engines; the fleet's `/status` | P2.8-2 |
 | P2.8-2 `/instance` retired | deployed | low | no pass-through to a replica left | P2.8-3 |
-| P2.8-3 router API keys, two scopes, UI behind a proxy | **next** | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
+| P2.8-3 router API keys, two scopes, UI behind a proxy | deployed (as user `llama-router`) | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
 | P2.9 eviction cooldown | decided, not started | mid (a new deferral in the planner) | two alternating users stop thrashing | — (P4 inherits it) |
-| P3 footprint, advisory | P3-0 to P3-4 deployed; P3-5 merged; P3-6 to P3-8 open | low | earns the confidence P4 needs | P4 |
-| P3.5 reload cost | recorders deployed; gaps and the cost table open | low | the number eviction actually optimizes | P4 |
+| P3 footprint, advisory | P3-0 to P3-8 deployed, P3-7's hardware run done; exit checks on live traffic open | low | earns the confidence P4 needs | P4 |
+| P3.5 reload cost | **next**: recorders deployed; four gaps fixed (`p35-cost-gaps`); collection and the cost table open | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | not started | high | the actual feature | P5 |
 | P5 dynamic placement | not started | high | removes fixed GPU allocation | — |
 
@@ -1882,9 +1925,10 @@ Still open:
 - Reuse value per model or per model-per-GPU (P4).
 - Cooldown default for `EVICTION_COOLDOWN` (P2.9, from the thrash test).
 - n-gram table page-cache protection (`mlock` / `vmtouch`) — deferred.
-- `pagecache._strata_model_files` misses a split `--native` GGUF's later shards
-  (P3.5 Scope).
-- **Swap time is partly poll quantization** (measured 2026-10-16 from 100
+- ~~`pagecache._strata_model_files` misses a split `--native` GGUF's later shards~~
+  (fixed 2026-10-18, P3.5 Scope).
+- **Swap time is partly poll quantization** (acted on 2026-10-18: both
+  intervals default to 0.1 s; the measured gain on the box is still to take) (measured 2026-10-16 from 100
   rows of `/router/loads`, not acted on). Every llama.cpp load's `spawn_s` is
   1.01 s, which is `HEALTH_CHECK_INTERVAL` (1.0): the first `/health` probe
   misses and the second hits, so the supervisor's real start is well under a

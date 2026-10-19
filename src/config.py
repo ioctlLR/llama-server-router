@@ -62,11 +62,11 @@ class RouterSettings(_Strict):
     """router.toml's [router] table: ports and the scheduler tunables; only llm_base_port is required."""
     api_port: int = 8000 # the router's own API port
     llm_base_port: int # the first port a replica may take
-    HEALTH_CHECK_INTERVAL: NonNegativeFloat = 1.0 # seconds between health polls
+    HEALTH_CHECK_INTERVAL: NonNegativeFloat = 0.1 # seconds between health polls
     HEALTH_CHECK_TIMEOUT: NonNegativeFloat = 30.0 # max seconds to wait for /health
     UNLOAD_POLL_INTERVAL: NonNegativeFloat = 0.5 # seconds between polls waiting for unload to finish
     UNLOAD_POLL_TIMEOUT: NonNegativeFloat = 60.0 # max seconds to wait for all models to unload
-    LOAD_POLL_INTERVAL: NonNegativeFloat = 1.0 # seconds between polls waiting for model to load
+    LOAD_POLL_INTERVAL: NonNegativeFloat = 0.1 # seconds between polls waiting for model to load
     LOAD_POLL_TIMEOUT: NonNegativeFloat = 120.0 # max seconds to wait for a model to finish loading
     START_RETRIES: PositiveInt = 3 # attempts per instance on start()
     GRACEFUL_KILL_TIMEOUT: NonNegativeFloat = 5.0 # seconds to wait after SIGTERM before SIGKILL
