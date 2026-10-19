@@ -1,0 +1,13 @@
+# /opt/llama/vulkan/bin/llama-fit-params --model /srv/ai/models/unsloth/gpt-oss-20b-GGUF/gpt-oss-20b-UD-Q6_K_XL.gguf -fa on -b 4096 -ub 2048 -c 655360 -np 5 -ctk q8_0 -ctv q8_0 --temp 1.0 --top-p 1.0 --top-k 100 --min-p 0 -lv 4
+# env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 GGML_VK_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+-c 655360 -ngl -1
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+0.00.015.349 I common_params_fit_impl: getting device memory data for initial parameters:
+0.00.271.156 I common_memory_breakdown_print: | memory breakdown [MiB]                    | total    free     self   model   context   compute    unaccounted |
+0.00.271.161 I common_memory_breakdown_print: |   - Vulkan0 (AI PRO R9700 (RADV GFX1201)) | 32624 = 32566 + (21640 = 10883 +    8303 +    2453) +      -21583 |
+0.00.271.162 I common_memory_breakdown_print: |   - Host                                  |                   1198 =   586 +       0 +     611                |
+0.00.308.681 I common_params_fit_impl: projected to use 21640 MiB of device memory vs. 32566 MiB of free device memory
+0.00.308.683 I common_params_fit_impl: will leave 10926 >= 1024 MiB of free device memory, no changes needed
+0.00.308.683 I common_fit_params: successfully fit params to free device memory
+0.00.308.687 I common_fit_params: fitting params to free memory took 0.29 seconds
+0.00.308.691 I llama_fit_params: printing fitted CLI arguments to stdout...

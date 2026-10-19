@@ -1,0 +1,69 @@
+== Qwen3-Coder-Next ==
+argv: /opt/llama/rocm/bin/llama-fit-params --model /srv/ai/models/unsloth/Qwen3-Coder-Next-GGUF/Qwen3-Coder-Next-UD-IQ4_XS.gguf -fa on --n-cpu-moe 26 -b 4096 -ub 4096 -t 16 -c 393216 -np 2 -lm none --temp 0.7 --top-p 0.8 --top-k 20 --repeat-penalty 1.05 -lv 4
+env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+not passed to llama-fit-params: jinja, kv-unified, kv-unified-per-slot, cache-ram
+fit: projected 29790 MiB vs 32258 MiB free
+vram  weights     17816    17816        +0
+vram  kv           9366     9367        +1
+vram  compute      2608     2374      -234
+vram  total       29790    29557      -233
+host  weights     18827    18827        +0
+host  kv              0        0        +0
+host  compute      1664        0     -1664
+host  total       20491    18827     -1664
+est-only host compute n/a
+est-only vram misc n/a
+== Qwen3.6-35B-A3B ==
+argv: /opt/llama/vulkan/bin/llama-fit-params --model /srv/ai/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf -fa on -b 4096 -ub 2048 -c 250000 -np 5 -ctk q8_0 -ctv q8_0 --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0 -lv 4
+env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 GGML_VK_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+not passed to llama-fit-params: jinja, cache-ram, spec-type, spec-draft-n-max, spec-draft-sampling
+fit: projected 24757 MiB vs 32241 MiB free
+vram  weights     19399    19399        +0
+vram  kv           2917     2917        +0
+vram  compute      2440     1940      -500
+vram  total       24756    24257      -499
+host  weights       515      515        +0
+host  kv              0        0        +0
+host  compute       260        0      -260
+host  total         775      515      -260
+est-only vram mtp 472
+est-only mapped mtp 0
+est-only vram kv_draft 490
+est-only host compute n/a
+est-only vram misc n/a
+== Qwen3.8-27B ==
+argv: /opt/llama/vulkan/bin/llama-fit-params --model /srv/ai/models/ukisai/Swift-1.5-Qwen3.8-27B-GGUF/Swift-1.5-Qwen3.8-27B-Q5_K_M.gguf -fa on -b 4096 -ub 1024 -c 100000 -np 2 -ctk q8_0 -ctkd q8_0 -ctv q8_0 -ctvd q8_0 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0 -lv 4
+env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 GGML_VK_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+not passed to llama-fit-params: jinja, mmproj, no-mmproj-offload, cache-ram, spec-type, spec-draft-n-max, spec-draft-sampling, spec-ngram-mod-n-match, spec-ngram-mod-n-min, spec-ngram-mod-n-max
+fit: projected 23886 MiB vs 32256 MiB free
+vram  weights     18882    18883        +1
+vram  kv           3631     3631        +0
+vram  compute      1372      970      -402
+vram  total       23885    23484      -401
+host  weights       833      834        +1
+host  kv              0        0        +0
+host  compute       178        0      -178
+host  total        1011      834      -177
+est-only vram mtp 228
+est-only mapped mtp 0
+est-only host mmproj 885
+est-only vram kv_draft 208
+est-only host compute n/a
+est-only vram misc n/a
+== Qwen3.8-Flash-Next ==
+skipped: Strata model (no llama-fit-params oracle)
+== gpt-oss-20b ==
+argv: /opt/llama/vulkan/bin/llama-fit-params --model /srv/ai/models/unsloth/gpt-oss-20b-GGUF/gpt-oss-20b-UD-Q6_K_XL.gguf -fa on -b 4096 -ub 2048 -c 655360 -np 5 -ctk q8_0 -ctv q8_0 --temp 1.0 --top-p 1.0 --top-k 100 --min-p 0 -lv 4
+env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 GGML_VK_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+not passed to llama-fit-params: jinja, cache-ram
+fit: projected 21640 MiB vs 32566 MiB free
+vram  weights     10883    10884        +1
+vram  kv           8303     8303        +0
+vram  compute      2453     1571      -882
+vram  total       21639    20758      -881
+host  weights       586      587        +1
+host  kv              0        0        +0
+host  compute       611        0      -611
+host  total        1197      587      -610
+est-only host compute n/a
+est-only vram misc n/a
