@@ -36,6 +36,9 @@ FAST_SETTINGS = {
     "START_RETRIES": 1,
     "GRACEFUL_KILL_TIMEOUT": 1.0,
     "NUM_GPUS": 1,
+    # P2.9 off: test_protections.py turns it on; the rest pin swap-at-once ordering.
+    "EVICTION_COOLDOWN": 0.0,
+    "EVICTION_GRACE": 0.0,
 }
 
 

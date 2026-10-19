@@ -591,8 +591,10 @@ So "query instead of predicting" is only partly true:
   cache is the only reclaimable region on a machine at 49/59 GiB used. An
   unprotected n-gram table is the first thing the kernel gives up there, and the
   engine's own mode offers no precedent for protecting it.
-- Cooldown window default (the knob, `EVICTION_COOLDOWN`, and its meaning are
-  decided), and whether reuse value is per model or per model-per-GPU.
+- How to choose the cooldown (P2.9's thrash test set `EVICTION_COOLDOWN` 120 s
+  and `EVICTION_GRACE` 5 s; the cooldown is a fairness choice, see
+  `phased-plan.md`'s P2.9), and whether reuse value is per model or per
+  model-per-GPU.
 - ~~Where does the per-layer attention pattern come from?~~ Answered by P3-3 and
   P3-4: GGUF keys the router parses itself, with llama.cpp's per-arch window
   defaults and its cell rounding reproduced (`kv-unified`, per-stream padding);

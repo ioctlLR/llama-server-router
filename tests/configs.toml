@@ -18,6 +18,10 @@ EVICTION_POLICY = "lru"
 # ordering pass can only come from the scheduler and never from a timer firing
 QUEUE_HEAD_GRACE = 0.0
 QUEUE_FORCE_LOAD_TIMEOUT = 86400.0
+# P2.9 off: a protection would let the resident's later requests go first, which is what
+# test_request_order forbids under arrival order
+EVICTION_COOLDOWN = 0.0
+EVICTION_GRACE = 0.0
 HEALTH_CHECK_INTERVAL = 0.5
 HEALTH_CHECK_TIMEOUT = 120.0
 UNLOAD_POLL_INTERVAL = 0.5
