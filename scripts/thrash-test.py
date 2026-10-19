@@ -11,7 +11,8 @@ grows by one assistant reply plus --turn-tokens of tool output per turn,
 started afresh once it would pass --max-context. Between a reply and its next
 request the user sleeps a gap drawn from the router's own history (the gaps
 between one model's requests, from the end of the last one in flight to the
-next arrival, capped at --gap-cap). The draws and the text are seeded per
+next arrival, capped at --gap-cap; rows sent with --key-name, an earlier
+run's own, are left out). The draws and the text are seeded per
 user and turn, so every arm sees the same sequence. Thinking is switched off
 (chat_template_kwargs.enable_thinking false) and replies are capped at
 --max-tokens, so a turn's cost does not drift with what the model says.
@@ -31,8 +32,9 @@ The waste W (docs/phased-plan.md, P2.9) per arm:
 - held idle: the growth of llama_router_protection_held_idle_seconds_total.
 Beside W: mean latency per user, model-weighted throughput (each model's
 generated tokens per second of wall time, averaged over the models), and the
-longest request, against the pass bound EVICTION_COOLDOWN + the arm's
-longest swap load + its longest uncontended request.
+longest request, against the pass bound, per request: EVICTION_COOLDOWN +
+the arm's longest uncontended request (the drain of what was in flight) +
+its longest swap load + the request's own prefill at its model's rate.
 
 The router must be otherwise idle: a history row from another key inside an
 arm's window is reported as contamination. The script restores router.toml
@@ -119,11 +121,17 @@ def set_knobs(text: str, grace: float, cooldown: float) -> str:
     return new
 
 
-def history_gaps(db_path: Path, cap: float) -> list[float]:
-    """The gaps between one model's requests in the router's history (end of the last in flight to the next arrival), capped"""
+def history_gaps(db_path: Path, cap: float, exclude_key: str | None = None) -> list[float]:
+    """
+    The gaps between one model's requests in the router's history (end of the last in flight to the next arrival), capped
+
+    Rows sent with exclude_key (the test's own key) are left out: an earlier
+    run's synthetic gaps must not become the next run's distribution.
+    """
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        rows = db.execute("SELECT model, request_time, response_time FROM history ORDER BY model, request_time").fetchall()
+        rows = db.execute("SELECT model, request_time, response_time FROM history WHERE key_name IS NOT ? "
+                          "ORDER BY model, request_time", (exclude_key,)).fetchall()
     finally:
         db.close()
     gaps: list[float] = []
@@ -318,12 +326,19 @@ def summarize(arm: Arm, mode: str, rows: list[Row], loads: list[dict[str, Any]],
                     "max_latency_s": max((r.latency for r in rs), default=None)}
                 for u, rs in sorted(by_user.items())}
     throughput = {m: sum(r.predicted_n for r in ok if r.model == m) / wall for m in models}
-    # The pass bound: the cooldown, plus one swap (the longest swap load here), plus one request
-    # (the longest request here that waited on nothing: no swap of its model during it).
+    # The pass bound, per request: the cooldown, plus the drain of what was in flight (the longest
+    # request here that waited on no swap), plus one swap (the longest swap load here), plus the
+    # request's own prefill at its model's rate (cold after a swap: the lost cache is its own wait).
     plain = [r.latency for r in ok if not any(r.t_send <= ts <= r.t_done for m in models for ts in swaps_out[m])]
-    bound = arm.cooldown + max(((l["total_s"] or 0.0) - (l.get("wait_s") or 0.0) for l in swap_loads), default=0.0) \
+    base = arm.cooldown + max(((l["total_s"] or 0.0) - (l.get("wait_s") or 0.0) for l in swap_loads), default=0.0) \
         + max(plain, default=0.0)
-    longest = max((r.latency for r in rows), default=0.0)
+
+    def bound_of(r: Row) -> float:
+        return base + (r.prompt_n / rate[r.model] if rate.get(r.model) else 0.0)
+
+    worst = max(rows, key=lambda r: r.latency, default=None)
+    longest = worst.latency if worst is not None else 0.0
+    bound = bound_of(worst) if worst is not None else base
     return {
         "arm": arm.name, "mode": mode, "grace": arm.grace, "cooldown": arm.cooldown, "wall_s": wall,
         "waste_s": waste, "waste_share": waste / wall if wall else None,
@@ -332,7 +347,7 @@ def summarize(arm: Arm, mode: str, rows: list[Row], loads: list[dict[str, Any]],
         "unexplained_misses": unexplained, "users": per_user,
         "throughput_tok_s": throughput, "model_weighted_tok_s": statistics.fmean(throughput.values()),
         "longest_s": longest, "bound_s": bound if arm.cooldown else None,
-        "within_bound": (longest <= bound) if arm.cooldown else None,
+        "within_bound": all(r.latency <= bound_of(r) for r in rows) if arm.cooldown else None,
         "foreign_requests": foreign,
     }
 
@@ -388,7 +403,7 @@ async def amain(args: argparse.Namespace) -> int:
     config_path = Path(args.config)
     original = config_path.read_text()
     set_knobs(original, 0.0, 0.0) # fails early on a file it can't edit
-    gaps = history_gaps(Path(args.history_db), args.gap_cap)
+    gaps = history_gaps(Path(args.history_db), args.gap_cap, args.key_name)
     say(f"{len(gaps)} gaps from {args.history_db}: median {statistics.median(gaps):.1f}s, "
         f"{100 * sum(g < 5 for g in gaps) / len(gaps):.0f}% under 5s, {100 * sum(g < 60 for g in gaps) / len(gaps):.0f}% under 60s")
     text = corpus()

@@ -375,7 +375,7 @@ Scheduler settings live in `router.toml`'s `[router]` table beside `api_port` (d
 | --- | --- | --- |
 | `docs/ollama-compat.md` | Ollama discovery endpoints (phase 1) and the native chat translation (phase 2) | phase 1 implemented |
 | `docs/scheduler-budgets.md` | replacing the `MAX_MODELS_PER_GPU` count cap with VRAM/RAM budgets: memory tiers, how each engine claims VRAM, load ordering, reload cost, eviction policy | design agreed |
-| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0 to P2.9 and P3-0 to P3-8 done (P2.9's thrash test picked grace 5 s, cooldown 120 s); P3.5's cost table measured (offload vs engine open) |
+| `docs/phased-plan.md` | the phase order (P0 specs and a fake `llama-server`, through P5 dynamic placement), with exit criteria per phase | P0 to P2.9 and P3-0 to P3-8 done and deployed (P2.9's thrash test picked grace 5 s, cooldown 120 s); P3.5's cost table measured; next, its "Before P4" list: P3's exit checks on live traffic, P3.5's two open runs, then P4 |
 | `docs/keys-proxy-cheatsheet.md` | setting up and using API keys and the reverse proxy, who the router runs as, deploys | active |
 | `specs/openai-models.yaml` | the vendored OpenAI models API schema; `src/openai_spec.py` mirrors it and `tests/unit/test_openai_spec.py` fails on drift | active |
 
