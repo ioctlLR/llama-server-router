@@ -62,6 +62,7 @@ from hypothesis.stateful import Bundle, RuleBasedStateMachine, consumes, invaria
 
 from core import tomlw
 from core.inproc import FakeClock, FakeWorld, LoadEventChecks, Snapshot, snapshot, write_inproc_configs, write_inproc_model
+from core.vtime import VirtualLoop, inline_aiosqlite
 from config import ConfigError, RestartRequired
 from replicas import llama_command, preset_ini, strata_command
 from router import LLMRouter
@@ -106,10 +107,13 @@ class InprocRouter:
     def __init__(self, models: dict[str, dict[str, Any]] = MODELS,
                  settings_overrides: dict[str, Any] | None = None) -> None:
         self.work_dir = Path(tempfile.mkdtemp(prefix="inproc-router-"))
-        self.loop = asyncio.new_event_loop()
+        # Virtual time, no worker threads: the same choices always reach the same scheduler state
+        self.loop = VirtualLoop()
         asyncio.set_event_loop(self.loop)
+        self._inline_db = inline_aiosqlite()
+        self._inline_db.__enter__()
         self.world = FakeWorld()
-        self.clock = FakeClock()
+        self.clock = FakeClock(self.loop.time, tick=1e-6)
         self.models = models
         router_path, models_dir = write_inproc_configs(self.work_dir, models, settings_overrides)
         self.router_path, self.models_dir = router_path, models_dir
@@ -192,6 +196,7 @@ class InprocRouter:
             if pending:
                 self.run(asyncio.gather(*pending, return_exceptions=True))
             self.loop.close()
+            self._inline_db.__exit__(None, None, None)
             shutil.rmtree(self.work_dir, ignore_errors=True)
 
 

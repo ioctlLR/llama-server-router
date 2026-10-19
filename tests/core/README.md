@@ -21,6 +21,11 @@ core/
 │                  spawns into an in-process copy of ../fake/llama_server.py,
 │                  crashable, with held loads/generations and injected failures;
 │                  snapshot() reads LLMRouter.inspect() for the invariants
+├── vtime.py       VirtualLoop: an event loop on virtual time (it jumps to the
+│                  next timer when nothing is ready, never sleeps), with
+│                  to_thread and aiosqlite run on the loop, so a stateful
+│                  replay is the same on any host; nothing ready and no timer
+│                  raises Deadlock with every task's stack
 ├── fakeproc.py    a fake /proc and a fake /sys/class/drm: processes (stat with a
 │                  starttime, smaps_rollup, one DRM client per pid) in trees,
 │                  cards whose mem_info_vram_used is the world's own truth and

@@ -23,6 +23,7 @@ import contextvars
 import json
 import signal
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,11 +67,14 @@ class FakeClock:
     the loop, and advance() jumps a TTL or a queue timeout at once.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, now: Callable[[], float] = time.time, tick: float = 0.0) -> None:
+        self.now = now # a virtual loop's time(), for a run that must not depend on the host's speed
+        self.tick = tick # each read costs this long: virtual time stands still while code runs
         self.offset = 0.0
 
     def __call__(self) -> float:
-        return time.time() + self.offset
+        self.offset += self.tick
+        return self.now() + self.offset
 
     def advance(self, seconds: float) -> None:
         assert seconds >= 0, "the clock never goes back"
