@@ -237,6 +237,34 @@ def resident_bytes(paths: list[Path | str]) -> tuple[int, int, list[str]]:
     return resident, total, missing
 
 
+def drop_cache(paths: list[Path | str]) -> list[str]:
+    """
+    Asks the kernel to drop the given files' pages from the page cache (POSIX_FADV_DONTNEED)
+
+    Only clean pages nothing maps are dropped, so a model's files go cold once
+    its replicas are gone; on tmpfs nothing drops (the pages are the file).
+    Read access is enough. Missing or unreadable files are reported, not raised.
+
+    Args:
+        paths: The files to drop (model_files' output)
+
+    Returns:
+        The paths that could not be opened
+    """
+    missing: list[str] = []
+    for path in paths:
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+        except OSError:
+            missing.append(str(path))
+            continue
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    return missing
+
+
 def model_files(model_id: str, config: LoadedConfig) -> list[Path]:
     """
     Resolve a model's weight files from its config.

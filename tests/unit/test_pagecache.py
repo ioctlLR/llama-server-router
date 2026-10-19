@@ -158,6 +158,20 @@ def test_dontneed_drops_residency(pc, disk_dir: Path) -> None:
         time.sleep(0.1)
 
 
+def test_drop_cache_drops_residency_and_reports_missing(pc, disk_dir: Path) -> None:
+    """drop_cache is the DONTNEED above over a file list; a missing file is reported, not raised"""
+    f = disk_dir / "cold.gguf"
+    f.write_bytes(os.urandom(DROP_SIZE))
+    os.sync()
+    with open(f, "rb") as fh:
+        fh.read()
+    assert pc.drop_cache([f, disk_dir / "absent.gguf"]) == [str(disk_dir / "absent.gguf")]
+    deadline = time.monotonic() + DROP_DEADLINE_S
+    while pc.resident_bytes([f])[0] >= DROP_SIZE:
+        assert time.monotonic() < deadline, "drop_cache never dropped residency"
+        time.sleep(0.1)
+
+
 def test_directory_sums_its_files_recursively(pc, tmp_path: Path) -> None:
     """A directory's total and residency are the sums over every file under it"""
     (tmp_path / "models").mkdir()

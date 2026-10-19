@@ -1522,10 +1522,14 @@ table shows so far (successful loads):
     `HEALTH_CHECK_INTERVAL` and `LOAD_POLL_INTERVAL` default to 0.1 s (and
     `examples/router.toml` says so). A deployed `router.toml` that sets them
     to 1.0 keeps the old quantization until it is edited.
-  - Collection (open): `benchmark-prompt-cache.py` reloads through `/models/unload` +
-    `/models/load`. Those get a 409 while any lease pins the model, and
-    under P2.8-3 they need an admin key. Cold is `POSIX_FADV_DONTNEED` on
-    `model_files`, which also misses Flash-Next's second shard until the fix.
+  - Collection: `scripts/benchmark-load-cost.py` (2026-10-18), not
+    `benchmark-prompt-cache.py`, whose reloads are only its own reset. Warm
+    and cold unload/load cycles per model through the admin routes (a 409
+    while a lease pins a model in the way; it needs an admin key), cold by
+    `POSIX_FADV_DONTNEED` on `model_files` (`pagecache.drop_cache`) for the
+    mmap'd llama.cpp models only, and the table built from the router's own
+    rows with `wait_s` taken out. Open: running it on the box once this
+    branch is deployed.
 
 **Exit criteria**
 
