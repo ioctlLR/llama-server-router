@@ -945,7 +945,9 @@ class LLMRouter:
 
         Per GPU status; per configured model its state (ready, loading,
         unloaded), engine, GPUs, ports, in-flight, slots, queued and leases
-        (model_snapshot's fields for resident or leased models), and the
+        (model_snapshot's fields for resident or leased models), protected
+        while a swap may not evict it and waiting_for while its own load waits
+        on protected models (P2.9, both absent otherwise), and the
         rolling rates of its last requests (recent_rates, None while the
         history cannot be read); the request
         queue's depth and the lease queue; each ready replica's live stats.
@@ -960,6 +962,7 @@ class LLMRouter:
         """
         snapshot = self.model_snapshot()
         queued = self.scheduler.queued_by_model()
+        waiting = self.scheduler.waiting_on_protection()
         rates = await self.recent_rates()
         config = self.config
         window = self._footprint_window()
@@ -978,6 +981,9 @@ class LLMRouter:
                 "queued": queued.get(mid, 0),
                 "idle_s": snap.get("idle_s"),
                 "leases": snap.get("leases", []),
+                # P2.9: what protects it from a swap, and the protected models its own load waits on
+                **({"protected": snap["protected"]} if "protected" in snap else {}),
+                **({"waiting_for": waiting[mid]} if mid in waiting else {}),
                 "recent": rates.get(mid),
                 # measured_vram_p95_mib is per replica, like projected_vram_mib
                 # and the correction (the window's per-replica VRAM)
@@ -1073,6 +1079,12 @@ class LLMRouter:
                 queued.get(mid, 0), model=mid)
             add("llama_router_model_replicas", "gauge", "The model's ready replicas.",
                 sum(1 for r in ready if r.model == mid), model=mid)
+            add("llama_router_model_protected", "gauge", "1 while a swap may not evict the model (P2.9).",
+                int("protected" in snapshot["models"].get(mid, {})), model=mid)
+        for mid, seconds in sorted(self.scheduler.held_idle_seconds().items()):
+            add("llama_router_protection_held_idle_seconds_total", "counter",
+                "Seconds a protection of the model held a load back while the model had nothing in flight.",
+                round(seconds, 3), model=mid)
         now_leases = self.lease_listing()
         for state in ("queued", "granted", "expired", "revoked", "released"):
             add("llama_router_leases", "gauge", "Model leases the router remembers, by state.",

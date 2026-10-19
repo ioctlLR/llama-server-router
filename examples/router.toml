@@ -13,6 +13,13 @@ MAX_MODELS_PER_GPU = 1
 EVICTION_POLICY = "lru"
 QUEUE_FORCE_LOAD_TIMEOUT = 300.0
 QUEUE_HEAD_GRACE = 0.0
+# P2.9: a swap may not evict a protected model. Every resident is protected
+# while it has requests queued or in flight and for EVICTION_GRACE seconds
+# after; a model swapped out and loaded again within EVICTION_COOLDOWN seconds
+# is protected the same way from when it is ready. No load waits on one
+# protection longer than EVICTION_COOLDOWN; 0 turns it all off.
+EVICTION_COOLDOWN = 0.0
+EVICTION_GRACE = 0.0
 HEALTH_CHECK_INTERVAL = 0.1
 HEALTH_CHECK_TIMEOUT = 30.0
 UNLOAD_POLL_INTERVAL = 0.5

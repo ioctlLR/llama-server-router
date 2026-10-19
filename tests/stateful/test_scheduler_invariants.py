@@ -35,7 +35,14 @@ invariants the scheduler's prose promises:
   replica passed the eviction gate); no two granted leases conflict; an expired
   lease is not honored (the pinned set is the live granted leases, by the clock);
   a queued lease is granted once nothing conflicts with it (no granted lease and
-  no lease queued ahead of it, by the scheduler's one conflict rule).
+  no lease queued ahead of it, by the scheduler's one conflict rule), or, with
+  load, once no protection holds its load back;
+- P2.9's protections, with an eviction cooldown and grace on (ProtectionMachine,
+  time passing on the virtual loop as well as jumping): a swap never evicts a
+  protected model unless an override let it (a forced load the sequence made, the
+  force-load timeout, a reload); no protection outlives its deadline or its
+  grace, so no load waits on one protection longer than EVICTION_COOLDOWN; and a
+  drain still finishes, so a deferred load is never stranded.
 
 The explicit tests at the bottom pin the sequences the plan calls out: a client
 that cancels while its model is loading, a crash that reloads on the next
@@ -317,8 +324,31 @@ def check_lease_invariants(ctx: InprocRouter) -> None:
     held |= set(view["reload_holds"])
     for lease in [l for l in leases if l["state"] == "queued" and l["live"]]:
         hit = sched.lease_conflicts(lease["model"], set(), held)
-        assert hit, f"queued lease on {lease['model']} conflicts with nothing and was not granted: {leases}"
+        # P2.9: a lease with load also queues while a protection holds its load back. A crash ends a
+        # protection unseen until something reaps (lazily, by design): the sweeper's next pass, at most
+        # LEASE_SWEEP_S later, grants it, so a model with a dead, unreaped replica still counts here.
+        dead = {r["model"] for r in view["replicas"].values() if not r["alive"]}
+        protected = lease["load"] and set(lease["protected_by"]) & (set(view["protected"]) | dead)
+        assert hit or protected, f"queued lease on {lease['model']} conflicts with nothing and was not granted: {leases}"
         held.add(lease["model"])
+
+
+def check_protection_invariants(ctx: InprocRouter) -> None:
+    """No protection outlives its deadline or its grace (P2.9)"""
+    sched = ctx.router.scheduler
+    view = sched.inspect()
+    now = ctx.clock()
+    cooldown = sched.settings.EVICTION_COOLDOWN
+    if cooldown <= 0:
+        assert not view["protected"], view["protected"]
+        return
+    for model, p in view["protected"].items():
+        assert p["until"] is None or now < p["until"] + 1e-3, f"{model} protected past its deadline: {p}"
+        assert p["idle_until"] is None or now < p["idle_until"] + 1e-3, f"{model} protected past its grace: {p}"
+        assert p["idle_until"] is None or p["idle_until"] <= now + sched.settings.EVICTION_GRACE + 1e-3, p
+        # A load that has wanted its room for EVICTION_COOLDOWN no longer waits on it.
+        wanted = view["room_wanted"].get(model)
+        assert wanted is None or now - wanted < cooldown + 1e-3, f"{model} held a load back {now - wanted:.1f}s"
 
 
 class SchedulerMachine(RuleBasedStateMachine):
@@ -340,6 +370,7 @@ class SchedulerMachine(RuleBasedStateMachine):
         self.holders = 0
         self.open_lease_requests: list[tuple[str, bool]] = [] # (lease id, counted): requests carrying its header
         self.gate_violations: list[str] = []
+        self.forced: set[str] = set() # P2.9: the models this sequence force-loaded (an override of a protection)
         self._watch_evictions()
 
     def _watch_evictions(self) -> None:
@@ -348,6 +379,16 @@ class SchedulerMachine(RuleBasedStateMachine):
         orig_gate, orig_kill = sched._clear_to_evict, sched._kill_replica
 
         def gate(models: Any, *, force: bool, why: str, **kw: Any) -> None:
+            # P2.9: a swap (a load's eviction) passes a protected model only under an override the
+            # scheduler named at its gate, and a forced load's override is one this sequence asked for.
+            if why.startswith("a forced load of "):
+                protected = set(sched.protected_models()) & set(models)
+                over = sched._overriding
+                if protected:
+                    if over is None or not protected <= over[2]:
+                        self.gate_violations.append(f"swap evicted protected {sorted(protected)} ({why})")
+                    elif over[0] == "a forced load" and over[1] not in self.forced:
+                        self.gate_violations.append(f"forced override of {sorted(protected)} nobody asked for")
             # **kw: the gate's later keywords (f6dea37's `by`); a TypeError here is swallowed by the
             # router's load path, so every evicting load failed quietly while this wrapper lagged
             orig_gate(models, force=force, why=why, **kw)
@@ -380,6 +421,8 @@ class SchedulerMachine(RuleBasedStateMachine):
 
     @rule(model=st.sampled_from(MODEL_IDS), force=st.booleans())
     def api_load(self, model: str, force: bool) -> None:
+        if force:
+            self.forced.add(model)
         self.ops.append(self.ctx.loop.create_task(self.ctx.router.load_model(model, force=force)))
         self.ctx.settle()
 
@@ -616,6 +659,7 @@ class SchedulerMachine(RuleBasedStateMachine):
     def always(self) -> None:
         check_invariants(self.ctx)
         check_lease_invariants(self.ctx)
+        check_protection_invariants(self.ctx)
         self.check_leased_replicas()
         self.recorder.check()
         self.check_rollbacks()
@@ -625,15 +669,51 @@ class SchedulerMachine(RuleBasedStateMachine):
         event(f"replicas spawned: {min(len(spawned), 6)}")
         event(f"replicas killed by the router: {min(sum(1 for c in spawned if c.signals), 6)}")
         event(f"crashed: {min(sum(1 for c in spawned if c.returncode == 137), 3)}")
-        for op in self.ops:
-            if op.done() and not op.cancelled():
-                op.exception() # a load that failed before any drain retrieved it is not an unraised-exception warning
-        self.ctx.close(self.reqs)
+        try:
+            self.ctx.close(self.reqs)
+        finally:
+            for op in self.ops:
+                if op.done() and not op.cancelled():
+                    op.exception() # a load that failed (or that stop() ended) is not an unraised-exception warning
 
 
 class TwoPerGpuMachine(SchedulerMachine):
     """The same rules with two residents allowed per GPU, so loads and generations overlap on one GPU"""
     SETTINGS = {"MAX_MODELS_PER_GPU": 2}
+
+
+class ProtectionMachine(SchedulerMachine):
+    """
+    The same rules with P2.9's protections on, and time passing on the loop (graces and deadlines lapse by themselves)
+
+    Short enough that a drain (wait_quiet's QUIET_TIMEOUT of virtual time)
+    outlasts any one protection: a deferred load that never ran would fail it.
+    """
+    SETTINGS = {"EVICTION_COOLDOWN": 6.0, "EVICTION_GRACE": 2.0}
+
+    @rule(seconds=st.sampled_from([0.5, 1.5, 3.0, 7.0]))
+    def let_time_pass(self, seconds: float) -> None:
+        self.ctx.settle(seconds)
+
+    @rule(target=SchedulerMachine.requests,
+          pair=st.sampled_from([("A", "B"), ("B", "A"), ("C", "S"), ("S", "C"), ("A", "D"), ("D", "C")]),
+          gap=st.sampled_from([0.0, 1.0]))
+    def alternate(self, pair: tuple[str, str], gap: float) -> Any:
+        """Two users on models that share a GPU, one right after the other: the second waits on the first's grace"""
+        first = self.ctx.send(pair[0])
+        self.ctx.settle(gap or SETTLE)
+        second = self.ctx.send(pair[1])
+        self.reqs += [first, second]
+        self.ctx.settle()
+        return multiple(first, second)
+
+    @invariant()
+    def count_protections(self) -> None:
+        view = self.ctx.router.scheduler.inspect()
+        if view["protected"]:
+            event("protection: some model protected")
+        if view["waiting_on_protection"]:
+            event("protection: a load held back")
 
 
 MACHINE_SETTINGS = settings(
@@ -644,6 +724,8 @@ TestSchedulerInvariants = SchedulerMachine.TestCase
 TestSchedulerInvariants.settings = MACHINE_SETTINGS
 TestTwoPerGpuInvariants = TwoPerGpuMachine.TestCase
 TestTwoPerGpuInvariants.settings = MACHINE_SETTINGS
+TestProtectionInvariants = ProtectionMachine.TestCase
+TestProtectionInvariants.settings = MACHINE_SETTINGS
 
 
 # Explicit sequences the plan names.
@@ -720,6 +802,17 @@ def test_failed_load_fails_the_request_and_frees_the_gpu(ctx: InprocRouter) -> N
     assert not snap.gpus[0].writer and not snap.gpus[0].swapping
     assert "B" not in {r.model for r in snap.replicas.values()}
     check_invariants(ctx)
+
+
+def test_unload_after_one_replica_crashed_leaves_none_tracked(ctx: InprocRouter) -> None:
+    """An unload reaps first: a crashed sibling of the replicas it kills is not left tracked behind an ok row"""
+    recorder = LoadEventChecks(ctx.router, ctx.world, ctx.loop)
+    wait_quiet(ctx, [], [ctx.send("A")])
+    ctx.crash(sorted(ctx.router.model_ports("A"))[0])
+    op = ctx.loop.create_task(ctx.router.unload_model("A"))
+    wait_quiet(ctx, [op], [])
+    recorder.check()
+    assert not ctx.router.scheduler.state.replicas
 
 
 def test_strata_replica_is_signalled_as_a_group(ctx: InprocRouter) -> None:
@@ -1343,3 +1436,212 @@ def test_views_are_read_only(ctx: InprocRouter) -> None:
     ctx.router.scheduler.poke_leases()
     ctx.settle()
     assert first.state.value == "expired" and queued.state.value == "granted"
+
+
+# P2.9: protections (two models sharing GPU 0, a 30 s cooldown and a 10 s grace; time passes on the virtual loop)
+
+P29_MODELS: dict[str, dict[str, Any]] = {"X": {"instances": 1, "gpus": [0]}, "Y": {"instances": 1, "gpus": [0]}}
+P29 = {"EVICTION_COOLDOWN": 30.0, "EVICTION_GRACE": 10.0}
+
+
+@pytest.fixture
+def pctx() -> InprocRouter:
+    router = InprocRouter(P29_MODELS, P29)
+    try:
+        yield router
+    finally:
+        router.close()
+
+
+def _until(ctx: InprocRouter, check: Any, limit: float = 5.0) -> None:
+    """Runs the loop (virtual time) until check() holds"""
+    async def wait() -> None:
+        deadline = ctx.loop.time() + limit
+        while not check():
+            assert ctx.loop.time() < deadline, f"timed out after {limit}s: {ctx.router.scheduler.inspect()}"
+            await asyncio.sleep(0.01)
+    ctx.run(wait())
+
+
+def _served(ctx: InprocRouter, model: str) -> Req:
+    req = ctx.send(model)
+    _until(ctx, req.future.done)
+    assert req.future.result().status_code == 200
+    return req
+
+
+def _row(ctx: InprocRouter, model: str) -> dict[str, Any]:
+    return ctx.run(ctx.router.status_report(stats=False))["models"][model]
+
+
+def _resident(ctx: InprocRouter) -> set[str]:
+    return ctx.router.scheduler.state.ready_models()
+
+
+def _send_with(ctx: InprocRouter, model: str, **extra: Any) -> Req:
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": "ping"}]})
+    envelope = {"path": "/v1/chat/completions", "method": "POST", "body": body,
+                "headers": {"content-type": "application/json"}, "is_streaming": False, "model": model, **extra}
+    return Req(model, False, ctx.run(ctx.router.add_request(envelope)))
+
+
+def test_protections_are_off_by_default() -> None:
+    """With EVICTION_COOLDOWN at 0 a swap happens at once, however recently the resident served"""
+    ctx = InprocRouter(P29_MODELS)
+    try:
+        _served(ctx, "X")
+        _served(ctx, "Y")
+        assert _resident(ctx) == {"Y"} and "protected" not in _row(ctx, "Y")
+    finally:
+        ctx.close()
+
+
+def test_grace_keeps_a_resident_across_a_gap_and_its_queue_drains_first(pctx: InprocRouter) -> None:
+    """An agent's gap shorter than the grace keeps its model; its next turn goes ahead of the waiting load"""
+    _served(pctx, "X")
+    pctx.settle(3.0) # a tool call
+    y = pctx.send("Y")
+    pctx.settle(0.5)
+    assert not y.future.done() and _resident(pctx) == {"X"}
+    row = _row(pctx, "X")
+    assert row["protected"]["reason"] == "grace" and row["protected"]["until"] is not None
+    assert _row(pctx, "Y")["waiting_for"] == ["X"]
+    _served(pctx, "X") # the next turn, behind Y in the queue, is served first
+    ended = pctx.clock()
+    assert not y.future.done() and _resident(pctx) == {"X"}
+    _until(pctx, y.future.done, limit=15.0)
+    waited = pctx.clock() - ended
+    assert P29["EVICTION_GRACE"] - 0.5 <= waited <= P29["EVICTION_GRACE"] + 1.0, waited
+    assert _resident(pctx) == {"Y"}
+    held = pctx.router.scheduler.held_idle_seconds()["X"]
+    assert held >= P29["EVICTION_GRACE"] - 0.5, held # the GPU held X idle while Y waited
+
+
+def test_the_deadline_bounds_the_wait_on_a_busy_model(pctx: InprocRouter) -> None:
+    """A model with demand all the time is protected only until EVICTION_COOLDOWN after a load first wanted its room"""
+    pctx.world.hold_chat("X")
+    x = pctx.send("X")
+    pctx.settle(0.5)
+    y = pctx.send("Y")
+    pctx.settle(25.0)
+    assert not y.future.done() and _row(pctx, "X")["protected"]["reason"] == "grace"
+    pctx.settle(6.0) # past the deadline: no longer protected, but its request still drains first
+    assert "protected" not in _row(pctx, "X") and "waiting_for" not in _row(pctx, "Y")
+    assert not y.future.done()
+    pctx.world.release_chat("X")
+    _until(pctx, y.future.done)
+    assert x.future.done() and _resident(pctx) == {"Y"}
+
+
+def test_a_model_swapped_back_within_the_window_gets_a_cooldown(pctx: InprocRouter) -> None:
+    """Evicted by a swap and loaded again within EVICTION_COOLDOWN: its deadline runs from when it is ready"""
+    _served(pctx, "X")
+    pctx.settle(11.0) # X's grace lapses
+    _served(pctx, "Y") # swaps X out
+    x = pctx.send("X") # waits out Y's grace, then swaps X back within the window
+    _until(pctx, x.future.done, limit=15.0)
+    ready = pctx.clock()
+    row = _row(pctx, "X")
+    assert row["protected"]["reason"] == "cooldown", row
+    assert abs(row["protected"]["until"] - (ready + P29["EVICTION_COOLDOWN"])) < 1.0, row
+    pctx.world.hold_chat("X")
+    pctx.send("X") # demand all along
+    pctx.settle(20.0)
+    y = pctx.send("Y") # a grace's deadline would run 30 s from here; the cooldown's runs from ready
+    pctx.settle(5.0)
+    assert _row(pctx, "Y")["waiting_for"] == ["X"]
+    pctx.settle(6.0)
+    assert "protected" not in _row(pctx, "X") and not y.future.done() # its request still drains first
+    pctx.world.release_chat("X")
+    _until(pctx, y.future.done)
+    assert _resident(pctx) == {"Y"}
+
+
+def test_an_explicit_unload_overrides_a_protection(pctx: InprocRouter) -> None:
+    _served(pctx, "X")
+    y = pctx.send("Y")
+    pctx.settle(1.0)
+    assert not y.future.done() and "protected" in _row(pctx, "X")
+    op = pctx.loop.create_task(pctx.router.unload_model("X"))
+    _until(pctx, lambda: op.done() and y.future.done(), limit=1.0)
+    op.result()
+    assert _resident(pctx) == {"Y"}
+
+
+def test_an_explicit_load_waits_and_a_forced_one_overrides(pctx: InprocRouter) -> None:
+    _served(pctx, "X")
+    op = pctx.loop.create_task(pctx.router.load_model("Y"))
+    pctx.settle(1.0)
+    assert not op.done() and _resident(pctx) == {"X"}
+    row = _row(pctx, "Y")
+    assert row["state"] == "loading" and row["waiting_for"] == ["X"], row
+    _until(pctx, op.done, limit=15.0) # X's grace lapses
+    assert op.result() is True and _resident(pctx) == {"Y"}
+    _served(pctx, "X") # Y never served a request, so nothing protects it
+    forced = pctx.loop.create_task(pctx.router.load_model("Y", force=True))
+    _until(pctx, forced.done, limit=1.0)
+    assert forced.result() is True and _resident(pctx) == {"Y"}
+
+
+def test_a_lease_ending_ends_the_grace(pctx: InprocRouter) -> None:
+    """The last lease on a model released, with no demand outside it: its grace ends at once"""
+    lease = pctx.run(pctx.router.acquire_lease("X", "agent", 60.0)).lease
+    req = _send_with(pctx, "X", lease=lease.id)
+    _until(pctx, req.future.done)
+    assert "protected" in _row(pctx, "X")
+    pctx.router.release_lease(lease.id)
+    assert "protected" not in _row(pctx, "X")
+    _served(pctx, "Y") # at once: nothing protects X
+    assert _resident(pctx) == {"Y"}
+
+
+def test_demand_outside_the_lease_keeps_the_grace(pctx: InprocRouter) -> None:
+    """Another client used the model within the grace: the lease's holder is done, that client may not be"""
+    lease = pctx.run(pctx.router.acquire_lease("X", "agent", 60.0, key="esa")).lease
+    _until(pctx, _send_with(pctx, "X", lease=lease.id).future.done)
+    _until(pctx, _send_with(pctx, "X", key="esa").future.done) # the lease's own key: not outside
+    pctx.router.release_lease(lease.id)
+    assert "protected" not in _row(pctx, "X")
+    lease = pctx.run(pctx.router.acquire_lease("X", "agent", 60.0)).lease
+    _until(pctx, _send_with(pctx, "X", lease=lease.id).future.done)
+    _served(pctx, "X") # someone else
+    pctx.router.release_lease(lease.id)
+    assert _row(pctx, "X")["protected"]["reason"] == "grace"
+
+
+def test_a_queued_lease_with_load_waits_for_the_protection(pctx: InprocRouter) -> None:
+    _served(pctx, "X")
+    lease = pctx.run(pctx.router.acquire_lease("Y", "agent", 60.0, queue=True, load=True)).lease
+    pctx.settle(0.5)
+    assert lease.state.value == "queued"
+    assert {"holder": "protection", "model": "X"} in pctx.router.lease_view(lease)["ahead"]
+    entry = pctx.router.model_snapshot()["lease_queue"][0]
+    assert entry["waiting_for"] == ["X"] and entry["protected"] == ["X"]
+    _until(pctx, lambda: lease.state.value == "granted" and _resident(pctx) == {"Y"}, limit=15.0)
+
+
+def test_a_reload_lowering_the_cooldown_applies_at_once(pctx: InprocRouter) -> None:
+    _served(pctx, "X")
+    y = pctx.send("Y")
+    pctx.settle(1.0)
+    assert not y.future.done()
+    pctx.edit_router(lambda d: d["router"].__setitem__("EVICTION_COOLDOWN", 0.0))
+    op = pctx.reload()
+    _until(pctx, lambda: op.done() and y.future.done(), limit=2.0)
+    assert _resident(pctx) == {"Y"}
+
+
+def test_a_queued_lease_waits_no_longer_than_the_deadline(pctx: InprocRouter) -> None:
+    """A busy protected model holds a lease's load back for EVICTION_COOLDOWN, not for as long as its demand lasts"""
+    pctx.world.hold_chat("X")
+    x = pctx.send("X")
+    pctx.settle(0.5)
+    lease = pctx.run(pctx.router.acquire_lease("Y", "agent", 300.0, queue=True, load=True)).lease
+    for _ in range(5): # demand all along, and the sweeper re-reading the queue at every step
+        pctx.settle(5.0)
+        pctx.router.scheduler.poke_leases()
+        assert lease.state.value == "queued"
+    pctx.settle(6.0) # past the deadline
+    assert lease.state.value == "granted" and "protected" not in _row(pctx, "X")
+    pctx.world.release_chat("X")
+    _until(pctx, lambda: x.future.done() and _resident(pctx) == {"Y"})

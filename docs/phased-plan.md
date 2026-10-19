@@ -42,7 +42,8 @@ merged 2026-10-18 (`4a918ed`, not deployed), and **P3-5 merged 2026-10-18**
 (the engine-reported terms and log parsers; see P3), P3-6 to P3-8 built (the footprint served, the fit diff script, the dashboard and docs; see P3). **Next: deploy, then the exit checks and P3-7's hardware run.** P2.9
 (the eviction cooldown, before P4) was refined 2026-10-19 (thrash measured
 as wasted GPU time, a grace period for every resident, leases as a done
-signal) and is ready to build. The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
+signal) and built the same day (branch `p2-9-cooldown`, off by default); its
+thrash test on the box, which picks the defaults, is open. The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
 P4, P5) were re-checked against the code on 2026-10-18 and their sections
 rewritten where the recent work moved their assumptions; each says what
 changed.
@@ -1218,6 +1219,19 @@ demand).
 | Visibility | `/status`'s model row carries `protected` (absent when not): `reason` (`grace` or `cooldown`), `until` (the deadline, null while nothing waits on a grace) and `idle_until` (when the grace lapses, null while it has demand). A request or a lease held back by one says so in `waiting_for`. The log has a line per protection started, ended (with why and its held-idle seconds) and overridden, and `/metrics` counts held-idle seconds |
 | Defaults | `EVICTION_COOLDOWN` 0 (off) and `EVICTION_GRACE` both picked by the thrash test. The history's gaps are the starting points for the grace: 5 s, 15 s, 60 s |
 
+**Where it stands (2026-10-19).** Built on `p2-9-cooldown`, off by default
+(`EVICTION_COOLDOWN = 0`): the stateful and contract exit criteria pass
+(`ProtectionMachine` and the explicit sequences in
+`tests/stateful/test_scheduler_invariants.py`, `tests/contract/test_protections.py`).
+The done signal is pinned by explicit sequences rather than by the machine,
+whose requests carry no lease. Choices the build made where this section was
+silent: an explicit load without `force` waits for the protection, holding
+nothing; a config reload's own loads override a protection (an operator's
+act, like an unload); a cooldown nobody waited through ends at its own
+deadline and the model is a plain resident from then; a deadline started by
+a waiting load is dropped once no load wants that room, so a later waiter
+starts a new one. Open: the thrash test on the box, which picks both defaults.
+
 **Scope**
 - `EVICTION_GRACE` is declared in `config.py`'s `[router]` settings
   (`NonNegativeFloat`, seconds) with the README, `examples/router.toml` and
@@ -1928,7 +1942,7 @@ being empty.
 | P2.8-1 router chat UI, dashboard, `/status`, `/metrics` | deployed | low (new read paths, UI) | one UI for both engines; the fleet's `/status` | P2.8-2 |
 | P2.8-2 `/instance` retired | deployed | low | no pass-through to a replica left | P2.8-3 |
 | P2.8-3 router API keys, two scopes, UI behind a proxy | deployed (the router's own user reverted; it runs as the operator's user) | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
-| P2.9 eviction cooldown and grace | refined 2026-10-19, not started | mid (a new deferral in the planner) | two agentic users stop wasting GPU time on swaps | — (P4 inherits it) |
+| P2.9 eviction cooldown and grace | built 2026-10-19 (off by default); the thrash test and defaults open | mid (a new deferral in the planner) | two agentic users stop wasting GPU time on swaps | — (P4 inherits it) |
 | P3 footprint, advisory | P3-0 to P3-8 deployed, P3-7's hardware run done; exit checks on live traffic open | low | earns the confidence P4 needs | P4 |
 | P3.5 reload cost | cost table measured 2026-10-18; offload vs engine and Coder-Next's noise open | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | not started | high | the actual feature | P5 |

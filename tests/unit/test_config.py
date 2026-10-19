@@ -83,7 +83,7 @@ def test_defaults_match_the_documented_ones(tmp_path: Path) -> None:
     loaded = load_config(write(tmp_path))
     s = loaded.router
     assert (s.MAX_MODELS_PER_GPU, s.EVICTION_POLICY, s.QUEUE_HEAD_GRACE, s.QUEUE_FORCE_LOAD_TIMEOUT) == (1, "lru", 0.0, 300.0)
-    assert s.EVICTION_COOLDOWN == 0.0 and s.STRICT_OPENAI_MODELS is False and s.api_port == 8000
+    assert s.EVICTION_COOLDOWN == 0.0 and s.EVICTION_GRACE == 0.0 and s.STRICT_OPENAI_MODELS is False and s.api_port == 8000
     m = loaded.models["M"]
     assert (m.engine, m.instances, m.gpus, m.is_strata) == ("llama", 1, [0], False)
     assert loaded.models_dict() == {"M": {}}
