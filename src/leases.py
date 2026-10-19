@@ -67,7 +67,8 @@ class Lease:
 
     last_used is the last request that carried the lease's X-Router-Lease
     header (idle_s counts from it; renewing is not using). blocked_by is, for a
-    queued lease, the models whose leases hold it in the queue at the last sweep.
+    queued lease, the models whose leases hold it in the queue at the last sweep,
+    and protected_by the protected models its load would evict (P2.9).
     active counts the requests carrying its header that are in flight;
     load_pending is set from a grant with load until that load settles.
     """
@@ -86,6 +87,7 @@ class Lease:
     reason: str | None = None # why a revoked lease was revoked
     revoked_by: RevokedBy | None = None # the same, as a code the holder can switch on
     blocked_by: frozenset[str] = frozenset()
+    protected_by: frozenset[str] = frozenset() # P2.9: for a queued lease with load, the protected models its load waits on
     active: int = 0
     load_pending: bool = False
     key: str | None = None # the name of the router API key that took it (P2.8-3), beside the client's holder
@@ -158,6 +160,7 @@ class LeaseTable:
         lease.reason = reason
         lease.revoked_by = revoked_by
         lease.blocked_by = frozenset()
+        lease.protected_by = frozenset()
         self.bump()
 
     def expire(self, now: float) -> list[Lease]:

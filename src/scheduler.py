@@ -38,6 +38,17 @@ The decisions are the ones the README describes, unchanged by this module:
   force-load timeout, and orders the FIFO lease queue. Every eviction passes
   _clear_to_evict, synchronously before its kills. Expiry is a task of the
   owner's group; a lease past its TTL is never honored, swept or not.
+- Protections (P2.9, off while EVICTION_COOLDOWN is 0): a swap may not evict
+  a protected model. A resident is protected while it has demand (requests
+  queued for it or in flight on it) and for EVICTION_GRACE seconds after; a
+  model swapped out and loaded again within EVICTION_COOLDOWN is protected the
+  same way from when it is ready (a cooldown). No load waits on one protection
+  longer than EVICTION_COOLDOWN, and a lease ending with no demand outside it
+  ends the grace. A protection is read from the state on the clock
+  (protection()), never stored, and one gate (_settle_protections, beside the
+  lease gate) checks every swap's evictions: a request's load is deferred while
+  the protected model's queue drains ahead of it, an explicit or lease load
+  waits, and a forced load, the force-load timeout and a reload override it.
 """
 
 from __future__ import annotations
@@ -89,6 +100,44 @@ class UnknownModel(ValueError):
 
 class LeaseEnded(RuntimeError):
     """A grant's load dropped under the GPUs' lease: no live lease wants its model any more (no load, no row)."""
+
+
+class ModelProtected(RuntimeError):
+    """A swap's eviction of a protected model, refused at the gate: the load waits or is deferred (P2.9)"""
+
+    def __init__(self, model_id: str, blockers: dict[str, Protection]) -> None:
+        super().__init__(f"loading {model_id} would evict protected {', '.join(sorted(blockers))}")
+        self.blockers = blockers
+
+
+@dataclass(frozen=True)
+class Protection:
+    """
+    Why a swap may not evict a model now (P2.9)
+
+    reason is "cooldown" (it was swapped out and came back within
+    EVICTION_COOLDOWN) or "grace"; until is its deadline (None while no load
+    waits on a grace), idle_until when its grace lapses (None while it has demand).
+    """
+    model: str
+    reason: str
+    until: float | None
+    idle_until: float | None
+
+    def view(self) -> dict[str, Any]:
+        r = lambda t: round(t, 3) if t is not None else None
+        return {"reason": self.reason, "until": r(self.until), "idle_until": r(self.idle_until)}
+
+
+@dataclass(frozen=True)
+class RoomWant:
+    """One load waiting for room: the model it loads, the residents it would evict, the protected ones among them"""
+    waiting: str
+    evict: frozenset[str]
+    blockers: frozenset[str] = frozenset()
+
+
+HEAD = "head" # the queue head's RoomWant token (an explicit load's is an object(), a lease's the Lease)
 
 
 class ModelLeased(RuntimeError):
@@ -146,6 +195,7 @@ class Envelope(TypedDict):
     is_streaming: NotRequired[bool]
     model: NotRequired[str]
     key: NotRequired[str] # the name of the router API key it came with (P2.8-3), recorded in history
+    lease: NotRequired[str] # the X-Router-Lease it carried, never forwarded: P2.9's done signal tells its demand apart
 
 
 # Streaming futures resolve with a queue of chunks then a None sentinel, non-streaming with a Response.
@@ -298,6 +348,17 @@ class Scheduler:
         self.leases = LeaseTable() # P2.7: in memory only
         self._lease_poke = asyncio.Event() # wakes the sweeper (a release, a stop, a test moving the clock)
         self._reload_holds: frozenset[str] = frozenset() # models a reload brings back: the lease queue waits for them
+        # P2.9: the loads waiting for room (token -> RoomWant), the protected models holding one back
+        # (since when, the idle seconds held so far, the start of the idle stretch running), the
+        # requests seen per model (time, key, lease) for the done signal, and what wakes a waiter.
+        self._room_wants: dict[object, RoomWant] = {}
+        self._held_since: dict[str, float] = {}
+        self._held_idle: dict[str, float] = {}
+        self._held_idle_mark: dict[str, float] = {}
+        self.held_idle_total: dict[str, float] = {} # per model, the finished protections' held-idle seconds
+        self._recent_demand: dict[str, list[tuple[float, str | None, str | None]]] = {}
+        self._protection_changed = asyncio.Event()
+        self._overriding: tuple[str, str, frozenset[str]] | None = None # (why, loading, models) at the gate, for tests
         # The engines' API key, drawn per start and never written anywhere: every replica is spawned
         # wanting it (replica_env) and only this scheduler's clients send it, so nothing else on the
         # host can reach a replica past the route table, the leases and the queue.
@@ -453,6 +514,11 @@ class Scheduler:
                 entry.future.set_exception(RouterStopping("Router is stopping"))
         self.state.clear()
         self._queue.clear()
+        self._room_wants.clear()
+        self._held_since.clear()
+        self._held_idle.clear()
+        self._held_idle_mark.clear()
+        self._recent_demand.clear()
         if self._preset_dir is not None:
             self._preset_dir.cleanup()
             self._preset_dir = None
@@ -510,8 +576,10 @@ class Scheduler:
                 # replica. Popped, not forgotten — the crash mark, not the times entry, carries
                 # the reload trigger.
                 self.state.times.pop(replica.model, None)
+                self.state.drop_protection(replica.model)
             replica.proc.signal(signal.SIGKILL) # an orphaned Strata engine would still hold VRAM
             self.state.remove(replica.port)
+            self._bump_protection() # a crash ends its model's protection: the waiters and the lease queue look again
 
     async def _start_replica(self, port: int, model_id: str) -> Replica | LoadFailure:
         """
@@ -645,20 +713,23 @@ class Scheduler:
         Which residents must go so model_id fits under MAX_MODELS_PER_GPU on each of its GPUs
 
         Oldest first per GPU (last request for lru, load time for fifo),
-        residents with queued demand later, pinned (leased) models last; models
-        on other GPUs untouched. The plan may still name a pinned model when
-        nothing else frees the room: lease_conflicts reads that as a conflict.
+        residents with queued demand later, protected models (P2.9) later still,
+        pinned (leased) models last; models on other GPUs untouched. The plan
+        may still name a pinned model when nothing else frees the room:
+        lease_conflicts reads that as a conflict, and a protected one the
+        protection gate reads as a wait.
         """
         age = self.state.ages(self.settings.EVICTION_POLICY)
         queued = {entry.model for entry in self._queue}
         pinned = frozenset(pinned)
+        protected = set(self._protected(loaded, self._clock())) if self.settings.EVICTION_COOLDOWN > 0 else set()
         evict: set[str] = set()
         for gpu in self.placement.gpus_of(model_id):
             residents = [m for m in loaded
                          if m != model_id and m not in evict and gpu in self.placement.gpus_of(m)]
             overflow = len(residents) - (self.settings.MAX_MODELS_PER_GPU - 1)
             if overflow > 0:
-                residents.sort(key=lambda m: (m in pinned, m in queued, age.get(m, 0.0)))
+                residents.sort(key=lambda m: (m in pinned, m in protected, m in queued, age.get(m, 0.0)))
                 evict.update(residents[:overflow])
         return evict
 
@@ -743,11 +814,70 @@ class Scheduler:
             ValueError: If model_id is not configured
             ModelLeased: If the load would evict a leased model and force is not set (force revokes those leases)
             RuntimeError: If no replica could be started
+
+        A load that would evict a protected model (P2.9) waits until the
+        protection ends; force overrides it.
         """
-        return await self._submit(self._load(model_id, "explicit", force=force, key=key))
+        return await self._submit(self._load_when_room(model_id, "explicit", force=force, key=key))
+
+    async def _load_when_room(self, model_id: str, trigger: str, *, force: bool = False,
+                              still_wanted: Callable[[], bool] | None = None, key: str | None = None,
+                              token: object | None = None) -> bool:
+        """
+        An explicit or a lease's load: waits, holding nothing, while its swap would evict a protected model
+
+        The wait is registered as a RoomWant for the whole call, so the
+        protections' deadline runs from the first moment it wanted the room,
+        across a retry when a protection came back between the wait and the
+        gate (ModelProtected). The model reads "loading" while it waits. force
+        overrides the protections, as it revokes leases. A lease's load passes
+        the lease as token: it takes over the RoomWant its queued lease held,
+        deadline and all.
+
+        Raises:
+            LeaseEnded: If still_wanted answers False while it waits
+        """
+        if force or model_id not in self.config.models:
+            return await self._load(model_id, trigger, force=force, still_wanted=still_wanted, key=key,
+                                    override="a forced load" if force else None)
+        token = object() if token is None else token
+        self.state.begin_loading(model_id)
+        try:
+            while True:
+                await self._wait_for_room(model_id, token, still_wanted)
+                try:
+                    return await self._load(model_id, trigger, still_wanted=still_wanted, key=key)
+                except ModelProtected:
+                    continue
+        finally:
+            self.state.end_loading(model_id)
+            self._drop_want(token)
+
+    async def _wait_for_room(self, model_id: str, token: object, still_wanted: Callable[[], bool] | None) -> None:
+        """Returns once a load of model_id would evict no protected model (or it is a lease conflict, which _load refuses)."""
+        logged = False
+        while True:
+            if model_id not in self.config.models:
+                return # _load answers UnknownModel
+            if still_wanted is not None and not still_wanted():
+                raise LeaseEnded(f"no live lease pins {model_id} any more")
+            now = self._clock()
+            self.reap_dead()
+            loaded = self.state.loaded_models()
+            pinned = self._pinned()
+            if model_id in loaded or self.lease_conflicts(model_id, loaded, pinned):
+                return
+            blockers = self._want_room(token, model_id, self._plan_evictions(model_id, loaded, pinned), now)
+            if not blockers:
+                return
+            if not logged:
+                print(f"[ROUTER] load of {model_id} waits: {', '.join(sorted(blockers))} protected", flush=True)
+                logged = True
+            await self._protection_wait(now)
 
     async def _load(self, model_id: str, trigger: str = "explicit", *, force: bool = False,
-                    still_wanted: Callable[[], bool] | None = None, key: str | None = None) -> bool:
+                    still_wanted: Callable[[], bool] | None = None, key: str | None = None,
+                    override: str | None = None) -> bool:
         """
         Loads model_id and records it (one loads row) through the record callback
 
@@ -759,10 +889,14 @@ class Scheduler:
         nothing, and neither does one refused as ModelLeased: the conflict is
         checked under the GPUs' lease before any work, and again just before the
         evictions (a lease granted during the residency read wins, unless forced).
+        A swap that would evict a protected model (P2.9) is refused there too,
+        unless override names why it may (a forced load, the force-load
+        timeout, a reload), also without a row.
 
         Raises:
             ValueError: If model_id is not configured
             ModelLeased: If it would evict a model a live lease pins, and force is not set
+            ModelProtected: If it would evict a protected model and override is None
             RuntimeError: If no replica could be started
         """
         # Guarded here, not only in load_model: the loop's inline load must not plan (and
@@ -806,6 +940,7 @@ class Scheduler:
                       flush=True)
                 # Again after the residency read's await: a lease granted meanwhile wins, unless forced.
                 self._settle_lease_conflicts(model_id, plan, force)
+                self._settle_protections(model_id, plan, override)
                 if plan.evict:
                     # One task per evicted model, its kills and its forget together, so the row
                     # records the evictions as they complete: a cancel mid-eviction records only
@@ -815,9 +950,13 @@ class Scheduler:
                     async def evict(mid: str) -> None:
                         await self._kill_model(mid, ports_by_model[mid], "swap", evicted_for=model_id, key=key)
                         self.state.forget(mid)
+                        self.state.swapped_out[mid] = self._clock() # a reload within EVICTION_COOLDOWN is a cooldown
                         evicted_done.append(mid)
 
-                    self._clear_to_evict(plan.evict, force=force, why=f"a forced load of {model_id}", by=RevokedBy.FORCE)
+                    try:
+                        self._clear_to_evict(plan.evict, force=force, why=f"a forced load of {model_id}", by=RevokedBy.FORCE)
+                    finally:
+                        self._overriding = None
                     evict_t0 = self._clock()
                     try:
                         async with asyncio.TaskGroup() as tg:
@@ -860,6 +999,8 @@ class Scheduler:
             self.reap_dead()
             if model_id in self.state.loaded_models():
                 self.state.mark_loaded(model_id, self._clock())
+                if model_id not in plan.loaded:
+                    self._mark_cooldown(model_id)
             print(f"[LOAD/UNLOAD SUCCESS] Successfully loaded {model_id}", flush=True)
             print(f"[LOAD CONFIRMATION] Loaded models: {self.state.loaded_models()}", flush=True)
             recorded = True
@@ -879,7 +1020,7 @@ class Scheduler:
         except Exception as exc:
             if plan is None and isinstance(exc, (UnknownModel, LeaseEnded)):
                 raise # removed by a reload, or no lease wants it, before it planned anything: no load, no row
-            if isinstance(exc, ModelLeased):
+            if isinstance(exc, (ModelLeased, ModelProtected)):
                 raise # refused before any eviction or spawn: no load happened, no row
             await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
                                                            "failed", str(exc), evicted_done, key,
@@ -890,6 +1031,7 @@ class Scheduler:
             if lease is not None:
                 await asyncio.shield(lease.release())
             self._wake.set()
+            self._bump_protection()
 
     def _settle_lease_conflicts(self, model_id: str, plan: LoadPlan, force: bool) -> None:
         """
@@ -930,6 +1072,235 @@ class Scheduler:
                 raise self._model_leased("unloading would evict", hit)
             self.revoke_leases(hit, why, by)
         self.state.evicting |= models
+
+    # Protections (P2.9)
+
+    def _demand(self, model_id: str) -> bool:
+        """Requests in flight on the model's replicas, or queued for it."""
+        return self._model_inflight(model_id) > 0 or any(e.model == model_id for e in self._queue)
+
+    def protection(self, model_id: str, now: float | None = None) -> Protection | None:
+        """
+        What protects model_id from a swap now, or None
+
+        Off while EVICTION_COOLDOWN is 0. A ready model is protected while it
+        has demand and for EVICTION_GRACE after its demand last went to zero,
+        unless its last lease ended since with no demand outside it (done_at).
+        The deadline ends it whatever the demand: EVICTION_COOLDOWN after a
+        cooldown reload became ready, or after a load first wanted its room,
+        whichever comes first. A cooldown nobody waited through is over at its
+        own deadline, and the model is a plain resident from then. Computed on
+        the clock with the current settings, so a lowered knob shortens what runs.
+        """
+        cooldown = self.settings.EVICTION_COOLDOWN
+        if cooldown <= 0 or model_id not in self.state.ready_models():
+            return None
+        now = self._clock() if now is None else now
+        ready_at = self.state.cooldown_ready.get(model_id)
+        wanted = self.state.room_wanted.get(model_id)
+        if ready_at is not None and now >= ready_at + cooldown:
+            if wanted is not None and wanted < ready_at + cooldown:
+                return None # the load waiting since the cooldown waited it out
+            ready_at = None
+        ends = [t + cooldown for t in (ready_at, wanted) if t is not None]
+        until = min(ends) if ends else None
+        if until is not None and now >= until:
+            return None
+        reason = "cooldown" if ready_at is not None else "grace"
+        if self._demand(model_id):
+            return Protection(model_id, reason, until, None)
+        idle = self.state.idle_since.get(model_id)
+        done = self.state.done_at.get(model_id)
+        if idle is None or (done is not None and done >= idle):
+            return None
+        idle_until = idle + self.settings.EVICTION_GRACE
+        if now >= idle_until:
+            return None
+        return Protection(model_id, reason, until, idle_until)
+
+    def _protected(self, models: Iterable[str], now: float) -> dict[str, Protection]:
+        found = {m: self.protection(m, now) for m in models}
+        return {m: p for m, p in found.items() if p is not None}
+
+    def protected_models(self) -> dict[str, Protection]:
+        """Every protected model now."""
+        return self._protected(self.state.ready_models(), self._clock())
+
+    def _why_unprotected(self, model_id: str, now: float) -> str:
+        """The log's reason a protection that held a load back is gone."""
+        if model_id not in self.state.ready_models():
+            return "no longer resident"
+        if self.protection(model_id, now) is not None:
+            return "nothing waits for its room"
+        if self.settings.EVICTION_COOLDOWN <= 0:
+            return "EVICTION_COOLDOWN is 0"
+        if self._demand(model_id):
+            return "its deadline passed"
+        idle, done = self.state.idle_since.get(model_id), self.state.done_at.get(model_id)
+        if idle is not None and done is not None and done >= idle:
+            return "its last lease ended"
+        if idle is not None and now >= idle + self.settings.EVICTION_GRACE:
+            return "its grace lapsed"
+        return "its deadline passed"
+
+    def _protection_ends(self, now: float) -> float | None:
+        """The next moment a protection may lapse on its own (a deadline or a grace), for the waiters' timers."""
+        times: list[float] = []
+        for p in self._protected(self.state.ready_models(), now).values():
+            times += [t for t in (p.until, p.idle_until) if t is not None and t > now]
+        return min(times) if times else None
+
+    def _mark_cooldown(self, model_id: str) -> None:
+        """A load just made model_id ready: a cooldown if a swap evicted it within EVICTION_COOLDOWN."""
+        now = self._clock()
+        self.state.room_wanted.pop(model_id, None) # a stale wait from before its eviction
+        out = self.state.swapped_out.get(model_id)
+        cooldown = self.settings.EVICTION_COOLDOWN
+        if out is not None and cooldown > 0 and now - out <= cooldown:
+            self.state.cooldown_ready[model_id] = now
+            print(f"[ROUTER] protection: {model_id} came back {now - out:.1f}s after its swap, "
+                  f"cooldown for {cooldown:g}s", flush=True)
+
+    def _want_room(self, token: object, waiting: str, evict: Iterable[str], now: float) -> dict[str, Protection]:
+        """
+        Registers a load waiting for room (or drops it, with nothing to evict); the protected models in its way
+
+        Registered first, so a load that starts waiting starts the deadline of
+        the residents it needs gone (room_wanted) before their protection is read.
+        """
+        evict = frozenset(evict)
+        if not evict:
+            self._drop_want(token)
+            return {}
+        prev = self._room_wants.get(token)
+        self._room_wants[token] = RoomWant(waiting, evict, prev.blockers & evict if prev is not None else frozenset())
+        self._sync_wants(now)
+        blockers = self._protected(evict, now)
+        self._room_wants[token] = RoomWant(waiting, evict, frozenset(blockers))
+        self._sync_wants(now)
+        return blockers
+
+    def _drop_want(self, token: object) -> None:
+        if self._room_wants.pop(token, None) is not None:
+            self._sync_wants(self._clock())
+
+    def _sync_wants(self, now: float) -> None:
+        """room_wanted follows the residents some load wants gone; the held set the ones a protection holds."""
+        wants = list(self._room_wants.values())
+        wanted = set().union(*(w.evict for w in wants)) & self.state.ready_models()
+        held = set().union(*(w.blockers for w in wants))
+        for m in wanted:
+            self.state.room_wanted.setdefault(m, now)
+        for m in [m for m in self.state.room_wanted if m not in wanted]:
+            del self.state.room_wanted[m]
+        for m in sorted(held - self._held_since.keys()):
+            self._start_held(m, now)
+        for m in [m for m in self._held_since if m not in held]:
+            self._end_held(m, now)
+
+    def _start_held(self, model_id: str, now: float) -> None:
+        self._held_since[model_id] = now
+        self._held_idle[model_id] = 0.0
+        if self._model_inflight(model_id) == 0:
+            self._held_idle_mark[model_id] = now
+        p = self.protection(model_id, now)
+        waiting = sorted({w.waiting for w in self._room_wants.values() if model_id in w.blockers})
+        until = f", until +{p.until - now:.1f}s" if p is not None and p.until is not None else ""
+        print(f"[ROUTER] protection: {model_id} ({p.reason if p else '?'}{until}) holds its room against "
+              f"{', '.join(waiting)}", flush=True)
+
+    def _accrue_idle(self, model_id: str, now: float) -> None:
+        mark = self._held_idle_mark.pop(model_id, None)
+        if mark is not None:
+            self._held_idle[model_id] = self._held_idle.get(model_id, 0.0) + max(0.0, now - mark)
+
+    def _end_held(self, model_id: str, now: float) -> None:
+        self._accrue_idle(model_id, now)
+        since = self._held_since.pop(model_id)
+        idle = self._held_idle.pop(model_id, 0.0)
+        self.held_idle_total[model_id] = self.held_idle_total.get(model_id, 0.0) + idle
+        print(f"[ROUTER] protection: {model_id} ended ({self._why_unprotected(model_id, now)}), "
+              f"held {now - since:.1f}s, {idle:.1f}s of it idle", flush=True)
+
+    def held_idle_seconds(self) -> dict[str, float]:
+        """Per model, the seconds a protection of it held a load back while it had nothing in flight (running ones included)."""
+        now = self._clock()
+        out = dict(self.held_idle_total)
+        for m, idle in self._held_idle.items():
+            mark = self._held_idle_mark.get(m)
+            out[m] = out.get(m, 0.0) + idle + (max(0.0, now - mark) if mark is not None else 0.0)
+        return out
+
+    def waiting_on_protection(self) -> dict[str, list[str]]:
+        """model -> the protected models its waiting load (a request, an explicit load, a lease's) is held back by."""
+        out: dict[str, set[str]] = {}
+        for w in self._room_wants.values():
+            if w.blockers:
+                out.setdefault(w.waiting, set()).update(w.blockers)
+        return {m: sorted(b) for m, b in out.items()}
+
+    async def _protection_wait(self, now: float) -> None:
+        """Naps until something may have changed a protection: a bump, or the next deadline or grace."""
+        changed = self._protection_changed
+        ends = self._protection_ends(now)
+        try:
+            await asyncio.wait_for(changed.wait(), None if ends is None else max(ends - now, 0.001))
+        except TimeoutError:
+            pass
+
+    def _bump_protection(self) -> None:
+        """Wakes every waiter to re-read the protections (demand ended, a load or lease ended, the clock moved)."""
+        old, self._protection_changed = self._protection_changed, asyncio.Event()
+        old.set()
+        if any(l.protected_by for l in self.leases.queued(self._clock())):
+            self._lease_poke.set()
+
+    def _settle_protections(self, model_id: str, plan: LoadPlan, override: str | None) -> None:
+        """
+        The protection gate, beside the lease gate: a swap may not evict a protected model
+
+        Raises:
+            ModelProtected: If one of the evictions is protected and nothing overrides it
+        """
+        if model_id in plan.loaded or not plan.evict:
+            return
+        blockers = self._protected(plan.evict, self._clock())
+        if not blockers:
+            return
+        if override is None:
+            raise ModelProtected(model_id, blockers)
+        self._overriding = (override, model_id, frozenset(blockers))
+        for m, p in sorted(blockers.items()):
+            print(f"[ROUTER] protection: {m} ({p.reason}) overridden by {override} of {model_id}", flush=True)
+
+    def _note_demand(self, model_id: str | None, request: Envelope, now: float) -> None:
+        """Remembers a request's arrival or end for the done signal, keeping EVICTION_GRACE's worth."""
+        if model_id is None or self.settings.EVICTION_COOLDOWN <= 0:
+            return
+        seen = self._recent_demand.setdefault(model_id, [])
+        horizon = now - self.settings.EVICTION_GRACE
+        seen[:] = [e for e in seen if e[0] >= horizon]
+        seen.append((now, request.get("key"), request.get("lease")))
+
+    def _lease_done(self, lease: Lease, now: float) -> None:
+        """
+        A lease ended (released or expired): its client is done with the model, unless someone else is
+
+        The model's grace ends at once when this was its last live lease and
+        no request outside the lease (one that neither carried it nor came
+        from its key) was seen within EVICTION_GRACE.
+        """
+        model_id = lease.model
+        if model_id not in self.state.ready_models() or self.leases.on({model_id}, now):
+            return
+        horizon = now - self.settings.EVICTION_GRACE
+        outside = [e for e in self._recent_demand.get(model_id, ())
+                   if e[0] >= horizon and e[2] != lease.id and (lease.key is None or e[1] != lease.key)]
+        if outside:
+            return
+        self.state.done_at[model_id] = now
+        print(f"[ROUTER] protection: {model_id}'s last lease ended ({lease.holder}), its grace ends", flush=True)
+        self._bump_protection()
 
     # Load-event recording (the loads table lives in the router's history DB)
 
@@ -1091,7 +1462,10 @@ class Scheduler:
         waited = self._clock() - asked
         print(f"[ROUTER] initiate unloading of model: {model_id} (gpus {list(gpus)})...", flush=True)
         try:
+            self.reap_dead() # a crashed sibling is dropped here, or the unload would leave it tracked
             ports = self.state.model_ports(model_id)
+            if (p := self.protection(model_id)) is not None:
+                print(f"[ROUTER] protection: {model_id} ({p.reason}) overridden by an explicit unload", flush=True)
             self._clear_to_evict({model_id}, force=force, why=f"a forced unload of {model_id}", by=RevokedBy.FORCE)
             try:
                 if ports:
@@ -1104,6 +1478,7 @@ class Scheduler:
         finally:
             await asyncio.shield(lease.release())
             self._wake.set()
+            self._bump_protection()
 
     # Config reload
 
@@ -1246,7 +1621,7 @@ class Scheduler:
             if mid not in self.config.models:
                 continue # removed: stays unloaded
             try:
-                await self._load(mid, "reload")
+                await self._load(mid, "reload", override="a config reload")
                 loaded.append(mid)
             except ModelLeased as exc:
                 print(f"[ROUTER] reload: {mid} stays unloaded: {exc}", flush=True)
@@ -1300,25 +1675,43 @@ class Scheduler:
         on every lease operation and from the sweeper, so it is idempotent.
         """
         now = self._clock()
-        self.leases.expire(now)
+        for lease in self.leases.expire(now):
+            self._lease_done(lease, now)
         self.leases.prune(now)
-        held = set(self.leases.pinned(now)) | self._reload_holds
+        pinned = self.leases.pinned(now)
+        held = set(pinned) | self._reload_holds
+        # P2.9: a lease with load whose load a protection holds back stays queued, and waits for room
+        # like a request does. Each lease replaces only its own RoomWant, and the ones no sweep refreshed
+        # (granted, ended) go at the end: dropping them all first would restart the deadlines they hold.
+        loaded = self.state.loaded_models()
+        refreshed: set[Lease] = set()
         for queued in self.leases.queued(now):
             if queued.model not in self.config.models:
                 self.leases.end(queued, LeaseState.REVOKED, now, "its model is no longer configured", RevokedBy.RELOAD)
                 continue
             hit = self.lease_conflicts(queued.model, set(), held)
-            if hit:
+            blockers: dict[str, Protection] = {}
+            if not hit and queued.load and queued.model not in loaded:
+                blockers = self._want_room(queued, queued.model, self._plan_evictions(queued.model, loaded, pinned), now)
+                refreshed.add(queued)
+            queued.protected_by = frozenset(blockers)
+            if hit or blockers:
                 queued.blocked_by = frozenset(hit)
             else:
                 self._grant(queued, now)
             held.add(queued.model)
+        # A granted lease's load keeps its RoomWant (load_pending): _load_when_room takes it over.
+        for token in [t for t in self._room_wants if isinstance(t, Lease) and not t.load_pending
+                      and (t not in refreshed or not t.protected_by)]:
+            del self._room_wants[token]
+        self._sync_wants(now)
 
     def _grant(self, lease: Lease, now: float) -> None:
         """Grants a lease: it pins its model from now, with a fresh TTL, and loads it if asked to."""
         lease.state = LeaseState.GRANTED
         lease.granted_at = now
         lease.blocked_by = frozenset()
+        lease.protected_by = frozenset()
         lease.renew(now)
         self.leases.bump()
         print(f"[ROUTER] lease granted: {lease.holder} on {lease.model} (ttl {lease.ttl_s:g}s)", flush=True)
@@ -1338,7 +1731,8 @@ class Scheduler:
         """
         model_id = lease.model
         try:
-            await self._load(model_id, "lease", still_wanted=lambda: model_id in self._pinned(), key=lease.key)
+            await self._load_when_room(model_id, "lease", still_wanted=lambda: model_id in self._pinned(), key=lease.key,
+                                       token=lease)
         except asyncio.CancelledError:
             raise
         except LeaseEnded:
@@ -1480,8 +1874,10 @@ class Scheduler:
         if lease is None:
             return None
         if lease.state in LIVE:
-            self.leases.end(lease, LeaseState.RELEASED, self._clock())
+            now = self._clock()
+            self.leases.end(lease, LeaseState.RELEASED, now)
             print(f"[ROUTER] lease released: {lease.holder} on {lease.model}", flush=True)
+            self._lease_done(lease, now)
         del self.leases.by_id[lease_id]
         self.sweep_leases()
         return lease
@@ -1506,6 +1902,7 @@ class Scheduler:
             view["position"] = next((i + 1 for i, q in enumerate(queue) if q is lease), len(queue))
             view["ahead"] = [{"holder": l.holder, "model": l.model}
                              for l in self.leases.live(now) if l.seq < lease.seq and l.model in lease.blocked_by]
+            view["ahead"] += [{"holder": "protection", "model": m} for m in sorted(lease.protected_by)]
         if lease.reason is not None:
             view["reason"] = lease.reason
         if lease.revoked_by is not None:
@@ -1563,8 +1960,10 @@ class Scheduler:
         One entry per model that is resident or has a live lease: inflight
         (requests on its ready replicas), slots (_slots), queued (requests
         waiting in the queue for it), idle_s (since its last request, null if
-        none while resident), leases (holder, state, age_s, idle_s). lease_queue
-        is the live lease queue, first in first, with what each one waits for.
+        none while resident), leases (holder, state, age_s, idle_s), and
+        protected (P2.9's reason, until, idle_until) while a protection holds.
+        lease_queue is the live lease queue, first in first, with what each one
+        waits for (protected: the models a protection holds it back on).
         Read-only (GET /router is polled): it reads the leases on the clock and
         never grants; waiting_for is as the last sweep left it.
         """
@@ -1582,8 +1981,11 @@ class Scheduler:
                 "leases": [{"holder": l.holder, "state": l.state.value, "age_s": round(l.age_s(now), 3),
                             "idle_s": round(now - l.last_used, 3)} for l in live if l.model == mid],
             }
+            if (p := self.protection(mid, now)) is not None:
+                models[mid]["protected"] = p.view()
         lease_queue = [{"holder": q.holder, "model": q.model, "state": q.state.value, "position": i + 1,
-                        "queued_s": round(now - q.created, 3), "waiting_for": sorted(q.blocked_by)}
+                        "queued_s": round(now - q.created, 3), "waiting_for": sorted(q.blocked_by | q.protected_by),
+                        **({"protected": sorted(q.protected_by)} if q.protected_by else {})}
                        for i, q in enumerate(self.leases.queued(now))]
         return {"models": models, "lease_queue": lease_queue}
 
@@ -1595,16 +1997,20 @@ class Scheduler:
                 self.sweep_leases()
             except Exception as exc: # a task of the group must not raise
                 print(f"[ROUTER] lease sweep failed: {exc}", flush=True)
-            deadline = self.leases.next_deadline()
-            nap = LEASE_SWEEP_S if deadline is None else min(max(deadline - self._clock(), 0.01), LEASE_SWEEP_S)
+            now = self._clock()
+            deadline = min((t for t in (self.leases.next_deadline(), self._protection_ends(now)) if t is not None),
+                           default=None)
+            nap = LEASE_SWEEP_S if deadline is None else min(max(deadline - now, 0.01), LEASE_SWEEP_S)
             try:
                 await asyncio.wait_for(self._lease_poke.wait(), nap)
             except TimeoutError:
                 pass
 
     def poke_leases(self) -> None:
-        """Runs the sweeper now (the clock moved, or a lease ended)."""
+        """Runs the sweeper now (the clock moved, or a lease ended), and has the loop and the waiters look again."""
         self._lease_poke.set()
+        self._wake.set()
+        self._bump_protection()
 
     # Requests
 
@@ -1624,9 +2030,11 @@ class Scheduler:
         if not self._running:
             await self.start()
         async with self._request_lock:
-            self._queue.append(Pending(request=request, future=future, is_streaming=is_streaming,
-                                       request_time=self._clock()))
+            now = self._clock()
+            self._queue.append(Pending(request=request, future=future, is_streaming=is_streaming, request_time=now))
+            self._note_demand(request.get("model"), request, now)
             self._wake.set()
+        self._bump_protection() # queued demand protects its model
         return future
 
     def cancel_request(self, future: asyncio.Future[ForwardResult]) -> None:
@@ -1669,10 +2077,22 @@ class Scheduler:
         is not resident. Past that the head holds the queue and the swap happens
         as soon as the in-flight work drains, with QUEUE_FORCE_LOAD_TIMEOUT as
         the last resort behind it.
+
+        A head whose swap would evict a protected model (P2.9) never holds the
+        queue: the protected model's requests are served ahead of it, and its
+        load is deferred until the protection ends (the loop wakes at the next
+        deadline or grace by itself) or the force-load timeout overrides it.
         """
         assert self._tg is not None
         while self._running:
-            await self._wake.wait()
+            ends = self._protection_ends(self._clock())
+            if ends is None:
+                await self._wake.wait()
+            else:
+                try:
+                    await asyncio.wait_for(self._wake.wait(), max(ends - self._clock(), 0.001))
+                except TimeoutError:
+                    pass
             if not self._running:
                 break
             settings = self.settings # per pass: a reload swaps the tunables
@@ -1680,6 +2100,7 @@ class Scheduler:
             async with self._request_lock:
                 if not self._queue:
                     self._wake.clear()
+                    self._drop_want(HEAD)
                     continue
                 # Clear the wake flag before reading GPU state, so a racing release still re-wakes us.
                 self._wake.clear()
@@ -1707,10 +2128,21 @@ class Scheduler:
                             head.future.set_exception(self._model_leased(f"loading {head_model} would evict", hit))
                         self._wake.set()
                         continue
+                starved = blocked and head_wait >= settings.QUEUE_FORCE_LOAD_TIMEOUT
+                # P2.9: the head wants its swap's evictions gone from now (their deadline runs), and a
+                # protected one among them holds its load back, short of the force-load timeout.
+                protected: dict[str, Protection] = {}
+                if blocked:
+                    evict = self._plan_evictions(head_model, loaded, self._pinned()) # type: ignore[arg-type]
+                    protected = self._want_room(HEAD, head_model, evict, self._clock()) # type: ignore[arg-type]
+                    if starved:
+                        protected = {}
+                else:
+                    self._drop_want(HEAD)
                 # Once a blocked head has waited its grace it holds the queue, so later requests
                 # for the resident model stop jumping it. At a grace of 0 arrival order is absolute.
-                holding = blocked and head_wait >= settings.QUEUE_HEAD_GRACE
-                starved = blocked and head_wait >= settings.QUEUE_FORCE_LOAD_TIMEOUT
+                # A protection wins over arrival order: the protected model's queue drains first.
+                holding = blocked and not protected and head_wait >= settings.QUEUE_HEAD_GRACE
                 chosen: int | None = None
                 if not holding:
                     # The first request whose model is resident, or that names no model.
@@ -1721,6 +2153,8 @@ class Scheduler:
                 if chosen is not None:
                     entry = self._queue.pop(chosen)
                 else:
+                    if protected:
+                        continue # deferred while the protection lasts; the loop wakes when it may end
                     # Defer the head model's load while its GPUs are busy serving or swapping.
                     head_gpus = self.placement.gpus_of(head_model) if head_model is not None else self.placement.all_gpus()
                     if not starved and self._gpus_busy(head_gpus):
@@ -1732,7 +2166,15 @@ class Scheduler:
                     entry = self._queue.pop(0)
                     self._loading_for = entry
                     try:
-                        await self._load(entry.model, "request") # type: ignore[arg-type]  (a None model is never blocked)
+                        await self._load(entry.model, "request", # type: ignore[arg-type]  (a None model is never blocked)
+                                         override="QUEUE_FORCE_LOAD_TIMEOUT" if starved else None)
+                    except ModelProtected:
+                        # A protection came back while the load waited for the GPUs (new demand for the
+                        # resident): the request is the head again, deferred like any other pass.
+                        if not entry.future.done() and not entry.dropped:
+                            self._queue.insert(0, entry)
+                        self._wake.set()
+                        continue
                     except asyncio.CancelledError:
                         # stop() cancelled the owner mid-load: this entry is in neither the queue nor the forwards.
                         if not entry.future.done() and not entry.dropped:
@@ -1772,6 +2214,7 @@ class Scheduler:
                     continue
                 # The least-busy replica, holding its own GPU pins as a shared reader.
                 replica = min(candidates, key=lambda r: (r.inflight, r.port))
+                self._accrue_idle(replica.model, self._clock()) # demand is back: a held protection stops idling
                 entry.replica = replica
                 entry.port = replica.port
                 entry.gpus = replica.gpus
@@ -1795,6 +2238,15 @@ class Scheduler:
         """
         if entry.replica is not None:
             entry.replica.inflight = max(0, entry.replica.inflight - 1)
+            model_id = entry.replica.model
+            now = self._clock()
+            self._note_demand(model_id, entry.request, now)
+            if self._model_inflight(model_id) == 0:
+                # Its demand went to zero (unless more is queued): the grace counts from here (P2.9).
+                self.state.idle_since[model_id] = now
+                if model_id in self._held_since:
+                    self._held_idle_mark[model_id] = now
+            self._bump_protection()
         # A freed GPU may unblock a load the scheduler deferred.
         self._wake.set()
 
@@ -1915,9 +2367,13 @@ class Scheduler:
             "leases": [{"id": l.id, "model": l.model, "holder": l.holder, "state": l.state.value, "seq": l.seq,
                         "live": l.live(self._clock()), "expires_at": l.expires_at, "granted_at": l.granted_at,
                         "active": l.active, "revoked_by": l.revoked_by.value if l.revoked_by else None,
-                        "blocked_by": sorted(l.blocked_by)}
+                        "blocked_by": sorted(l.blocked_by), "protected_by": sorted(l.protected_by), "load": l.load}
                        for l in sorted(self.leases.by_id.values(), key=lambda l: l.seq)],
             "pinned": sorted(self._pinned()),
             "evicting": sorted(self.state.evicting),
             "reload_holds": sorted(self._reload_holds),
+            # P2.9: the protections now, since when a load wanted each resident's room, and who waits on what
+            "protected": {m: p.view() for m, p in sorted(self.protected_models().items())},
+            "room_wanted": dict(sorted(self.state.room_wanted.items())),
+            "waiting_on_protection": self.waiting_on_protection(),
         }

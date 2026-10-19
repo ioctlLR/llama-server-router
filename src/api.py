@@ -1006,6 +1006,8 @@ async def proxy(full_path: str, request: Request):
     }
     if (key := _key_name(request)) is not None:
         envelope["key"] = key
+    if (lease_id := request.headers.get(LEASE_HEADER)):
+        envelope["lease"] = lease_id.strip() # the scheduler tells a lease's own demand apart (P2.9); not forwarded
 
     # the JSON body names the model (required) and whether to stream
     try:

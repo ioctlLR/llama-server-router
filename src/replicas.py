@@ -410,6 +410,15 @@ class SchedulerState:
     # has no replica yet and a failed kill leaves its replica behind, so neither mark lives on one.
     evicting: set[str] = field(default_factory=set)
     loading: dict[str, int] = field(default_factory=dict)
+    # P2.9 protections, all on the scheduler's clock: when a model was last evicted by a swap
+    # (kept past its residency: a reload within EVICTION_COOLDOWN of it is a cooldown), when that
+    # reload became ready, when its demand last went to zero, when its last lease ending said its
+    # client was done, and since when a load has wanted its room (dropped once none does).
+    swapped_out: dict[str, float] = field(default_factory=dict)
+    cooldown_ready: dict[str, float] = field(default_factory=dict)
+    idle_since: dict[str, float] = field(default_factory=dict)
+    done_at: dict[str, float] = field(default_factory=dict)
+    room_wanted: dict[str, float] = field(default_factory=dict)
 
     # replicas
 
@@ -477,6 +486,12 @@ class SchedulerState:
     def forget(self, model_id: str) -> None:
         self.times.pop(model_id, None)
         self.crashed.discard(model_id) # an eviction or an unload is not a crash
+        self.drop_protection(model_id)
+
+    def drop_protection(self, model_id: str) -> None:
+        """Forgets what protected a residency that ended (swapped_out stays: it outlives the residency)."""
+        for marks in (self.cooldown_ready, self.idle_since, self.done_at, self.room_wanted):
+            marks.pop(model_id, None)
 
     # P2.7 marks: what a lease's model_state reads, and what a grant's load decides on
 
@@ -511,3 +526,5 @@ class SchedulerState:
         self.crashed.clear()
         self.evicting.clear()
         self.loading.clear()
+        for marks in (self.swapped_out, self.cooldown_ready, self.idle_since, self.done_at, self.room_wanted):
+            marks.clear()
