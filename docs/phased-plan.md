@@ -1,6 +1,8 @@
 # Phased plan: spec-first hardening, then budget scheduling
 
-Status: P0, P1 and P2 done and merged into `amd-monitoring-param-tags`
+Status (2026-10-19): everything through P2.9 and P3-8 is deployed; the next
+steps before P4 are listed under **Before P4** below. The history:
+P0, P1 and P2 done and merged into `amd-monitoring-param-tags`
 (2026-10-08), deployed to `/opt` and soak-exercised (see "Rollout from P2").
 P3 + P3.5 next (`p3-local-build.md`); P3-0 to P3-3 done, on what is now the
 integration branch (see Sequencing, Branching). Decided 2026-10-16: P2.5 (one model,
@@ -35,19 +37,51 @@ Ollama endpoints are in `ollama-compat.md`.
 loopback behind a per-start key (`8cc8317`), P2.8-1 (`/status`, `/metrics`, the
 router's own chat UI, `341417a`) and P2.8-2 (`/instance` retired, `20eec36`)
 merged and **deployed to `/opt` 2026-10-17** (soak 31/31, GPU tier 6/6; see
-P2.8). The dashboard's live model rows (rolling decode/prefill rates from the
-history's new `prompt_ms`/`predicted_ms`, `8bf735b`) were fast-forwarded into
-`/opt` 2026-10-18; the router was left stopped. P2.8-3 (router API keys)
-merged 2026-10-18 (`4a918ed`, not deployed), and **P3-5 merged 2026-10-18**
-(the engine-reported terms and log parsers; see P3), P3-6 to P3-8 built (the footprint served, the fit diff script, the dashboard and docs; see P3). **Next: deploy, then the exit checks and P3-7's hardware run.** P2.9
-(the eviction cooldown, before P4) was refined 2026-10-19 (thrash measured
-as wasted GPU time, a grace period for every resident, leases as a done
-signal) and built the same day (branch `p2-9-cooldown`), deployed, and its
-thrash test run: defaults grace 5 s, cooldown 120 s (branch `p2-9-defaults`;
-how to choose the cooldown stays open, see P2.9). The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
-P4, P5) were re-checked against the code on 2026-10-18 and their sections
-rewritten where the recent work moved their assumptions; each says what
-changed.
+P2.8). The dashboard's live model rows (`8bf735b`) followed 2026-10-18.
+P2.8-3 (router API keys) and P3-5 to P3-8 (the engine-reported terms, the
+footprint served, the fit diff script, the dashboard's footprint) were built,
+deployed (`/opt` at `ffe8689`) and P3-7's hardware run done 2026-10-18; the
+router's own user was tried and reverted the same night (it runs as the operator's user,
+keys on). P3.5's four gaps and `benchmark-load-cost.py` were deployed
+(`db0bdad`) and the cost table measured 2026-10-18. The remaining phases were
+re-checked against the code on 2026-10-18 and their sections rewritten where
+the recent work moved their assumptions; each says what changed.
+
+**Now (2026-10-19).** P2.9 (eviction cooldown and grace, see P2.9) was refined,
+built, deployed, and its thrash test run on the box: defaults
+`EVICTION_GRACE` 5 s and `EVICTION_COOLDOWN` 120 s, on by default, merged as
+`5794a72` and **deployed to `/opt` 2026-10-19**, router restarted on it.
+Everything before P4 is built and deployed.
+
+**Before P4 (the list to work from, 2026-10-19):**
+
+1. **P3's exit checks on live traffic** (P3, Exit criteria), the gate P4
+   needs: projected vs measured VRAM within a stated tolerance for the
+   llama.cpp models over a load count per model (`GET /router/footprint`
+   has both; tolerance is still to be stated); the fdinfo total-VRAM check
+   for a 3:1 hybrid (27B or 35B-A3B) and gpt-oss-20b's sliding window; for
+   Strata, the n-gram table as mapped, the expert term against the engine's
+   `expert_cache_mib`, and the sizing line's meanings. Start read-only: what
+   the traffic `/opt` has served since P3-6 went live (2026-10-18) already
+   answers, and which models still need loads (a scripted run takes the
+   GPU).
+2. **P3.5's two open items** (P3.5, Exit criteria): separate offload from
+   engine (a VRAM-fitting model on the ROCm engine, or Coder-Next with
+   `lm = mmap`, warm and cold), and enough Coder-Next cycles to tell its
+   noise from its residency. Both are `benchmark-load-cost.py` runs on the
+   box.
+3. **P2.9 on live traffic** (not blocking): its protections now run on every
+   swap. The `[ROUTER] protection:` log lines and `/metrics`'
+   `llama_router_protection_held_idle_seconds_total` are the data for
+   choosing the cooldown later (P2.9, "What it showed"; Open questions).
+4. Then **P4** (budget eviction), whose acceptance test is the thrash case;
+   `scripts/thrash-test.py` is the harness to extend for it.
+
+The thrash test's own traffic is in `/opt`'s tables: history rows with
+`key_name = 'thrash'` (2026-10-19, about 14:57 to 18:20 UTC) are synthetic, and
+the `loads`/`unloads` rows of that window are its swaps. Leave them out of any
+analysis of real usage (gaps, rates, the cost table's organic rows);
+`thrash-test.py` already leaves its own key out of its gap source.
 
 ## Where we are (2026-10-08)
 
@@ -936,9 +970,8 @@ the P2.8-1 stats, then delete `instance_proxy`, its injected shim and
 router (accepted: P2.8-1 carries over what it showed). Exit: no `/instance`
 route; soak passes on the deployed code.
 
-*P2.8-2 status (2026-10-17): built on a side branch off
-`amd-monitoring-param-tags`, the default suite green, not merged, not
-deployed; the soak half of the exit is still open.*
+*P2.8-2 status: merged (`20eec36`) and deployed to `/opt` 2026-10-17; the
+soak passed 31/31 on the deployed code.*
 
 - `instance_proxy`, `_INSTANCE_SHIM`, `INSTANCE_WRITES` and
   `LLMRouter.replica_auth` (only the proxy used it) are gone; `/instance/...`
@@ -1220,8 +1253,9 @@ demand).
 | Visibility | `/status`'s model row carries `protected` (absent when not): `reason` (`grace` or `cooldown`), `until` (the deadline, null while nothing waits on a grace) and `idle_until` (when the grace lapses, null while it has demand). A request or a lease held back by one says so in `waiting_for`. The log has a line per protection started, ended (with why and its held-idle seconds) and overridden, and `/metrics` counts held-idle seconds |
 | Defaults | `EVICTION_GRACE` 5 s and `EVICTION_COOLDOWN` 120 s, from the thrash test (2026-10-19, below): the grace measured, the cooldown a fairness choice to gather data under |
 
-**Where it stands (2026-10-19).** Built on `p2-9-cooldown`, off by default
-(`EVICTION_COOLDOWN = 0`): the stateful and contract exit criteria pass
+**Where it stands (2026-10-19).** Built on `p2-9-cooldown` (`f267c13`),
+then given its defaults by the thrash test (`p2-9-defaults`, `5794a72`),
+deployed to `/opt` and on by default: the stateful and contract exit criteria pass
 (`ProtectionMachine` and the explicit sequences in
 `tests/stateful/test_scheduler_invariants.py`, `tests/contract/test_protections.py`).
 The done signal is pinned by explicit sequences rather than by the machine,
@@ -1232,7 +1266,7 @@ act, like an unload); a cooldown nobody waited through ends at its own
 deadline and the model is a plain resident from then; a deadline started by
 a waiting load is dropped once no load wants that room, so a later waiter
 starts a new one. The thrash test ran 2026-10-19 (below): defaults `EVICTION_GRACE`
-5 s and `EVICTION_COOLDOWN` 120 s, on by default (branch `p2-9-defaults`).
+5 s and `EVICTION_COOLDOWN` 120 s. Open: how to choose the cooldown.
 
 **The thrash test (2026-10-19, on the box).** `scripts/thrash-test.py`,
 Qwen3.8-27B (llama.cpp) and Qwen3.8-Flash-Next (Strata) on GPU 0 at
@@ -1284,7 +1318,9 @@ What it showed (Andrew and Claude, 2026-10-19):
   leaves out the waiting request's own cold prefill after the swap (about
   50 s for a 40k-token conversation on the 27B). The bound is cooldown + the
   drain of what was in flight + one swap + the waiting request's own full
-  prefill.
+  prefill. `thrash-test.py` checks that bound per request; every arm of the
+  grid is within it (g5c120: 157 s against 179 s; g60c120: 181 s against
+  196 s).
 - **Open (P4, or with data from `/opt`):** choosing the cooldown by a
   fairness criterion: model-weighted throughput normalized per model profile
   (so a fast small model and a slow large one compare fairly), or a
@@ -1364,8 +1400,8 @@ visibly.
 - P3-6, the footprint served (`GET /router/footprint`, `/status`' footprint
   blocks, `llama_router_footprint_*`, the per-replica EWMA correction), merged
   2026-10-18 (`025b009`);
-- P3-7, `scripts/fit-diff.py` (merged `446e760`; its run on the deployed files
-  is a hardware step still to do);
+- P3-7, `scripts/fit-diff.py` (merged `446e760`; its hardware run on the
+  deployed files done 2026-10-18, `f642772`);
 - P3-8, the `/dash` replica popover's footprint (projected vs p95 measured
   VRAM, the correction, `unattributed` per card) and the docs.
 
@@ -1992,7 +2028,7 @@ being empty.
 
 ## Sequencing
 
-| Phase | Status (2026-10-18) | Risk | Value | Blocks |
+| Phase | Status (2026-10-19) | Risk | Value | Blocks |
 |---|---|---|---|---|
 | P0 specs + fake server | deployed | none | unblocks all testing | P1-P5 |
 | P1 config | deployed | low | kills the `cost`/`pricing` class | P4 |
@@ -2004,8 +2040,8 @@ being empty.
 | P2.8-1 router chat UI, dashboard, `/status`, `/metrics` | deployed | low (new read paths, UI) | one UI for both engines; the fleet's `/status` | P2.8-2 |
 | P2.8-2 `/instance` retired | deployed | low | no pass-through to a replica left | P2.8-3 |
 | P2.8-3 router API keys, two scopes, UI behind a proxy | deployed (the router's own user reverted; it runs as the operator's user) | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
-| P2.9 eviction cooldown and grace | deployed 2026-10-19; thrash test run, defaults grace 5 s / cooldown 120 s (not yet deployed); choosing the cooldown open | mid (a new deferral in the planner) | two agentic users stop wasting GPU time on swaps | — (P4 inherits it) |
-| P3 footprint, advisory | P3-0 to P3-8 deployed, P3-7's hardware run done; exit checks on live traffic open | low | earns the confidence P4 needs | P4 |
+| P2.9 eviction cooldown and grace | deployed 2026-10-19, on by default (grace 5 s, cooldown 120 s, from the thrash test); how to choose the cooldown open | mid (a new deferral in the planner) | two agentic users stop wasting GPU time on swaps | — (P4 inherits it) |
+| P3 footprint, advisory | P3-0 to P3-8 deployed, P3-7's hardware run done; exit checks on live traffic open (next) | low | earns the confidence P4 needs | P4 |
 | P3.5 reload cost | cost table measured 2026-10-18; offload vs engine and Coder-Next's noise open | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | not started | high | the actual feature | P5 |
 | P5 dynamic placement | not started | high | removes fixed GPU allocation | — |

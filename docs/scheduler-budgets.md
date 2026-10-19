@@ -7,6 +7,8 @@ far, all advisory (nothing below changes a decision yet):
 - the GGUF reader and the estimator (`footprint/gguf_meta.py`, `estimate.py`);
 - the reload-cost recorders (`pagecache.py`, the `loads` table).
 
+P2.9's protections (eviction grace 5 s and cooldown 120 s, the first piece
+here that changes a decision) are deployed and on since 2026-10-19.
 P4 (budget eviction) and P5 (placement) are not started. Phase order and
 status are in `phased-plan.md`.
 
