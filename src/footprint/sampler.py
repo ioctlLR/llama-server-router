@@ -35,11 +35,12 @@ P3-1's ``measure.tree``/``vram_bytes``/``ram``:
 - a replica's tree is ``measure.tree(pid)`` from the spawned root pid
   (llama-server's supervisor, Strata's serve wrapper), so the worker/engine
   under it is included;
-- only ``alive`` and ``ready`` replicas enter a model's window (a loading
-  replica's footprint is still growing, and a dead one's pid may already
-  belong to someone else);
-- a live replica that is still loading is nonetheless subtracted from
-  ``unattributed``, since its VRAM belongs to it;
+- only ``alive`` and ``ready`` replicas of a model not in ``evicting`` enter
+  a model's window (a loading replica's footprint is still growing, an
+  evicting one's is shrinking, and a dead one's pid may already belong to
+  someone else);
+- a live replica that is still loading or being evicted is nonetheless
+  subtracted from ``unattributed``, since its VRAM belongs to it;
 - a model whose every tree is empty this round (all its pids vanished) gets
   no sample point, not a point of zeros.
 
@@ -165,9 +166,14 @@ class FootprintSampler:
         models: dict[str, list] = {}
         ready_count: dict[str, int] = {}
         subtract: list[dict[str, int]] = []
+        # a model being evicted: its replicas are being killed, so a tree read
+        # now is shrinking (a deployed point read mid-kill had 0 VRAM); it gets
+        # no point and no ready replica, but its VRAM is still subtracted below,
+        # as it stays the process's until it exits
+        evicting = set(snapshot.get("evicting") or ())
         for port in sorted((snapshot.get("replicas") or {})):
             r = snapshot["replicas"][port]
-            if r.get("alive") and r.get("ready"):
+            if r.get("alive") and r.get("ready") and r["model"] not in evicting:
                 model = r["model"]
                 ready_count[model] = ready_count.get(model, 0) + 1
             pid = r.get("pid")
@@ -179,7 +185,7 @@ class FootprintSampler:
             vram = measure.vram_bytes(pids, self._proc_root)
             ram = measure.ram(pids, self._proc_root)
             subtract.append(vram["per_pdev"])
-            if r.get("ready"):
+            if r.get("ready") and r["model"] not in evicting:
                 # each process's counters with its identity, read off the lock
                 procs = {}
                 for p in pids:
