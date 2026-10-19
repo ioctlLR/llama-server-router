@@ -42,8 +42,9 @@ merged 2026-10-18 (`4a918ed`, not deployed), and **P3-5 merged 2026-10-18**
 (the engine-reported terms and log parsers; see P3), P3-6 to P3-8 built (the footprint served, the fit diff script, the dashboard and docs; see P3). **Next: deploy, then the exit checks and P3-7's hardware run.** P2.9
 (the eviction cooldown, before P4) was refined 2026-10-19 (thrash measured
 as wasted GPU time, a grace period for every resident, leases as a done
-signal) and built the same day (branch `p2-9-cooldown`, off by default); its
-thrash test on the box, which picks the defaults, is open. The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
+signal) and built the same day (branch `p2-9-cooldown`), deployed, and its
+thrash test run: defaults grace 5 s, cooldown 120 s (branch `p2-9-defaults`;
+how to choose the cooldown stays open, see P2.9). The remaining phases (P2.8-3, P3-5 to P3-8, P3.5,
 P4, P5) were re-checked against the code on 2026-10-18 and their sections
 rewritten where the recent work moved their assumptions; each says what
 changed.
@@ -1217,7 +1218,7 @@ demand).
 | Leases | A lease with `load` for a model whose load a protection blocks is **queued**, with the protection named as what it waits for. It is not refused: a protection isn't a lease |
 | Clock | Deadlines do not extend with new requests. The grace does restart with each new demand, but never past the deadline |
 | Visibility | `/status`'s model row carries `protected` (absent when not): `reason` (`grace` or `cooldown`), `until` (the deadline, null while nothing waits on a grace) and `idle_until` (when the grace lapses, null while it has demand). A request or a lease held back by one says so in `waiting_for`. The log has a line per protection started, ended (with why and its held-idle seconds) and overridden, and `/metrics` counts held-idle seconds |
-| Defaults | `EVICTION_COOLDOWN` 0 (off) and `EVICTION_GRACE` both picked by the thrash test. The history's gaps are the starting points for the grace: 5 s, 15 s, 60 s |
+| Defaults | `EVICTION_GRACE` 5 s and `EVICTION_COOLDOWN` 120 s, from the thrash test (2026-10-19, below): the grace measured, the cooldown a fairness choice to gather data under |
 
 **Where it stands (2026-10-19).** Built on `p2-9-cooldown`, off by default
 (`EVICTION_COOLDOWN = 0`): the stateful and contract exit criteria pass
@@ -1230,7 +1231,67 @@ nothing; a config reload's own loads override a protection (an operator's
 act, like an unload); a cooldown nobody waited through ends at its own
 deadline and the model is a plain resident from then; a deadline started by
 a waiting load is dropped once no load wants that room, so a later waiter
-starts a new one. Open: the thrash test on the box, which picks both defaults.
+starts a new one. The thrash test ran 2026-10-19 (below): defaults `EVICTION_GRACE`
+5 s and `EVICTION_COOLDOWN` 120 s, on by default (branch `p2-9-defaults`).
+
+**The thrash test (2026-10-19, on the box).** `scripts/thrash-test.py`,
+Qwen3.8-27B (llama.cpp) and Qwen3.8-Flash-Next (Strata) on GPU 0 at
+`MAX_MODELS_PER_GPU = 1`, no leases, 20 min per arm. Each user is a tool loop
+(about 9k tokens to start, about 1.4k more per turn, restarted before 44k,
+thinking off, 256-token replies) with gaps drawn from `/opt`'s history (capped
+at 180 s); the draws and texts are seeded per user, so every arm replays the
+same sequence. Pair runs (seconds; W is wasted GPU time, its share of wall time;
+latency is per request, mean):
+
+| arm | W | W % | load | kill | lost cache | held idle | swaps | latency A / B | model-weighted tok/s | longest |
+|---|---|---|---|---|---|---|---|---|---|---|
+| off | 927 | 75 | 328 | 16 | 584 | 0 | 34 | 32.0 / 56.9 | 2.3 | 93 |
+| **g5c120** | **438** | **36** | 116 | 7 | 255 | 59 | 12 | 10.3 / 15.6 | 5.5 | 157 |
+| g15c120 | 494 | 40 | 118 | 7 | 251 | 118 | 12 | 9.7 / 22.1 | 5.8 | 157 |
+| g60c120 | 761 | 59 | 93 | 5 | 203 | 460 | 9 | 12.1 / 28.1 | 4.1 | 181 |
+| g15c300 | 490 | 39 | 114 | 6 | 216 | 155 | 11 | 7.9 / 38.3 | 5.3 | 294 |
+| g60c300 | 655 | 54 | 58 | 3 | 149 | 444 | 6 | 10.9 / 38.5 | 4.8 | 330 |
+
+(`g5c120` is `EVICTION_GRACE` 5, `EVICTION_COOLDOWN` 120.) Control runs (user
+B stops after 4 turns) at c120: W 56 / 57 / 109 s (5-9%) for g5 / g15 / g60,
+of which held idle 10 / 20 / 65 s. Raw rows and summaries:
+`~/archive/thrash-2026-10-19/`.
+
+What it showed (Andrew and Claude, 2026-10-19):
+- **The grace is the calibration.** It decides when a resident's turn on the
+  GPU ends by itself: at a gap longer than the grace. The history's gaps are
+  bimodal, so a gap past about 5 s is likely a long one, and holding past it
+  is mostly held idle: g5 and g15 made the same 12 swaps, and g15 doubled the
+  held idle. g0 is not viable: a protection would end the moment a reply
+  finishes, and a waiting load would go ahead before the agent's next tool
+  call. **`EVICTION_GRACE` = 5** is the default, a fixed value: the knee is a
+  property of the clients (tool-call latency), not of the model, so it
+  should be rechecked against the history if the clients change (agents that
+  run 30 s test suites between turns).
+- **The cooldown is fairness against waste.** It only caps a turn, and only
+  when the resident agent never pauses past the grace; at g5 it bound 1 swap
+  in 10. A higher cooldown means fewer forced swaps (less W) but a longer
+  wait for the other model and a lower share of the GPU for it (Flash-Next
+  2.47 -> 1.33 tok/s from g15c120 to g15c300); a lower one is fairer and
+  wastes more. Its floor is a few *full* swap costs (load plus the lost
+  cache, about 30 s per swap here, and growing with the context), not a few
+  load times. **`EVICTION_COOLDOWN` = 120** is the default, chosen to gather
+  data under, not measured as an optimum: the exit criterion's "lowest W that
+  passes" cannot pick it, since it always prefers a longer cooldown.
+- **The longest-wait bound needs restating.** g5c120's longest request (157 s)
+  passed the bound as computed (155 s: cooldown + the longest swap load + the
+  longest request with no swap) by 2 s, and g60c120's by 26 s. The bound
+  leaves out the waiting request's own cold prefill after the swap (about
+  50 s for a 40k-token conversation on the 27B). The bound is cooldown + the
+  drain of what was in flight + one swap + the waiting request's own full
+  prefill.
+- **Open (P4, or with data from `/opt`):** choosing the cooldown by a
+  fairness criterion: model-weighted throughput normalized per model profile
+  (so a fast small model and a slow large one compare fairly), or a
+  wait-based rule, and a per-model cooldown scaled to what its swap costs
+  (the full swap cost grows with the conversation; a 200k-token Coder-Next
+  session costs minutes to re-prefill, which a fixed 120 s ignores). P4 may
+  tune it automatically.
 
 **Scope**
 - `EVICTION_GRACE` is declared in `config.py`'s `[router]` settings
@@ -1705,8 +1766,9 @@ What it says:
 - Eviction cooldown and grace against thrash: **P2.9** (decided 2026-10-18,
   refined 2026-10-19), built before P4 on the count cap. P4's byte planner
   keeps its candidate order (pinned, protected, queued, age) and its
-  overrides, and may replace the fixed `EVICTION_GRACE` with a per-model
-  one derived from what evicting would waste (Open questions). A protected model's
+  overrides, keeps the fixed `EVICTION_GRACE` (the thrash test found it a
+  property of the clients), and may replace the fixed `EVICTION_COOLDOWN`
+  with a per-model one scaled to the full swap cost (Open questions). A protected model's
   bytes are held: a load that needs them waits, and one that fits beside it
   does not.
 - The plan is a typed value with a per-eviction reason. `LoadPlan` (target
@@ -1942,7 +2004,7 @@ being empty.
 | P2.8-1 router chat UI, dashboard, `/status`, `/metrics` | deployed | low (new read paths, UI) | one UI for both engines; the fleet's `/status` | P2.8-2 |
 | P2.8-2 `/instance` retired | deployed | low | no pass-through to a replica left | P2.8-3 |
 | P2.8-3 router API keys, two scopes, UI behind a proxy | deployed (the router's own user reverted; it runs as the operator's user) | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
-| P2.9 eviction cooldown and grace | built 2026-10-19 (off by default); the thrash test and defaults open | mid (a new deferral in the planner) | two agentic users stop wasting GPU time on swaps | — (P4 inherits it) |
+| P2.9 eviction cooldown and grace | deployed 2026-10-19; thrash test run, defaults grace 5 s / cooldown 120 s (not yet deployed); choosing the cooldown open | mid (a new deferral in the planner) | two agentic users stop wasting GPU time on swaps | — (P4 inherits it) |
 | P3 footprint, advisory | P3-0 to P3-8 deployed, P3-7's hardware run done; exit checks on live traffic open | low | earns the confidence P4 needs | P4 |
 | P3.5 reload cost | cost table measured 2026-10-18; offload vs engine and Coder-Next's noise open | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | not started | high | the actual feature | P5 |
@@ -2036,8 +2098,8 @@ Decided (2026-10-08; references updated 2026-10-18):
 - **Eviction cooldown and grace are knobs:** `EVICTION_COOLDOWN` (seconds)
   in `[router]`, typed and unread until P2.9, 0 disables; `EVICTION_GRACE`
   (seconds) arrives with P2.9. Their meaning and overrides are P2.9's rule
-  (decided 2026-10-18, refined 2026-10-19); the defaults come from the
-  thrash test.
+  (decided 2026-10-18, refined 2026-10-19); the defaults (grace 5 s,
+  cooldown 120 s) come from the 2026-10-19 thrash test.
 - **VRAM ledger:** device-wide free gates admission; per-process-tree DRM fdinfo
   measures footprints; engine allocator figures are read only for what only the
   engine knows. Rationale in `scheduler-budgets.md` (Ledger).
@@ -2064,13 +2126,19 @@ Answered since (2026-10-17/18):
 Still open:
 
 - Reuse value per model or per model-per-GPU (P4).
-- Defaults for `EVICTION_COOLDOWN` and `EVICTION_GRACE` (P2.9, from the
-  thrash test).
+- How to choose `EVICTION_COOLDOWN` (P2.9's thrash test set 120 s as a
+  default to gather data under): a fairness criterion such as model-weighted
+  throughput normalized per model profile, or a wait-based rule, and a
+  per-model value scaled to the full swap cost (P4 may tune it).
+  `EVICTION_GRACE` is settled at 5 s (the clients' gap knee).
 - A per-model grace derived from what evicting would waste (P4): hold an
   idle model while its idle time is less than its reload plus the re-prefill
   of its cached tokens (from its slots and `recent` rates), the ski-rental
   rule, within a factor of 2 of the best choice in hindsight. P2.9's fixed
   knob was chosen for now because the planner reads no stats today.
+  The thrash test (2026-10-19) argues against it for the grace: the gaps
+  are bimodal, so past the ~5 s knee holding is mostly held idle whatever
+  the swap costs; the swap cost belongs in the cooldown instead.
 - n-gram table page-cache protection (`mlock` / `vmtouch`) — deferred.
 - ~~`pagecache._strata_model_files` misses a split `--native` GGUF's later shards~~
   (fixed 2026-10-18, P3.5 Scope).

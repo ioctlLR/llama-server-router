@@ -17,9 +17,10 @@ QUEUE_HEAD_GRACE = 0.0
 # while it has requests queued or in flight and for EVICTION_GRACE seconds
 # after; a model swapped out and loaded again within EVICTION_COOLDOWN seconds
 # is protected the same way from when it is ready. No load waits on one
-# protection longer than EVICTION_COOLDOWN; 0 turns it all off.
-EVICTION_COOLDOWN = 0.0
-EVICTION_GRACE = 0.0
+# protection longer than EVICTION_COOLDOWN; 0 turns it all off. The defaults
+# (120 and 5) come from the 2026-10-19 thrash test (docs/phased-plan.md, P2.9).
+EVICTION_COOLDOWN = 120.0
+EVICTION_GRACE = 5.0
 HEALTH_CHECK_INTERVAL = 0.1
 HEALTH_CHECK_TIMEOUT = 30.0
 UNLOAD_POLL_INTERVAL = 0.5

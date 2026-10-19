@@ -55,6 +55,9 @@ FAST_SETTINGS: dict[str, Any] = {
     "START_RETRIES": 2,
     "GRACEFUL_KILL_TIMEOUT": 0.0,
     "NUM_GPUS": 2,
+    # P2.9 off: the suites that test protections turn it on; the rest pin swap-at-once ordering.
+    "EVICTION_COOLDOWN": 0.0,
+    "EVICTION_GRACE": 0.0,
 }
 
 

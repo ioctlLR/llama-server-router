@@ -1485,7 +1485,7 @@ def _send_with(ctx: InprocRouter, model: str, **extra: Any) -> Req:
     return Req(model, False, ctx.run(ctx.router.add_request(envelope)))
 
 
-def test_protections_are_off_by_default() -> None:
+def test_protections_are_off_at_cooldown_zero() -> None:
     """With EVICTION_COOLDOWN at 0 a swap happens at once, however recently the resident served"""
     ctx = InprocRouter(P29_MODELS)
     try:
