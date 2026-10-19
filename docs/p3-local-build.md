@@ -106,7 +106,7 @@ Recorders first, so every later swap and load is data.
 | 7 | P3-4 estimator | done, merged 2026-10-16 (`4b05e65`), implemented by the 27B |
 | 8 | P3-5 engine-reported terms + log parsers | done, merged 2026-10-18; tests and implementation by the 27B, one review round (4 defects fixed) |
 | 9 | P3-6 footprint in `/status`, `/metrics` and `GET /router/footprint` | done, merged 2026-10-18 (`025b009`): shape by Opus, tests and implementation by the 27B, four review rounds (8 defects; the last fixes by the Opus driver); `/status` also carries the top-level `footprint` (`unattributed`, `device`) P3-8 needs |
-| 10 | P3-7 fit-oracle diff | script merged 2026-10-18 (`446e760`): tests and implementation by the 27B, four review rounds (12 defects; rounds 2-3 fixed by the Sonnet driver); its **run** is a hardware step still to do (fresh fits for the deployed files, `--save-dir`) |
+| 10 | P3-7 fit-oracle diff | script merged 2026-10-18 (`446e760`): tests and implementation by the 27B, four review rounds (12 defects; rounds 2-3 fixed by the Sonnet driver); run 2026-10-18 on an empty R9700 over `/opt`'s config: weights and KV within 1 MiB of the fit on all four llama.cpp models (Coder-Next, 35B-A3B, 27B Q5_K_M, gpt-oss-20b SWA); P3-4's compute rule low by 234 to 882 MiB VRAM and 0 vs 178 to 1664 MiB host; fits and the deployed GGUFs' tables in `tests/fixtures/fit/2026-10-18/`, pinned by `test_footprint_deployed.py` (`f642772`) |
 | 11 | P3-8 dashboard + docs | done, merged 2026-10-18 (`0e36f65`): the popover block by the 27B (one job), the row line and the docs by the Sonnet driver; three review rounds (2 defects), checked rendered over `fake_boot` |
 | — | **deploy**, then the exit checks (see "After the build") | |
 
