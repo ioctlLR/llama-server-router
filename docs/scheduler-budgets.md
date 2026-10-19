@@ -250,12 +250,18 @@ tiebreaker, not the denominator.
 **Thrash is the failure mode to design for.** Two large models used in
 alternation will oscillate under a byte budget — evict, reload, evict.
 `QUEUE_HEAD_GRACE` orders requests; nothing orders swaps. Add an eviction
-cooldown, decided 2026-10-18 (`phased-plan.md`, P2.9, which has the full
-rule). A model swapped out and loaded again within the window is protected
-for `EVICTION_COOLDOWN` seconds from when it is ready, while it has queued or
-in-flight requests. It is the last eviction candidate, and the cooldown wins
-over arrival order. An explicit unload, an admin `force` and
-`QUEUE_FORCE_LOAD_TIMEOUT` override it. It ships before the byte budget.
+cooldown and grace, decided 2026-10-18 and refined 2026-10-19 (`phased-plan.md`,
+P2.9, which has the full rule). Thrash is measured as wasted GPU time: load,
+kill, the prompt cache an eviction throws away (20-150 s of re-prefill for an
+agent's conversation here, far more than the 2-15 s reload) and time held
+idle. Every resident is protected while it has demand and for
+`EVICTION_GRACE` seconds after, so an agent between tool calls keeps its
+model; a model swapped out and back within `EVICTION_COOLDOWN` is protected
+the same way from when it is ready. No load waits on one protection longer
+than `EVICTION_COOLDOWN`, a lease ending ends the grace, and a protected
+model is the last eviction candidate, winning over arrival order. An explicit
+unload, an admin `force` and `QUEUE_FORCE_LOAD_TIMEOUT` override it. It ships
+before the byte budget.
 
 ## Every decision is a typed plan
 
@@ -601,7 +607,7 @@ So "query instead of predicting" is only partly true:
   shortfall named.
 - **Live resize:** not available on this box (`--vram-elastic` is NVIDIA-only), so
   P5 uses spawn-time reservations; the resident-vs-elastic question is moot here.
-- **Eviction cooldown:** a `[router]` knob, `EVICTION_COOLDOWN` seconds, 0 disables; the rule is `phased-plan.md`'s P2.9.
+- **Eviction cooldown and grace:** `[router]` knobs, `EVICTION_COOLDOWN` seconds (0 disables) and `EVICTION_GRACE` seconds; the rule is `phased-plan.md`'s P2.9.
 - **Log parsers:** Strata and llama.cpp each get their own, pinned by fixture
   lines — Strata shares ggml's quant layouts, not llama.cpp's log formats.
 - `--tensor-split` is out of scope for v1. Keep whole-model-on-one-GPU and
