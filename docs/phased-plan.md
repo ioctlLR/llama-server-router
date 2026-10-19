@@ -1732,6 +1732,38 @@ sequenced; this project decides both.
 - Footprint and reload cost for each engine, the way P3 and P3.5 measure them
   for llama.cpp and Strata, before P4's budget eviction can plan around them.
 
+## Unplanned — llama.cpp replicas in serve mode
+
+Added 2026-10-18. Not scoped, not sequenced.
+
+**Need**
+
+- A llama.cpp replica runs llama-server's router mode (`--models-preset` with
+  one model, `--no-models-autoload`, `replicas.llama_command`), though the
+  router does all routing. Router mode's startup does work we don't want: it
+  scans the HF cache (`HF_HOME`/`LLAMA_CACHE`), and an unreadable cache is
+  fatal. That surfaced 2026-10-18 when the router moved to its own user and
+  `/etc/environment`'s `HF_HOME=/srv/ai/cache` was the operator's user-only. Group access
+  to that cache was not enough; the workaround is the engine's `env` pointing
+  `HF_HOME`/`LLAMA_CACHE` at directories of the router's own.
+- Plain serve mode (`-m` plus flags, one model per process) drops the
+  supervisor, the extra process and the cache scan.
+
+**To settle when scoped**
+
+- What router mode gives today and serve mode must replace:
+  - `[args]` passes through as the preset INI, `[*]` cascade included, with no
+    key-to-flag translation; serve mode needs that translation, or a preset
+    serve mode accepts.
+  - The load failure carries the worker's stderr line via `/models`'
+    `failed`/`exit_code`; in serve mode it is the process exit plus
+    `last_error_line()`, like Strata's arm.
+  - `LlamaCppReplica.load` (`POST /models/load` + poll) becomes readiness on
+    `/health`, which makes the two arms' load paths alike.
+- The stats reader's `?model=` on `/metrics` and `/slots`, the fake server's
+  router-mode endpoints, and the stateful invariant that a child's preset is
+  `[*]` plus its own section.
+
 ## Test strategy
 
 Three tiers, and the first two must run on a machine with no GPU and no weights.
