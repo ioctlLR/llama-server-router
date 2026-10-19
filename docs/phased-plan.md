@@ -1504,6 +1504,44 @@ table shows so far (successful loads):
 | Qwen3.8-27B | llama.cpp Vulkan | 4.1-10.3 | 0-1.0 |
 | Qwen3.6-35B-A3B | llama.cpp Vulkan | 7.1-12.3 (~9 avg) | 0-0.34 |
 
+**The cost table (measured 2026-10-18, `scripts/benchmark-load-cost.py
+--cycles 3`, `/opt` at `b58cd47`).** Each load followed an explicit unload,
+so nothing was evicted and every `wait_s` was 0; cost is `total_s - wait_s`.
+Raw rows: `/opt/llama-server-router/outputs/benchmark-load-cost-20261019T043814Z.json`.
+
+| model | engine, offload | files | warm s | cold s | cold/warm | `kill_s` |
+|---|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B | Vulkan, `ngl = 99`, all in VRAM, mmap | 19.9 GiB | 3.36 (3.34-3.47) | 5.67 (5.66-5.78) | 1.69x | 0.14-0.59 |
+| Qwen3.8-27B | Vulkan, `ngl = 99`, all in VRAM, mmap | 20.4 GiB | 3.81 (3.66-4.04) | 6.43 (5.75-6.52) | 1.69x | 0.11-0.63 |
+| gpt-oss-20b | Vulkan, `ngl = 99`, all in VRAM, mmap | 11.2 GiB | 2.08 (2.07-2.08) | 3.00 (3.00-3.00) | 1.44x | 0.13-0.42 |
+| Qwen3-Coder-Next | ROCm, `n-cpu-moe = 26` (experts of 26 blocks on the host), `lm = none` | 35.8 GiB | 15.1 (9.98-17.59) | - | - | 1.13-1.22 |
+| Qwen3.8-Flash-Next | Strata, `--resident-experts` (the experts in host RAM) | 127 GiB | 15.5 (15.27-15.80) | - | - | 0.64-1.01 |
+
+What it says:
+- **For a model that fits in VRAM, the page cache is a real but secondary
+  signal.** A cold reload adds 0.9-2.6 s (0.08-0.13 s per GiB of files on
+  this NVMe), 1.4-1.7x the warm cost, not the order of magnitude the exit
+  criterion expected. The spreads are tight (within 0.4 s), so the table
+  reproduces.
+- **The large costs go with the offload setup, not obviously the engine.**
+  The two ~15 s models are the two much larger than the card's 32 GiB, and
+  both stage a large host-side expert tier at load (Coder-Next reads its CPU
+  experts into anonymous RAM under `lm = none`; Strata loads its resident
+  experts). The three fast models put everything in VRAM. Engine and offload
+  move together across these five models, so the table cannot separate
+  them. To separate them: a VRAM-fitting model on the ROCm engine, or
+  Coder-Next with `lm = mmap` (warm and cold).
+- **Coder-Next's warm cost is noisy** (17.6, 15.1, 10.0 s) and fell as its
+  files' residency rose (0.01, 0.10, 0.13): a read-in load seems to gain from
+  cached pages too. Three cycles are too few; run more before P4 ranks on it.
+- `spawn_s` is 0.11 s (0.21 s on ROCm), down from the 1.01 s the 1.0 s health
+  poll forced. Kills take 0.1-0.6 s on Vulkan and about 1 s for the two big
+  models.
+- The loads rows written while the router ran as `llama-router` (2026-10-18,
+  evening) read every file as fully cached: the kernel hides residency from
+  a process that can't write the file. Their residency columns are wrong;
+  their times are fine.
+
 **Scope**
 
 - Time every load, per engine, **warm** and **cold**. Recorded, with the gaps
@@ -1535,8 +1573,8 @@ table shows so far (successful loads):
     while a lease pins a model in the way; it needs an admin key), cold by
     `POSIX_FADV_DONTNEED` on `model_files` (`pagecache.drop_cache`) for the
     mmap'd llama.cpp models only, and the table built from the router's own
-    rows with `wait_s` taken out. Open: running it on the box once this
-    branch is deployed.
+    rows with `wait_s` taken out. Run on the box 2026-10-18 (the table
+    above).
 
 **Exit criteria**
 
@@ -1544,10 +1582,17 @@ table shows so far (successful loads):
   wait taken out. *Changed 2026-10-18:* the original check, "consistent with
   the measured ~35 s Strata restart and the slower llama.cpp 80B load", is not
   borne out. Strata reloads in 15-28 s, and Coder-Next is as fast on average.
-- For llama.cpp models loaded through mmap, warm and cold reload of the same
-  model differ by an order of magnitude, or the page-cache signal is wrong. For
-  Strata and for `lm = none` models, residency is not a cost signal, and the
-  table says so instead of ranking on it.
+- ~~For llama.cpp models loaded through mmap, warm and cold reload of the
+  same model differ by an order of magnitude, or the page-cache signal is
+  wrong.~~ *Changed 2026-10-18:* measured, they differ by 1.4-1.7x for
+  models that fit in VRAM, and the signal is right (warm rows read 1.0, cold
+  0.0). Restated: for an mmap'd llama.cpp model, the cold cost is the warm
+  cost plus a per-GiB read term, measured per box (0.08-0.13 s/GiB here), so
+  P4 uses residency as a tie-breaker scaled by that term, never as the main
+  rank. For Strata and for `lm = none` models, residency is not a cost
+  signal, and the table says so instead of ranking on it.
+- Open before P4 trusts the table: separate offload from engine (above),
+  and enough Coder-Next cycles to tell its noise from its residency.
 
 ## P4 — Budget eviction replaces the count cap
 
@@ -1811,7 +1856,7 @@ being empty.
 | P2.8-3 router API keys, two scopes, UI behind a proxy | deployed (the router's own user reverted; it runs as the operator's user) | mid (every route) | clients identified, revocable, and kept off admin routes | autonomous non-Anthropic agents |
 | P2.9 eviction cooldown | decided, not started | mid (a new deferral in the planner) | two alternating users stop thrashing | — (P4 inherits it) |
 | P3 footprint, advisory | P3-0 to P3-8 deployed, P3-7's hardware run done; exit checks on live traffic open | low | earns the confidence P4 needs | P4 |
-| P3.5 reload cost | **next**: recorders deployed; four gaps fixed (`p35-cost-gaps`); collection and the cost table open | low | the number eviction actually optimizes | P4 |
+| P3.5 reload cost | cost table measured 2026-10-18; offload vs engine and Coder-Next's noise open | low | the number eviction actually optimizes | P4 |
 | P4 budget eviction | not started | high | the actual feature | P5 |
 | P5 dynamic placement | not started | high | removes fixed GPU allocation | — |
 
