@@ -107,6 +107,7 @@ ROUTE_AUTH: dict[str, auth.RouteAuth] = {
     "/models/load": auth.ADMIN, "/models/unload": auth.ADMIN,
     "/router": auth.CLIENT, "/router/models": auth.CLIENT, "/router/gpu": auth.CLIENT,
     "/router/status_timeline": auth.CLIENT, "/router/history": auth.CLIENT, "/router/loads": auth.CLIENT,
+    "/router/unloads": auth.CLIENT,
     "/router/leases": auth.CLIENT, "/router/leases/{lease_id}": auth.CLIENT,
     "/router/leases/{lease_id}/renew": auth.CLIENT,
     "/router/languages": auth.CLIENT, "/router/translate": auth.CLIENT,
@@ -334,7 +335,7 @@ async def router_reload():
 
 # overwrites /model/load /model/unload
 @app.post("/models/unload")
-async def router_unload(body: ModelActionRequest):
+async def router_unload(body: ModelActionRequest, request: Request):
     """
     Unloads a model by killing all of its replica processes
 
@@ -354,7 +355,7 @@ async def router_unload(body: ModelActionRequest):
     if not(model_id in r.config.models):
         raise HTTPException(status_code=404, detail=f"Model {model_id} not found")
     try:
-        await r.unload_model(model_id, force=bool(body.get("force", False)))
+        await r.unload_model(model_id, force=bool(body.get("force", False)), key=_key_name(request))
     except ModelLeased as e:
         return _model_leased(str(e), e.conflicts, success_field=True)
     return {"success": True}
@@ -559,6 +560,25 @@ async def router_loads(
     r = get_router()
     limit = max(0, min(limit, 100000))
     return await r.get_loads(model or "", limit)
+
+@app.get("/router/unloads")
+async def router_unloads(
+    model: str | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    """
+    Returns unload-event rows (one per model whose replicas the scheduler killed), newest first
+
+    Args:
+        model (str | None)  : The model to filter by, or None/"" for all models
+        limit (int)         : Max rows to return, clamped to [0, 100000]; 0 means everything
+
+    Returns:
+        The list of unload rows, most recent first
+    """
+    r = get_router()
+    limit = max(0, min(limit, 100000))
+    return await r.get_unloads(model or "", limit)
 
 # Dashboard
 

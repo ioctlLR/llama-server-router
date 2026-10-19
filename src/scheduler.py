@@ -157,6 +157,7 @@ CLIENT_AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
 # (model, request_time, response_time, prompt_n, predicted_n, cache_n, prompt_ms, predicted_ms, *, key_name)
 HistorySink = Callable[..., Awaitable[None]]
 RecordLoadSink = Callable[[dict[str, Any]], Awaitable[None]]
+RecordUnloadSink = Callable[[dict[str, Any]], Awaitable[None]]
 CacheBytesProvider = Callable[[str], tuple[int, int]]
 
 
@@ -252,6 +253,8 @@ class Scheduler:
         record_history (HistorySink | None) : receives (model, request_time, response_time, prompt_n, predicted_n, cache_n,
                                               prompt_ms, predicted_ms)
         record_load (RecordLoadSink | None) : receives one dict per load the scheduler performs
+        record_unload (RecordUnloadSink | None) : receives one dict per model whose replicas the scheduler kills
+            (a swap's eviction, an explicit unload, a reload's swap-out; not stop() or a crash)
         model_cache_bytes (CacheBytesProvider | None) : model -> (resident, total) page-cache bytes of its files
         clock (Callable[[], float]) : the wall clock every timestamp and wait is read from (tests advance a fake one)
         on_swap (Callable[[frozenset[str]], None] | None) : called with the swapped models' set at the config
@@ -262,6 +265,7 @@ class Scheduler:
                  spawner: Spawner = asyncio_spawner, transport: httpx.AsyncBaseTransport | None = None,
                  record_history: HistorySink | None = None,
                  record_load: RecordLoadSink | None = None,
+                 record_unload: RecordUnloadSink | None = None,
                  model_cache_bytes: CacheBytesProvider | None = None,
                  clock: Callable[[], float] = time.time,
                  on_swap: Callable[[frozenset[str]], None] | None = None) -> None:
@@ -276,6 +280,7 @@ class Scheduler:
         self._transport = transport
         self._record_history = record_history
         self._record_load = record_load
+        self._record_unload = record_unload
         self._cache_bytes_of = model_cache_bytes
         self._clock = clock
         self._on_swap = on_swap
@@ -773,10 +778,13 @@ class Scheduler:
         # failure inside the spawn block still carries the windows the attempts measured.
         timings: list[tuple[float, float | None, bool]] = []
         evicted_done: list[str] = [] # the evictions as they complete, not the plan (a cancel may land mid-eviction)
+        waited: float | None = None # decision to the GPUs' lease held: the queue this load sat in, not its cost
+        evict_s: float | None = None # the evictions' kills, from the first SIGTERM to the last exit (or the cancel)
         recorded = False # the ok row, once its write has started: a cancel that follows records nothing
         self.state.begin_loading(model_id)
         try:
             plan, lease = await self._lock_for_load(model_id, still_wanted)
+            waited = self._clock() - started
             print(f"[ROUTER] initiate loading of model: {model_id} (gpus {list(lease.gpus)})...", flush=True)
             if plan.already_resident:
                 self.state.touch(model_id, self._clock())
@@ -805,18 +813,18 @@ class Scheduler:
                     ports_by_model = {mid: list(self.state.model_ports(mid)) for mid in plan.evict}
 
                     async def evict(mid: str) -> None:
-                        async with asyncio.TaskGroup() as tg:
-                            for port in ports_by_model[mid]:
-                                tg.create_task(self._kill_replica(port))
+                        await self._kill_model(mid, ports_by_model[mid], "swap", evicted_for=model_id, key=key)
                         self.state.forget(mid)
                         evicted_done.append(mid)
 
                     self._clear_to_evict(plan.evict, force=force, why=f"a forced load of {model_id}", by=RevokedBy.FORCE)
+                    evict_t0 = self._clock()
                     try:
                         async with asyncio.TaskGroup() as tg:
                             for mid in plan.evict:
                                 tg.create_task(evict(mid))
                     finally:
+                        evict_s = self._clock() - evict_t0
                         self.state.evicting.difference_update(plan.evict)
 
             # 2) spawn missing replicas, one process per replica
@@ -856,7 +864,8 @@ class Scheduler:
             print(f"[LOAD CONFIRMATION] Loaded models: {self.state.loaded_models()}", flush=True)
             recorded = True
             await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
-                                                           "ok", None, evicted_done, key))
+                                                           "ok", None, evicted_done, key,
+                                                               wait_s=waited, evict_s=evict_s))
             return True
         except asyncio.CancelledError:
             # stop() cancelled this load: the row still lands, before stop() returns — unless the ok
@@ -864,7 +873,8 @@ class Scheduler:
             # settles that write, then the cancel re-raises into this handler).
             if not recorded and model_id in self.config.models:
                 await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
-                                                               "cancelled", None, evicted_done, key))
+                                                               "cancelled", None, evicted_done, key,
+                                                               wait_s=waited, evict_s=evict_s))
             raise
         except Exception as exc:
             if plan is None and isinstance(exc, (UnknownModel, LeaseEnded)):
@@ -872,7 +882,8 @@ class Scheduler:
             if isinstance(exc, ModelLeased):
                 raise # refused before any eviction or spawn: no load happened, no row
             await self._record_load_event(self._load_event(model_id, plan, effective, cache, started, timings,
-                                                           "failed", str(exc), evicted_done, key))
+                                                           "failed", str(exc), evicted_done, key,
+                                                               wait_s=waited, evict_s=evict_s))
             raise
         finally:
             self.state.end_loading(model_id)
@@ -949,9 +960,18 @@ class Scheduler:
     def _load_event(self, model_id: str, plan: LoadPlan | None, trigger: str,
                     cache: tuple[int, int], started: float,
                     timings: list[tuple[float, float | None, bool]],
-                    outcome: str, error: str | None, evicted: list[str], key: str | None = None) -> dict[str, Any]:
+                    outcome: str, error: str | None, evicted: list[str], key: str | None = None, *,
+                    wait_s: float | None = None, evict_s: float | None = None) -> dict[str, Any]:
         """
         One loads row: the load's trigger, outcome, timings and starting residency
+
+        total_s runs from the decision to ready (or to the failure or cancel) and
+        holds, in order, wait_s (the wait for the GPUs' exclusive lease: the
+        in-flight work it drained, the loads ahead of it), the residency read,
+        evict_s (the evictions' kills, null when it evicted nothing) and the
+        spawn window. A load that never got its lease waited the whole time, so
+        its wait_s is total_s. The cost of a load is total_s - wait_s; spawn_s +
+        load_s is the engine's part of it.
 
         The row's spawn_s/load_s pair is one replica's, chosen here so every outcome
         carries it (a cancel or a failure inside the spawn block throws no measured
@@ -967,6 +987,7 @@ class Scheduler:
         if timings:
             settled = [t for t in timings if t[2]]
             spawn_s, load_s, _ = max(settled if settled else timings, key=lambda t: t[0] + (t[1] or 0.0))
+        total_s = self._clock() - started
         return {
             "ts": started,
             "model": model_id,
@@ -978,7 +999,9 @@ class Scheduler:
             "evicted": sorted(evicted),
             "spawn_s": spawn_s,
             "load_s": load_s,
-            "total_s": self._clock() - started,
+            "wait_s": total_s if plan is None else wait_s,
+            "evict_s": evict_s,
+            "total_s": total_s,
             "cache_resident_bytes": cache[0],
             "cache_total_bytes": cache[1],
             "key_name": key, # the API key that asked for it: an explicit load's caller, a lease's taker
@@ -993,9 +1016,13 @@ class Scheduler:
         cancellation (a stopping router answers no success), and the row is one per
         load, so the caller records again only if nothing was written yet.
         """
-        if self._record_load is None:
+        await self._record_event(self._record_load, event, "load")
+
+    async def _record_event(self, sink: RecordLoadSink | None, event: dict[str, Any], what: str) -> None:
+        """Hands event to sink, the write landing even if this task is cancelled (see _record_load_event)."""
+        if sink is None:
             return
-        task = asyncio.ensure_future(self._record_load(event))
+        task = asyncio.ensure_future(sink(event))
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -1005,31 +1032,70 @@ class Scheduler:
                 await asyncio.sleep(0)
             raise
         except Exception as exc:
-            print(f"[ROUTER] failed to record load event: {exc}", flush=True)
+            print(f"[ROUTER] failed to record {what} event: {exc}", flush=True)
 
-    async def unload_model(self, model_id: str, force: bool = False) -> None:
+    async def _kill_model(self, model_id: str, ports: Iterable[int], trigger: str, *, evicted_for: str | None = None,
+                          key: str | None = None, wait_s: float | None = None) -> None:
         """
-        Unloads a model by terminating all of its replicas
+        Kills model_id's replicas at ports together and records one unloads row
+
+        trigger is why: "swap" (evicted for evicted_for's load), "unload" (/models/unload)
+        or "reload" (a config reload's swap-out). kill_s runs from the first
+        SIGTERM to the last replica's exit, so it includes any wait out the kill
+        grace before a SIGKILL; wait_s is the caller's wait for the GPUs' lease
+        (null for a swap, whose load row carries it). The outcome is "failed" when
+        a kill raised (the replica stays tracked) and "cancelled" when stop()
+        cut the kills short; that row is written before stop() returns.
+        """
+        ports = list(ports)
+        # Read off the replicas, not the config: a reload's rollback swaps out models the running config lacks.
+        replicas = [r for r in (self.state.replicas.get(p) for p in ports) if r is not None]
+        engine = "strata" if any(isinstance(r, StrataReplica) for r in replicas) else "llama.cpp"
+        gpus = list(replicas[0].gpus) if replicas else []
+        t0 = self._clock()
+        outcome = "cancelled"
+        try:
+            async with asyncio.TaskGroup() as tg:
+                kills = [tg.create_task(self._kill_replica(port)) for port in ports]
+            outcome = "ok" if all(k.result() for k in kills) else "failed"
+        finally:
+            await self._record_event(self._record_unload, {
+                "ts": t0,
+                "model": model_id,
+                "engine": engine,
+                "gpus": gpus,
+                "trigger": trigger,
+                "evicted_for": evicted_for,
+                "outcome": outcome,
+                "replicas": len(ports),
+                "wait_s": wait_s,
+                "kill_s": self._clock() - t0,
+                "key_name": key,
+            }, "unload")
+
+    async def unload_model(self, model_id: str, force: bool = False, key: str | None = None) -> None:
+        """
+        Unloads a model by terminating all of its replicas; key names the caller's API key in its row
 
         Raises:
             ModelLeased: If a live lease pins it and force is not set (force revokes its leases)
         """
-        await self._submit(self._unload(model_id, force))
+        await self._submit(self._unload(model_id, force, key))
 
-    async def _unload(self, model_id: str, force: bool = False) -> None:
+    async def _unload(self, model_id: str, force: bool = False, key: str | None = None) -> None:
         if not force and model_id in self._pinned():
             raise self._model_leased("unloading would evict", {model_id}) # before waiting out its in-flight work
         gpus = self.placement.gpus_of(model_id)
+        asked = self._clock()
         lease = await self.locks.exclusive(gpus)
+        waited = self._clock() - asked
         print(f"[ROUTER] initiate unloading of model: {model_id} (gpus {list(gpus)})...", flush=True)
         try:
             ports = self.state.model_ports(model_id)
             self._clear_to_evict({model_id}, force=force, why=f"a forced unload of {model_id}", by=RevokedBy.FORCE)
             try:
                 if ports:
-                    async with asyncio.TaskGroup() as tg:
-                        for port in ports:
-                            tg.create_task(self._kill_replica(port))
+                    await self._kill_model(model_id, ports, "unload", key=key, wait_s=waited)
             finally:
                 self.state.evicting.discard(model_id)
             self.state.forget(model_id)
@@ -1123,7 +1189,9 @@ class Scheduler:
         """
         models = frozenset(models)
         gpus = sorted({g for mid in models if mid in self.config.models for g in self.placement.gpus_of(mid)})
+        asked = self._clock()
         lease = await self.locks.exclusive(gpus) if gpus else None
+        waited = self._clock() - asked
         try:
             self.reap_dead()
             resident = tuple(sorted(models & self.state.loaded_models()))
@@ -1136,9 +1204,12 @@ class Scheduler:
             try:
                 if ports:
                     print(f"[ROUTER] reload: unloading {list(resident)} (gpus {gpus})", flush=True)
+                    by_model: dict[str, list[int]] = {}
+                    for port in ports:
+                        by_model.setdefault(self.state.replicas[port].model, []).append(port)
                     async with asyncio.TaskGroup() as tg:
-                        for port in ports:
-                            tg.create_task(self._kill_replica(port))
+                        for mid, mports in by_model.items():
+                            tg.create_task(self._kill_model(mid, mports, "reload", wait_s=waited))
             finally:
                 self.state.evicting.difference_update(models)
             for mid in models:

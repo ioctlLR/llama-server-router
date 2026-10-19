@@ -294,6 +294,25 @@ def test_strata_files_are_the_existing_path_args(pc, tmp_path: Path) -> None:
     assert pc.model_files("Flash", loaded) == sorted([pack, native, ple, profile])
 
 
+def test_strata_split_native_gguf_counts_every_shard(pc, tmp_path: Path) -> None:
+    """Strata: a split --native GGUF names its first shard; the later shards are its weights too (Flash-Next's 36 GiB second one)"""
+    data = tmp_path / "strata-data"
+    data.mkdir()
+    pack = data / "pack.bin"
+    shard1 = data / "native-00001-of-00002.gguf"
+    shard2 = data / "native-00002-of-00002.gguf"
+    unrelated = data / "native-00001-of-00003.gguf"  # another split's shard, not this one's
+    for f in (pack, shard1, shard2, unrelated):
+        f.write_bytes(b"gguf")
+    strata_cfg = tmp_path / "flash-strata.json"
+    strata_cfg.write_text(json.dumps({
+        "exe": "/fake/strata", "args": ["--pack", str(pack), "--native", str(shard1)],
+        "cwd": str(tmp_path), "model_name": "Flash", "port": 8080,
+    }))
+    loaded = write_config(tmp_path, {"Flash": {"engine": "strata", "config": str(strata_cfg)}}, "")
+    assert pc.model_files("Flash", loaded) == sorted([pack, shard1, shard2])
+
+
 def test_cold_file_does_not_report_negative_resident(pc, disk_dir: Path) -> None:
     """A file that is fully cold (both pages DONTNEED) must report resident >= 0"""
     f = disk_dir / "cold.gguf"

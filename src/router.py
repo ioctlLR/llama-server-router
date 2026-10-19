@@ -135,6 +135,7 @@ class LLMRouter:
                                    spawner=spawner, transport=transport,
                                    record_history=self.record_history,
                                    record_load=self.record_load,
+                                   record_unload=self.record_unload,
                                    model_cache_bytes=self.model_cache_bytes,
                                    clock=clock,
                                    on_swap=self._footprint_forget)
@@ -297,14 +298,14 @@ class LLMRouter:
         """
         return await self.scheduler.load_model(model_id, force, key)
 
-    async def unload_model(self, model_id: str, force: bool = False) -> None:
+    async def unload_model(self, model_id: str, force: bool = False, key: str | None = None) -> None:
         """
-        Unloads a model by killing all of its replica processes
+        Unloads a model by killing all of its replica processes (key: the caller's API key, for its row)
 
         Raises:
             ModelLeased: If a live lease pins it and force is not set (force revokes its leases)
         """
-        await self.scheduler.unload_model(model_id, force)
+        await self.scheduler.unload_model(model_id, force, key)
 
     # Leases (P2.7; the scheduler owns them, see scheduler.Scheduler.acquire_lease)
 
@@ -417,14 +418,37 @@ class LLMRouter:
                     total_s REAL,
                     cache_resident_bytes INTEGER NOT NULL DEFAULT 0,
                     cache_total_bytes INTEGER NOT NULL DEFAULT 0,
-                    key_name TEXT
+                    key_name TEXT,
+                    wait_s REAL,
+                    evict_s REAL
                 )
             """)
             cursor = await db.execute("PRAGMA table_info(loads)")
-            if "key_name" not in {row[1] for row in await cursor.fetchall()}:
-                await db.execute("ALTER TABLE loads ADD COLUMN key_name TEXT")
+            load_columns = {row[1] for row in await cursor.fetchall()}
+            for column, kind in (("key_name", "TEXT"), ("wait_s", "REAL"), ("evict_s", "REAL")):
+                if column not in load_columns:
+                    await db.execute(f"ALTER TABLE loads ADD COLUMN {column} {kind}")
             await db.execute('CREATE INDEX IF NOT EXISTS idx_loads_model ON loads(model)')
             await db.execute("CREATE INDEX IF NOT EXISTS idx_loads_time ON loads(ts)")
+            # P3.5: one row per model whose replicas the scheduler killed (a swap, an unload, a reload).
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS unloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    model TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    gpus TEXT NOT NULL,
+                    "trigger" TEXT NOT NULL,
+                    evicted_for TEXT,
+                    outcome TEXT NOT NULL,
+                    replicas INTEGER NOT NULL,
+                    wait_s REAL,
+                    kill_s REAL,
+                    key_name TEXT
+                )
+            """)
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_unloads_model ON unloads(model)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_unloads_time ON unloads(ts)")
             await db.commit()
         self._history_db_ready = True
 
@@ -512,17 +536,43 @@ class LLMRouter:
             async with aiosqlite.connect(self._history_db_path) as db:
                 await db.execute(
                     'INSERT INTO loads (ts, model, engine, gpus, "trigger", outcome, error, evicted, '
-                    "spawn_s, load_s, total_s, cache_resident_bytes, cache_total_bytes, key_name) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "spawn_s, load_s, total_s, cache_resident_bytes, cache_total_bytes, key_name, wait_s, evict_s) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (event["ts"], event["model"], event["engine"], json.dumps(event["gpus"]),
                      event["trigger"], event["outcome"], event.get("error"),
                      json.dumps(event.get("evicted") or []),
                      event["spawn_s"], event["load_s"], event["total_s"],
-                     event["cache_resident_bytes"], event["cache_total_bytes"], event.get("key_name")),
+                     event["cache_resident_bytes"], event["cache_total_bytes"], event.get("key_name"),
+                     event.get("wait_s"), event.get("evict_s")),
                 )
                 await db.commit()
         except Exception as e:
             print(f"[ROUTER] failed to record load event: {e}", flush=True)
+
+    async def record_unload(self, event: dict[str, Any]) -> None:
+        """
+        Inserts one unloads row, swallowing any storage error
+
+        The scheduler's unload callback: one row per model whose replicas it
+        killed, with the trigger (swap / unload / reload), the model a swap
+        evicted it for, the outcome, the lease wait and the kill time.
+
+        Args:
+            event (dict): The unload event the scheduler built (_kill_model)
+        """
+        try:
+            await self._ensure_history_db()
+            async with aiosqlite.connect(self._history_db_path) as db:
+                await db.execute(
+                    'INSERT INTO unloads (ts, model, engine, gpus, "trigger", evicted_for, outcome, replicas, wait_s, kill_s, '
+                    "key_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (event["ts"], event["model"], event["engine"], json.dumps(event["gpus"]), event["trigger"],
+                     event.get("evicted_for"), event["outcome"], event["replicas"], event.get("wait_s"), event["kill_s"],
+                     event.get("key_name")),
+                )
+                await db.commit()
+        except Exception as e:
+            print(f"[ROUTER] failed to record unload event: {e}", flush=True)
 
     async def get_loads(
         self,
@@ -539,6 +589,26 @@ class LLMRouter:
         Returns:
             The list of load rows as dicts (gpus and evicted decoded from JSON)
         """
+        rows = await self._event_rows("loads", model, limit)
+        for d in rows:
+            d["evicted"] = json.loads(d["evicted"]) if d["evicted"] is not None else []
+        return rows
+
+    async def get_unloads(self, model: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        """
+        Returns unload-event rows, most recent first
+
+        Args:
+            model (str)   : The model to filter by; "" for all models
+            limit (int)   : Max rows to return; 0 means no limit
+
+        Returns:
+            The list of unload rows as dicts (gpus decoded from JSON)
+        """
+        return await self._event_rows("unloads", model, limit)
+
+    async def _event_rows(self, table: str, model: str, limit: int) -> list[dict[str, Any]]:
+        """The rows of the loads or unloads table, newest first, gpus decoded."""
         await self._ensure_history_db()
         clauses: list[str] = []
         params: list[Any] = []
@@ -552,14 +622,13 @@ class LLMRouter:
         async with aiosqlite.connect(self._history_db_path) as db:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
-                f"SELECT * FROM loads{where} ORDER BY ts DESC, id DESC{lim}",
+                f"SELECT * FROM {table}{where} ORDER BY ts DESC, id DESC{lim}",
                 params,
             )
             rows: list[dict[str, Any]] = []
             for row in await cursor.fetchall():
                 d = dict(row)
                 d["gpus"] = json.loads(d["gpus"])
-                d["evicted"] = json.loads(d["evicted"]) if d["evicted"] is not None else []
                 rows.append(d)
             return rows
 
@@ -947,10 +1016,22 @@ class LLMRouter:
             cursor = await db.execute(
                 'SELECT model, outcome, "trigger", COUNT(*), '
                 "SUM(CASE WHEN evicted IS NOT NULL AND evicted != '[]' THEN 1 ELSE 0 END), "
-                "COALESCE(SUM(total_s), 0), SUM(CASE WHEN total_s IS NOT NULL THEN 1 ELSE 0 END) "
+                "COALESCE(SUM(total_s), 0), SUM(CASE WHEN total_s IS NOT NULL THEN 1 ELSE 0 END), "
+                "COALESCE(SUM(wait_s), 0), COALESCE(SUM(evict_s), 0) "
                 'FROM loads GROUP BY model, outcome, "trigger" ORDER BY model, outcome, "trigger"')
-            return [{"model": m, "outcome": o, "trigger": t, "loads": n, "swaps": s, "total_s": ts, "timed": tn}
-                    for m, o, t, n, s, ts, tn in await cursor.fetchall()]
+            return [{"model": m, "outcome": o, "trigger": t, "loads": n, "swaps": s, "total_s": ts, "timed": tn,
+                     "wait_s": ws, "evict_s": es}
+                    for m, o, t, n, s, ts, tn, ws, es in await cursor.fetchall()]
+
+    async def unload_totals(self) -> list[dict[str, Any]]:
+        """Per model, trigger and outcome: the unloads table's rows and their kill seconds."""
+        await self._ensure_history_db()
+        async with aiosqlite.connect(self._history_db_path) as db:
+            cursor = await db.execute(
+                'SELECT model, "trigger", outcome, COUNT(*), COALESCE(SUM(kill_s), 0) '
+                'FROM unloads GROUP BY model, "trigger", outcome ORDER BY model, "trigger", outcome')
+            return [{"model": m, "trigger": t, "outcome": o, "unloads": n, "kill_s": ks}
+                    for m, t, o, n, ks in await cursor.fetchall()]
 
     async def metrics_text(self) -> str:
         """
@@ -958,9 +1039,10 @@ class LLMRouter:
 
         The router's (llama_router_*): queue depth, per-GPU status, per-model
         residency, in-flight and queued requests and ready replicas, leases by
-        state and the lease queue, loads and swaps and their seconds from the
-        loads table, requests and tokens from the history (both tables are
-        counters a /router/reset_history resets). Then each ready replica's own
+        state and the lease queue, loads and swaps and their seconds (total,
+        lease wait, evictions) from the loads table, unloads and their kill
+        seconds from the unloads table, requests and tokens from the history
+        (all counters; /router/reset_history resets the history's). Then each ready replica's own
         families (llama.cpp's llamacpp:*, Strata's vllm:* and strata:*). The
         per-model in-flight counts are model_snapshot()'s, the ones /status and
         /router serve. A history DB that cannot be read leaves only its
@@ -1017,9 +1099,10 @@ class LLMRouter:
                     fp["correction"]["vram"], model=mid)
         try:
             load_rows, history_rows = await self.load_totals(), await self.history_totals()
+            unload_rows = await self.unload_totals()
             self._metrics_db_error = None
         except Exception as exc: # a locked, corrupt or missing DB: the gauges and the engines' families still answer
-            load_rows, history_rows = [], []
+            load_rows, history_rows, unload_rows = [], [], []
             if self._metrics_db_error != str(exc):
                 print(f"[ROUTER] /metrics: the history DB cannot be read ({exc}); its counters are left out", flush=True)
             self._metrics_db_error = str(exc)
@@ -1028,8 +1111,20 @@ class LLMRouter:
             add("llama_router_loads_total", "counter", "Loads the scheduler performed (the loads table).",
                 row["loads"], **labels)
             add("llama_router_swaps_total", "counter", "Loads that evicted another model first.", row["swaps"], **labels)
-            add("llama_router_load_seconds_total", "counter", "Seconds those loads took, spawn to ready.",
+            add("llama_router_load_seconds_total", "counter", "Seconds those loads took, decision to ready.",
                 row["total_s"], **labels)
+            add("llama_router_load_wait_seconds_total", "counter",
+                "Of those, seconds waiting for the GPUs' exclusive lease (not the load's own cost).",
+                row["wait_s"], **labels)
+            add("llama_router_load_evict_seconds_total", "counter", "Of those, seconds killing the evicted models.",
+                row["evict_s"], **labels)
+        for row in unload_rows:
+            labels = {"model": row["model"], "trigger": row["trigger"], "outcome": row["outcome"]}
+            add("llama_router_unloads_total", "counter",
+                "Models whose replicas the scheduler killed: swap, unload, reload (the unloads table).",
+                row["unloads"], **labels)
+            add("llama_router_unload_seconds_total", "counter",
+                "Seconds those kills took, first SIGTERM to the last exit.", row["kill_s"], **labels)
         for row in history_rows:
             m = {"model": row["model"]}
             add("llama_router_requests_total", "counter", "Requests served that reported tokens (the history).",

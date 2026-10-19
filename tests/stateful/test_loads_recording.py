@@ -12,6 +12,11 @@ records nothing. The tests that need several rows alternate A and B on GPU 0.
 The router-facing read is `LLMRouter.get_loads(model, limit)` (async, newest
 first, model "" for all), the counterpart of get_history.
 
+Beside each load, the scheduler records the kills (the unloads table: a
+swap's eviction, an explicit unload, a reload's swap-out), and a load row
+splits its lease wait (wait_s) and its evictions (evict_s) out of total_s, so
+a cost table can take the queue out: the tests after the load ones.
+
 The history table beside it gains the engine's own prefill and decode times
 (`prompt_ms`, `predicted_ms` from the reply's timings), which `recent_rates`
 turns into /status's rolling per-model rates: the tests at the bottom.
@@ -32,7 +37,7 @@ from typing import Any
 import httpx
 import pytest
 
-from core.inproc import FakeWorld, snapshot, write_inproc_configs
+from core.inproc import FakeWorld, snapshot, write_inproc_configs, write_inproc_model
 from router import LLMRouter
 
 pytestmark = pytest.mark.stateful
@@ -47,8 +52,11 @@ MODELS: dict[str, dict[str, Any]] = {
 }
 COLUMNS = {
     "ts", "model", "engine", "gpus", "trigger", "outcome",
-    "error", "evicted", "spawn_s", "load_s", "total_s",
+    "error", "evicted", "spawn_s", "load_s", "total_s", "wait_s", "evict_s",
     "cache_resident_bytes", "cache_total_bytes",
+}
+UNLOAD_COLUMNS = {
+    "ts", "model", "engine", "gpus", "trigger", "evicted_for", "outcome", "replicas", "wait_s", "kill_s", "key_name",
 }
 QUIET_TIMEOUT = 10.0
 
@@ -71,6 +79,7 @@ class InprocRouter:
         self.router = LLMRouter(str(router_path), str(models_dir),
                                 spawner=self.world.spawn, transport=self.world.transport)
         self.router._history_db_path = str(self.work_dir / "history.db")
+        self.models = models
         self.run(self.router.start())
 
     def run(self, coro: Any) -> Any:
@@ -104,6 +113,9 @@ class InprocRouter:
 
     def loads(self, model: str = "", limit: int = 100) -> list[dict[str, Any]]:
         return self.run(self.router.get_loads(model, limit))
+
+    def unloads(self, model: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        return self.run(self.router.get_unloads(model, limit))
 
     def close(self) -> None:
         try:
@@ -150,13 +162,14 @@ def test_explicit_load_records_trigger_explicit(ctx: InprocRouter) -> None:
 
 
 def test_llama_cpp_row_timings(ctx: InprocRouter) -> None:
-    """spawn_s and load_s are measured for llama.cpp and fit inside total_s"""
+    """spawn_s, load_s and the lease wait are measured for llama.cpp and fit inside total_s; nothing evicted, no evict_s"""
     ctx.load("A")
     row = ctx.loads()[0]
     assert isinstance(row["ts"], (int, float))
-    for key in ("spawn_s", "load_s", "total_s"):
+    for key in ("spawn_s", "load_s", "total_s", "wait_s"):
         assert isinstance(row[key], (int, float)) and row[key] >= 0, key
-    assert row["spawn_s"] + row["load_s"] <= row["total_s"] + 1e-6
+    assert row["evict_s"] is None
+    assert row["wait_s"] + row["spawn_s"] + row["load_s"] <= row["total_s"] + 1e-6
 
 
 def test_an_already_resident_load_records_nothing(ctx: InprocRouter) -> None:
@@ -300,7 +313,7 @@ def test_strata_row_has_null_load_s() -> None:
 
 
 def test_init_history_db_adds_the_loads_table_to_an_old_db(ctx: InprocRouter) -> None:
-    """A history DB from before P3.5-2 gains the loads table and keeps its rows"""
+    """A history DB from before P3.5-2 gains the loads and unloads tables and keeps its rows"""
     old = ctx.work_dir / "old" / "history.db"
     old.parent.mkdir()
     with sqlite3.connect(old) as db:
@@ -314,10 +327,31 @@ def test_init_history_db_adds_the_loads_table_to_an_old_db(ctx: InprocRouter) ->
     ctx.run(ctx.router.init_history_db())
     with sqlite3.connect(old) as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(loads)")}
+        unload_columns = {row[1] for row in db.execute("PRAGMA table_info(unloads)")}
         assert db.execute("SELECT COUNT(*) FROM history").fetchone() == (1,)
     assert COLUMNS <= columns
+    assert UNLOAD_COLUMNS <= unload_columns
     ctx.load("A")
     assert len(ctx.loads()) == 1
+
+
+def test_init_history_db_adds_the_wait_and_evict_columns_to_an_old_loads_table(ctx: InprocRouter) -> None:
+    """A loads table from before the split gains wait_s and evict_s, its old rows reading null"""
+    old = ctx.work_dir / "old" / "history.db"
+    old.parent.mkdir()
+    with sqlite3.connect(old) as db:
+        db.execute("CREATE TABLE loads (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, model TEXT NOT NULL, "
+                   "engine TEXT NOT NULL, gpus TEXT NOT NULL, \"trigger\" TEXT NOT NULL, outcome TEXT NOT NULL, "
+                   "error TEXT, evicted TEXT, spawn_s REAL, load_s REAL, total_s REAL, "
+                   "cache_resident_bytes INTEGER NOT NULL DEFAULT 0, cache_total_bytes INTEGER NOT NULL DEFAULT 0)")
+        db.execute("INSERT INTO loads (ts, model, engine, gpus, \"trigger\", outcome, evicted, spawn_s, load_s, "
+                   "total_s) VALUES (1, 'A', 'llama.cpp', '[0]', 'explicit', 'ok', '[]', 1.0, 2.0, 3.5)")
+    ctx.router._history_db_path = str(old)
+    ctx.router._history_db_ready = False
+    ctx.load("A")
+    new, old_row = ctx.loads()
+    assert (old_row["wait_s"], old_row["evict_s"], old_row["key_name"]) == (None, None, None)
+    assert isinstance(new["wait_s"], (int, float))
 
 
 def test_the_scheduler_core_does_not_import_sqlite() -> None:
@@ -540,6 +574,9 @@ def test_a_load_cancelled_before_any_spawn_records_null_spawn_s(ctx: InprocRoute
     assert (row["trigger"], row["outcome"]) == ("explicit", "cancelled")
     assert row["spawn_s"] is None
     assert row["load_s"] is None
+    # It never got the GPUs: all of it was the wait, none of it the load's own cost.
+    assert row["wait_s"] == row["total_s"]
+    assert row["evict_s"] is None
 
 
 def test_a_load_cancelled_during_the_residency_read_records_no_evictions(ctx: InprocRouter) -> None:
@@ -949,3 +986,123 @@ def test_status_serves_the_recent_rates(ctx: InprocRouter) -> None:
     assert models["A"]["recent"]["decode_n"] == 1
     assert models["A"]["recent"]["decode_tok_s"] == round(1000.0 * history(ctx)[0]["predicted_n"] / 20.0, 1)
     assert models["C"]["recent"] == {"decode_tok_s": None, "decode_n": 0, "prefill_tok_s": None, "prefill_n": 0}
+
+
+# The lease wait, the evictions and the unloads (P3.5)
+
+
+def test_a_swap_times_its_evictions(ctx: InprocRouter) -> None:
+    """A swap's row has evict_s, and wait, evictions and the spawn window together fit total_s"""
+    ctx.load("A")
+    ctx.load("B")
+    row = ctx.loads(model="B")[0]
+    assert row["evicted"] == ["A"]
+    assert isinstance(row["evict_s"], (int, float)) and row["evict_s"] >= 0
+    assert row["wait_s"] + row["evict_s"] + row["spawn_s"] + row["load_s"] <= row["total_s"] + 1e-6
+
+
+def test_wait_s_is_the_wait_for_the_gpus(ctx: InprocRouter) -> None:
+    """A load behind an in-flight generation on its GPU: the drain is wait_s, not the load's own cost"""
+    ctx.load("A")
+    ctx.world.hold_chat("A")
+    fut = ctx.send("A")
+    ctx.run(asyncio.wait_for(ctx.world.chats_parked("A"), QUIET_TIMEOUT))
+    task = ctx.loop.create_task(ctx.router.load_model("B"))  # B shares GPU 0: it waits for the generation
+    ctx.settle(0.3)
+    assert not task.done()
+    ctx.world.release_chat("A")
+    ctx.wait_quiet(task, fut)
+    row = ctx.loads(model="B")[0]
+    assert row["outcome"] == "ok"
+    assert row["wait_s"] >= 0.25
+    # The rest (residency read, the kill, the spawn) is quick on the fake: the wait is most of the row.
+    assert row["total_s"] - row["wait_s"] < row["wait_s"]
+
+
+def test_a_swap_records_the_evicted_models_unload(ctx: InprocRouter) -> None:
+    """One unloads row per evicted model: trigger swap, evicted_for the loading model, no wait of its own"""
+    ctx.load("A")
+    ctx.run(ctx.router.load_model("B", key="ops"))
+    row, = ctx.unloads()
+    assert UNLOAD_COLUMNS <= set(row)
+    assert (row["model"], row["trigger"], row["evicted_for"], row["outcome"]) == ("A", "swap", "B", "ok")
+    assert (row["engine"], row["gpus"], row["replicas"]) == ("llama.cpp", [0], 1)
+    assert row["wait_s"] is None  # the load's row has it
+    assert row["key_name"] == "ops"
+    load = ctx.loads(model="B")[0]
+    assert 0 <= row["kill_s"] <= load["evict_s"] + 1e-6
+    assert load["ts"] <= row["ts"]
+
+
+def test_an_explicit_unload_records_its_wait_and_kill(ctx: InprocRouter) -> None:
+    ctx.load("A")
+    ctx.run(ctx.router.unload_model("A", key="ops"))
+    row, = ctx.unloads()
+    assert (row["model"], row["trigger"], row["evicted_for"], row["outcome"]) == ("A", "unload", None, "ok")
+    assert isinstance(row["wait_s"], (int, float)) and isinstance(row["kill_s"], (int, float))
+    assert row["key_name"] == "ops"
+
+
+def test_unloading_a_model_that_is_not_loaded_records_nothing(ctx: InprocRouter) -> None:
+    ctx.run(ctx.router.unload_model("A"))
+    assert ctx.unloads() == []
+
+
+def test_kill_s_includes_the_wait_out_the_kill_grace() -> None:
+    """A replica slow to exit on SIGTERM: kill_s prices the wait, all replicas killed together"""
+    ctx = InprocRouter(models={"A": {"instances": 2, "gpus": [0]}}, settings={"GRACEFUL_KILL_TIMEOUT": 2.0})
+    try:
+        ctx.load("A")
+        for port in ctx.router.model_ports("A"):
+            ctx.world.by_port[port].slow_term = 0.3
+        ctx.run(ctx.router.unload_model("A"))
+        row, = ctx.unloads()
+        assert row["replicas"] == 2
+        assert 0.25 <= row["kill_s"] < 0.6  # in parallel, not one after the other
+    finally:
+        ctx.close()
+
+
+def test_a_reload_records_its_swap_out() -> None:
+    """A config reload's swap-out of a resident model: trigger reload, with the reload's wait for the GPUs"""
+    ctx = InprocRouter()
+    try:
+        ctx.load("A")
+        write_inproc_model(ctx.work_dir, "A", {**ctx.models["A"], "args": {"ctk": "q8_0"}})
+        ctx.run(ctx.router.reload())
+        row, = ctx.unloads()
+        assert (row["model"], row["trigger"], row["evicted_for"], row["outcome"]) == ("A", "reload", None, "ok")
+        assert isinstance(row["wait_s"], (int, float))
+        assert [r["trigger"] for r in ctx.loads(model="A")] == ["reload", "explicit"]
+    finally:
+        ctx.close()
+
+
+def test_a_strata_unload_names_its_engine() -> None:
+    ctx = InprocRouter(models={**MODELS, "S": {"instances": 1, "gpus": [1], "engine": "strata"}})
+    try:
+        ctx.load("S")
+        ctx.run(ctx.router.unload_model("S"))
+        row, = ctx.unloads(model="S")
+        assert (row["engine"], row["gpus"], row["trigger"]) == ("strata", [1], "unload")
+    finally:
+        ctx.close()
+
+
+def test_a_crash_and_a_stop_are_not_unloads(ctx: InprocRouter) -> None:
+    ctx.load("A")
+    ctx.world.by_port[ctx.router.model_ports("A")[0]].crash()
+    ctx.settle()
+    ctx.load("A")
+    ctx.run(ctx.router.stop())
+    assert ctx.unloads() == []
+
+
+def test_metrics_count_the_waits_evictions_and_unloads(ctx: InprocRouter) -> None:
+    ctx.load("A")
+    ctx.load("B")
+    text = ctx.run(ctx.router.metrics_text())
+    for family in ("llama_router_load_wait_seconds_total", "llama_router_load_evict_seconds_total",
+                   "llama_router_unload_seconds_total"):
+        assert f"# TYPE {family} counter" in text, family
+    assert 'llama_router_unloads_total{model="A",trigger="swap",outcome="ok"} 1' in text
