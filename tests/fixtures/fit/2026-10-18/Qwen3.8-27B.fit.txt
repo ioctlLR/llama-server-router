@@ -1,0 +1,13 @@
+# /opt/llama/vulkan/bin/llama-fit-params --model /srv/ai/models/ukisai/Swift-1.5-Qwen3.8-27B-GGUF/Swift-1.5-Qwen3.8-27B-Q5_K_M.gguf -fa on -b 4096 -ub 1024 -c 100000 -np 2 -ctk q8_0 -ctkd q8_0 -ctv q8_0 -ctvd q8_0 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0 -lv 4
+# env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 GGML_VK_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+-c 100000 -ngl -1
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+0.00.015.798 I common_params_fit_impl: getting device memory data for initial parameters:
+0.00.253.641 I common_memory_breakdown_print: | memory breakdown [MiB]                    | total    free     self   model   context   compute    unaccounted |
+0.00.253.644 I common_memory_breakdown_print: |   - Vulkan0 (AI PRO R9700 (RADV GFX1201)) | 32624 = 32256 + (23886 = 18882 +    3631 +    1372) +      -23518 |
+0.00.253.644 I common_memory_breakdown_print: |   - Host                                  |                   1011 =   833 +       0 +     178                |
+0.00.278.468 I common_params_fit_impl: projected to use 23886 MiB of device memory vs. 32256 MiB of free device memory
+0.00.278.471 I common_params_fit_impl: will leave 8370 >= 1024 MiB of free device memory, no changes needed
+0.00.278.471 I common_fit_params: successfully fit params to free device memory
+0.00.278.475 I common_fit_params: fitting params to free memory took 0.26 seconds
+0.00.278.479 I llama_fit_params: printing fitted CLI arguments to stdout...

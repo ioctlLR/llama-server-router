@@ -1,0 +1,14 @@
+# /opt/llama/rocm/bin/llama-fit-params --model /srv/ai/models/unsloth/Qwen3-Coder-Next-GGUF/Qwen3-Coder-Next-UD-IQ4_XS.gguf -fa on --n-cpu-moe 26 -b 4096 -ub 4096 -t 16 -c 393216 -np 2 -lm none --temp 0.7 --top-p 0.8 --top-k 20 --repeat-penalty 1.05 -lv 4
+# env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+-c 393216 -ngl -1 -ot "blk\.0\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.1\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.2\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.3\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.4\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.5\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.6\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.7\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.8\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.9\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.10\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.11\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.12\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.13\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.14\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.15\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.16\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.17\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.18\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.19\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.20\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.21\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.22\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.23\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.24\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU,blk\.25\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU"
+0.00.401.399 I ggml_cuda_init: found 1 ROCm devices (Total VRAM: 32624 MiB):
+0.00.401.413 I   Device 0: AMD Radeon AI PRO R9700, gfx1201 (0x1201), VMM: no, Wave Size: 32, VRAM: 32624 MiB
+0.00.402.009 I common_params_fit_impl: getting device memory data for initial parameters:
+0.00.620.456 I common_memory_breakdown_print: | memory breakdown [MiB]   | total    free     self   model   context   compute    unaccounted |
+0.00.620.459 I common_memory_breakdown_print: |   - ROCm0 (AI PRO R9700) | 32624 = 32258 + (29790 = 17816 +    9366 +    2608) +      -29424 |
+0.00.620.459 I common_memory_breakdown_print: |   - Host                 |                  20491 = 18827 +       0 +    1664                |
+0.00.638.510 I common_params_fit_impl: projected to use 29790 MiB of device memory vs. 32258 MiB of free device memory
+0.00.638.513 I common_params_fit_impl: will leave 2467 >= 1024 MiB of free device memory, no changes needed
+0.00.638.513 I common_fit_params: successfully fit params to free device memory
+0.00.638.516 I common_fit_params: fitting params to free memory took 0.24 seconds
+0.00.638.522 I llama_fit_params: printing fitted CLI arguments to stdout...

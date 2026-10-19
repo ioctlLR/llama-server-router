@@ -69,6 +69,36 @@ def test_fit_coder_next() -> None:
     assert f.host == {"weights": 18827, "kv": 0, "compute": 1600}
 
 
+FRESH = FIXTURES / "2026-10-18"
+
+# the fresh fits of the deployed files (P3-7, fit-diff.out): name, projected, free, device name,
+# model / context / compute, unaccounted, Host model / compute
+FRESH_FITS = [
+    ("Qwen3-Coder-Next", 29790, 32258, "ROCm0 (AI PRO R9700)", (17816, 9366, 2608), -29424, (18827, 1664)),
+    ("Qwen3.6-35B-A3B", 24757, 32241, "Vulkan0 (AI PRO R9700 (RADV GFX1201))", (19399, 2917, 2440), -24374, (515, 260)),
+    ("Qwen3.8-27B", 23886, 32256, "Vulkan0 (AI PRO R9700 (RADV GFX1201))", (18882, 3631, 1372), -23518, (833, 178)),
+    ("gpt-oss-20b", 21640, 32566, "Vulkan0 (AI PRO R9700 (RADV GFX1201))", (10883, 8303, 2453), -21583, (586, 611)),
+]
+
+
+@pytest.mark.parametrize("model,projected,free,name,terms,unaccounted,host", FRESH_FITS)
+def test_fresh_fit_of_the_deployed_file(model: str, projected: int, free: int, name: str,
+                                        terms: tuple[int, int, int], unaccounted: int,
+                                        host: tuple[int, int]) -> None:
+    """The 2026-10-18 runs: the projected line, the one device row and the Host row"""
+    f = parse((FRESH / f"{model}.fit.txt").read_text())
+    assert f.no_oracle is False and f.reason is None
+    assert f.projected_mib == projected and f.free_mib == free
+    assert len(f.devices) == 1
+    d = f.devices[0]
+    assert d.name == name
+    assert d.total_mib == 32624 and d.free_mib == free and d.self_mib == projected
+    assert (d.terms["weights"], d.terms["kv"], d.terms["compute"]) == terms
+    assert d.terms["unaccounted"] == unaccounted
+    assert f.host == {"weights": host[0], "kv": 0, "compute": host[1]}
+    assert abs(sum(terms) - projected) <= 1 # each column is rounded to MiB on its own
+
+
 def test_abort_is_no_oracle() -> None:
     """A fit that aborted (n_gpu_layers set by the user): no_oracle, the reason"""
     f = parse(fixture("abort.router-tail.txt"))
