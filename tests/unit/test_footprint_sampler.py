@@ -148,10 +148,10 @@ def replica(model: str, pid: int, *, engine: str = "llama.cpp", ready: bool = Tr
             "engine": engine}
 
 
-def snapshot(replicas: dict[int, dict] | None = None) -> dict:
+def snapshot(replicas: dict[int, dict] | None = None, evicting: list[str] | None = None) -> dict:
     """A ``Scheduler.inspect()``-shaped dict"""
     return {"gpus": {0: {"readers": 0, "writer": False}},
-            "replicas": replicas or {},
+            "replicas": replicas or {}, "evicting": evicting or [],
             "queued": 0, "forwarding": 0, "status": "inactive", "running": True}
 
 
@@ -293,6 +293,42 @@ def test_a_dead_replica_is_not_sampled_even_if_its_pid_exists(make):
     s = make()
     s.sample(snapshot({8080: replica("dense", 200, alive=False)}))
     assert "dense" not in s.report()["models"]
+
+
+def test_an_evicting_models_replica_is_not_in_its_window(make):
+    """inspect()["evicting"]: its replicas are being killed, so their trees are
+    shrinking (a point read mid-kill once gave a deployed model last VRAM 0)"""
+    s = make()
+    s.sample(snapshot(BOTH, evicting=["dense"]))
+    models = s.report()["models"]
+    assert "dense" not in models
+    assert models["moe"]["samples"] == 1
+
+
+def test_an_evicting_model_keeps_its_window_and_reads_no_ready_replica(make, clock):
+    s = make()
+    s.sample(snapshot(BOTH))
+    clock.advance(5)
+    s.sample(snapshot(BOTH, evicting=["dense"]))
+    dense = s.report()["models"]["dense"]
+    assert dense["samples"] == 1
+    assert dense["vram_bytes"]["last"] == 4 * 1024 * MiB + 64 * KiB
+    assert dense["replicas"] == 0
+
+
+def test_an_evicting_replicas_vram_is_still_attributed(make):
+    """Until its process exits the VRAM is the replica's, not unattributed"""
+    s = make()
+    s.sample(snapshot(BOTH, evicting=["dense"]))
+    gpu = 13 * 1024 * MiB - 4 * 1024 * MiB - 8 * 1024 * MiB
+    assert s.report()["unattributed"][GPU]["last"] == gpu
+
+
+def test_an_evicting_model_gets_no_hook_call(make):
+    calls = []
+    s = make(on_sample=lambda model, point: calls.append(model))
+    s.sample(snapshot(BOTH, evicting=["dense"]))
+    assert calls == ["moe"]
 
 
 def test_a_model_whose_trees_all_vanished_gets_no_point(make, clock):
