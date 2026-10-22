@@ -54,7 +54,10 @@ derived (misc). ``Estimate.total(tier)`` sums the known terms only;
   - ``kv_draft``: the draft context's KV (the MTP blocks', or a draft model's
     attention layers and recurrent state) at ``ctkd`` / ``ctvd`` (default f16),
     over the main context's cells and slots (``common_base_params_to_speculative``
-    copies ``n_ctx``, ``np`` and ``kv-unified``).
+    copies ``n_ctx``, ``np`` and ``kv-unified``). 0 for a draft model whose arch
+    shares the main model's KV (``KV_SHARING_DRAFT_ARCHS``: Gemma 4's MTP
+    assistant reads the main model's last full and sliding-window layers'
+    cache, ``src/llama-model.cpp:3241-3252``).
 - ``compute``: ``vram`` by a stated crude rule, the f32 logits of one ubatch
   (``n_ubatch x n_vocab x 4``, ``n_ubatch = min(ub, b)``, defaults 512 and
   2048); llama.cpp sizes the real buffer from the graph, so P3-7 shows the
@@ -141,6 +144,10 @@ SWA_ARCH_PATTERN: dict[str, int] = {
     "gpt-oss": 2, "gemma2": 2, "gemma3": 6, "gemma3n": 5, "gemma-embedding": 6, "cohere2": 4, "llama4": 4,
     "exaone4": 4, "olmo2": 4, "afmoe": 4, "plamo3": 8,
 }
+
+# Draft-model archs whose every layer reads the main model's KV instead of its own (the
+# layer_share_cb in src/llama-model.cpp's create_memory), so the draft context adds no KV
+KV_SHARING_DRAFT_ARCHS = frozenset({"gemma4-assistant"})
 
 
 @dataclass(frozen=True)
@@ -327,6 +334,7 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
     kd = cache_type_bytes(facts.ctkd)
     vd = cache_type_bytes(facts.ctvd)
     kv_draft, draft_layers, draft_note = _kv_draft(meta, draft_meta, draft_mtp, mtp_start, n_layer, cells, np, kd, vd)
+    kv_shared = draft_meta is not None and draft_meta.architecture in KV_SHARING_DRAFT_ARCHS
     if draft_note:
         notes.append(draft_note)
 
@@ -373,10 +381,12 @@ def _estimate_llama(cfg: ModelCfg, read: Reader) -> Estimate:
               if rec_layers else "no recurrent layers"), "rule",
              {"layers": rec_layers, "parallel": np, "state_bytes": state_bytes}),
         Term("kv_draft", "vram", kv_draft,
-             (f"the draft context's KV, {len(draft_layers)} attention layers x n_head_kv x ({kd} + {vd} B per head) x {cells} cells"
+             (f"the draft model ({draft_meta.architecture}) reads the main model's KV, so its {len(draft_layers)} attention layers add none"
+              if kv_shared else
+              f"the draft context's KV, {len(draft_layers)} attention layers x n_head_kv x ({kd} + {vd} B per head) x {cells} cells"
               + (" + its recurrent state" if draft_meta is not None else "")
               if draft_layers else "no draft context (neither draft-mtp nor a draft model)"), "rule",
-             {"layers": draft_layers, "cells": cells, "ctkd": facts.ctkd, "ctvd": facts.ctvd}),
+             {"layers": draft_layers, "cells": cells, "ctkd": facts.ctkd, "ctvd": facts.ctvd, "shared": kv_shared}),
         Term("compute", "vram", compute_vram,
              f"crude rule: the f32 logits of one ubatch, {n_ubatch} x {meta.n_tokens} x 4 B", "rule",
              {"n_ubatch": n_ubatch, "n_vocab": meta.n_tokens}),
@@ -534,6 +544,8 @@ def _kv_draft(meta: GGUFMeta, draft_meta: GGUFMeta | None, draft_mtp: bool, mtp_
     """The draft context's KV MiB (a draft model's layers, or the MTP blocks' attention), its layers, and a note when the draft's ssm sizes are missing."""
     if draft_meta is not None:
         layers = [i for i, kind in enumerate(draft_meta.layer_kinds) if kind == "attention"]
+        if draft_meta.architecture in KV_SHARING_DRAFT_ARCHS:
+            return 0.0, layers, None
         kv = sum(_layer_kv_bytes(draft_meta, i, kd, vd) for i in layers) * cells / MiB
         note = None
         rec = [i for i, kind in enumerate(draft_meta.layer_kinds) if kind == "recurrent"]

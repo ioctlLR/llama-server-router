@@ -382,6 +382,27 @@ def test_draft_model_file(tmp_path: Path, weights: dict[str, Path]) -> None:
     assert e.term("kv_draft", "vram").mib == pytest.approx(4 * 8 * 256 * 34 / 32 * 400128 / MiB)
 
 
+def test_kv_sharing_draft_model(tmp_path: Path, weights: dict[str, Path]) -> None:
+    """Gemma 4's MTP assistant (md, arch gemma4-assistant) reads the main model's KV: its tensors
+    count, its layers add no KV (the deployed drafter's header, 4 blocks, 2026-10-22)."""
+    draft = write_sparse(tmp_path / "mtp.gguf", "gemma4-assistant", kinds=["attention"] * 4,
+                         tensors={"token_embd.weight": mib(272.0), "output.weight": mib(200.0)},
+                         kv={"attention.head_count": 32, "attention.head_count_kv": [16, 16, 16, 4],
+                             "embedding_length": 1024, "attention.key_length": 512, "attention.value_length": 512,
+                             "attention.key_length_swa": 256, "attention.value_length_swa": 256,
+                             "attention.sliding_window": 1024,
+                             "attention.sliding_window_pattern": [True, True, True, False],
+                             "attention.shared_kv_layers": 4})
+    args = {**FIT_ARGS["35b"], "spec-type": "ngram-mod,draft-mtp", "ctkd": "q8_0", "ctvd": "q8_0"}
+    alone = estimate("m", configure(tmp_path / "alone", {"m": llama(weights["35b"], **args)}))
+    e = estimate("m", configure(tmp_path / "md", {"m": llama(weights["35b"], **args, md=str(draft))}))
+    assert e.term("mtp", "vram").mib - alone.term("mtp", "vram").mib == pytest.approx(200.0 + 4 * 32 / MiB, abs=0.001)
+    assert e.term("mtp", "mapped").mib == pytest.approx(272.0)
+    kv = e.term("kv_draft", "vram")
+    assert kv.mib == 0 and kv.inputs["shared"] and kv.inputs["layers"] == [0, 1, 2, 3]
+    assert "reads the main model's KV" in kv.rule
+
+
 def test_cells_follow_the_slots(tmp_path: Path, weights: dict[str, Path]) -> None:
     """
     c set: pad256(c), one unified stream or np streams of pad256(c // np).
