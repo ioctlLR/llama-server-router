@@ -58,6 +58,9 @@ class _Strict(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_UI_TITLE = "LLaMa Router"
+
+
 class RouterSettings(_Strict):
     """router.toml's [router] table: ports and the scheduler tunables; only llm_base_port is required."""
     api_port: int = 8000 # the router's own API port
@@ -79,6 +82,7 @@ class RouterSettings(_Strict):
     NUM_GPUS: PositiveInt | None = None # override for GPU detection
     STRICT_OPENAI_MODELS: bool = False # public /v1/models rows carry only OpenAI Model fields
     api_keys_file: str | None = None # the clients' keys (KeysFile), relative to router.toml; unset = no auth
+    ui_title: str = Field(default=DEFAULT_UI_TITLE, min_length=1) # the name the web UIs show, navbar and tab title
 
     @field_validator("EVICTION_POLICY", mode="before")
     @classmethod

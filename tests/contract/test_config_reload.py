@@ -78,6 +78,22 @@ def test_args_edit_reloads_that_model(booted: Any) -> None:
     assert list(httpx.get(f"{proc.base_url}/router", timeout=10.0).json()["instances"].values()) == [M0]
 
 
+def test_ui_title_edit_renames_the_pages(booted: Any) -> None:
+    """[router] ui_title names every UI page, escaped, and a reload renames them without a load"""
+    proc, router_path, _models = booted
+    pages = ("/dash", "/chat", "/translate")
+    for page in pages:
+        html = httpx.get(f"{proc.base_url}{page}", timeout=10.0).text
+        assert "<title>LLaMa Router" in html and "__ROUTER_TITLE__" not in html, page
+    tomlw.edit(router_path, lambda d: d["router"].__setitem__("ui_title", "Den <&> Router"))
+    body = httpx.post(f"{proc.base_url}/router/reload", timeout=30.0).json()
+    assert body["success"] and body["affected"] == [] and body["unloaded"] == [], body
+    for page in pages:
+        html = httpx.get(f"{proc.base_url}{page}", timeout=10.0).text
+        assert '<span class="lr-brand-name">Den &lt;&amp;&gt; Router</span>' in html, page
+        assert "<title>Den &lt;&amp;&gt; Router" in html and "LLaMa Router" not in html, page
+
+
 def test_bad_file_is_a_400_and_a_restart_only_key_a_409(booted: Any) -> None:
     """A refused reload names the problem and leaves the running config in place"""
     proc, router_path, models = booted

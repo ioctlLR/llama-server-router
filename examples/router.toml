@@ -30,6 +30,8 @@ LOAD_POLL_TIMEOUT = 120.0
 START_RETRIES = 3
 GRACEFUL_KILL_TIMEOUT = 5.0
 STRICT_OPENAI_MODELS = false
+# The name /dash, /chat and /translate show in the navbar and the tab title.
+# ui_title = "LLaMa Router"
 # The clients' API keys (P2.8-3), relative to this file: names, scopes (client
 # or admin) and SHA-256 digests, written by scripts/router-key.py, mode 0600.
 # Unset, every route is open. Re-read on every reload. See examples/api-keys.toml.

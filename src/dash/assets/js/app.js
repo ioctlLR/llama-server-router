@@ -33,7 +33,8 @@ createApp({
     const routerStatus = ref('unknown');
     const routerPorts = ref([]);
     const numGpus = ref(0);
-    const routerLoading = ref(null); // 'start' | 'stop' | 'restart' | null
+    const routerLoading = ref(null); // 'reload' | 'unload' | null
+    const routerResult = ref(null);  // the last action's outcome: { ok, text, full? }
     const models = ref([]);
     const gpus = ref([]);
     const history = ref([]);
@@ -279,12 +280,54 @@ createApp({
       updateHistoryChart();
     }
 
-    async function routerAction(action) {
+    // POST /router/reload's reply as one line: what changed, or why nothing did.
+    function describeReload(status, body) {
+      if (!body) return { ok: false, text: `reload failed: HTTP ${status}` };
+      if (body.error) {
+        // The loader's message is "<path>: invalid config" then the reasons; the reasons go first
+        // so the one-line card shows them, the file by its name, the whole message on hover.
+        const [head, ...rest] = body.error.message.split('\n');
+        const file = head.split('/').pop();
+        const text = rest.length ? `${rest.map(s => s.trim()).join('; ')} (${file})` : file;
+        return { ok: false, text, full: body.error.message };
+      }
+      const parts = [];
+      const list = (label, ids) => { if (ids && ids.length) parts.push(`${label} ${ids.join(', ')}`); };
+      list('reloaded', body.reloaded);
+      list('unloaded', body.unloaded.filter(m => !body.reloaded.includes(m)));
+      list('added', body.added);
+      list('removed', body.removed);
+      // Changed but not loaded: nothing to restart, the next load takes the new config.
+      list('changed', body.affected.filter(m => !body.unloaded.includes(m) && !body.removed.includes(m)));
+      list('[openai] only', body.openai_only);
+      list('leased', body.leased);
+      return { ok: true, text: parts.length ? `config reloaded: ${parts.join('; ')}` : 'config reloaded: no changes' };
+    }
+
+    async function routerAction(action, command, describe) {
       routerLoading.value = action;
-      try { await api.routerCommand(action); } catch {}
+      try {
+        const res = await api.routerCommand(command);
+        let body = null;
+        try { body = await res.json(); } catch {} // a proxy's 401 page, say
+        routerResult.value = describe(res.status, body);
+      } catch (e) {
+        routerResult.value = { ok: false, text: `${action} failed: ${e.message}` };
+      }
       await fetchStatus();
       await fetchModels();
       routerLoading.value = null;
+    }
+
+    const reloadConfig = () => routerAction('reload', 'reload', describeReload);
+
+    // POST /router/restart: kills every replica, revokes every lease and fails
+    // the queued requests; the next request loads its model again.
+    function unloadAll() {
+      if (!confirm('Unload every model? Leases are revoked and queued requests fail.')) return;
+      routerAction('unload', 'restart', (status, body) => body && body.success
+        ? { ok: true, text: 'every model unloaded' }
+        : { ok: false, text: `unload failed: HTTP ${status}` });
     }
 
     async function toggleModel(m) {
@@ -405,13 +448,13 @@ createApp({
 
     return {
       ui, themeNames, modeOptions, sizeOptions, swatchStyle, selectTheme, selectVariant, selectFontSize,
-      routerStatus, routerPorts, routerLoading, statusDotStyle, statusPulse,
+      routerStatus, routerPorts, routerLoading, routerResult, statusDotStyle, statusPulse,
       models, rows, gpus, gpuName,
       gpuLegend, stripColor, tagStyle, modelColor, gpuColor, toggleModel,
       pop, popBody, openPop, closePop,
       history, historyModel, historySort, historyChartMode, sortedHistory, historyStats,
       ranges: RANGES, historyRange, setHistoryRange, setChartMode,
-      fetchHistory, resetHistory, sortHistory, routerAction,
+      fetchHistory, resetHistory, sortHistory, reloadConfig, unloadAll,
       fmtNum, formatTime, pal_blue, pal_green,
       gpuChart, historyChart,
     };

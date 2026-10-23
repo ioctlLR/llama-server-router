@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 from pathlib import Path
 from typing import Any, TypedDict, cast
@@ -9,7 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse, Response, HTMLRes
 from fastapi.staticfiles import StaticFiles
 from starlette.routing import Match
 import auth
-from config import ConfigError, RestartRequired
+from config import DEFAULT_UI_TITLE, ConfigError, RestartRequired
 from router import LLMRouter, Envelope, HistoryRow, ReloadResult
 from scheduler import ModelLeased, RouterStopping, UnknownModel
 import leases
@@ -580,6 +581,25 @@ async def router_unloads(
     limit = max(0, min(limit, 100000))
     return await r.get_unloads(model or "", limit)
 
+# The web UIs' pages
+
+TITLE_PLACEHOLDER = "__ROUTER_TITLE__"
+
+def page_response(page: str, missing: str) -> HTMLResponse:
+    """
+    One UI's index.html with [router] ui_title in place of TITLE_PLACEHOLDER
+
+    Read per request, so a reload renames the pages.
+
+    Raises:
+        HTTPException: 404 if the page's HTML is missing
+    """
+    html_path = Path(__file__).parent / page / "index.html"
+    if not html_path.exists():
+        raise HTTPException(status_code=404, detail=missing)
+    title = router.config.router.ui_title if router is not None else DEFAULT_UI_TITLE
+    return HTMLResponse(html_path.read_text().replace(TITLE_PLACEHOLDER, html.escape(title)))
+
 # Dashboard
 
 @app.get("/dash")
@@ -590,10 +610,7 @@ async def dashboard():
     Raises:
         HTTPException: 404 if the dashboard HTML is missing
     """
-    html_path = Path(__file__).parent / "dash" / "index.html"
-    if not html_path.exists():
-        raise HTTPException(status_code=404, detail="Dashboard not found")
-    return HTMLResponse(html_path.read_text())
+    return page_response("dash", "Dashboard not found")
 
 # Chat (the router's own chat UI)
 
@@ -610,10 +627,7 @@ async def chat_page():
     Raises:
         HTTPException: 404 if the chat HTML is missing
     """
-    html_path = Path(__file__).parent / "chat" / "index.html"
-    if not html_path.exists():
-        raise HTTPException(status_code=404, detail="Chat app not found")
-    return HTMLResponse(html_path.read_text())
+    return page_response("chat", "Chat app not found")
 
 # The router's own read endpoints (P2.8-1): the engines' /status, /metrics and /slots are not served
 
@@ -790,10 +804,7 @@ async def translate_page():
     Raises:
         HTTPException: 404 if the translate HTML is missing
     """
-    html_path = Path(__file__).parent / "translate" / "index.html"
-    if not html_path.exists():
-        raise HTTPException(status_code=404, detail="Translate app not found")
-    return HTMLResponse(html_path.read_text())
+    return page_response("translate", "Translate app not found")
 
 @app.get("/router/languages")
 async def router_languages(lang: str | None = None):

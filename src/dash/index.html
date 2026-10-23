@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LLaMa Router - Dashboard</title>
+  <title>__ROUTER_TITLE__ - Dashboard</title>
   <!-- theme.js is loaded synchronously and init()'d here so the saved palette
        applies before first paint (no flash). -->
   <link rel="preload" href="/webui/fonts/GoogleSansFlex.woff2" as="font" type="font/woff2" crossorigin>
@@ -19,7 +19,7 @@
   <div id="app">
     <div class="lr-navbar">
       <div class="lr-brand">
-        <span class="lr-brand-name">LLaMa Router</span>
+        <span class="lr-brand-name">__ROUTER_TITLE__</span>
         <div class="brand-status mono">
           <span class="dim">(</span>
           <span class="status-dot" :class="{ pulse: statusPulse }" :style="statusDotStyle"></span>
@@ -63,25 +63,18 @@
       <div class="col-side">
         <div class="card router-card">
           <h2 class="panel-title">Router</h2>
-          <div class="row">
-            <span class="status-dot" :class="{ pulse: statusPulse }" :style="statusDotStyle"></span>
-            <span class="status-text mono">{{ routerStatus }}</span>
-          </div>
-          <div class="ports mono">{{ routerPorts.length ? 'ports ' + routerPorts.join(', ') : '' }}</div>
+          <div class="ports mono">{{ routerPorts.length ? 'ports ' + routerPorts.join(', ') : 'nothing loaded' }}</div>
+          <!-- The last action's outcome; the full text on hover. -->
+          <div class="action-result mono" :class="routerResult && routerResult.ok === false ? 'bad' : ''"
+            :title="routerResult ? routerResult.full || routerResult.text : ''">{{ routerResult ? routerResult.text : '' }}</div>
           <div class="btn-row">
-            <button class="action-btn green" @click="routerAction('start')"
-              :disabled="!['inactive','error'].includes(routerStatus) || routerLoading">
-              <span v-if="routerLoading === 'start'" class="spinner"></span>
-              <span v-else>Start</span>
+            <button class="action-btn green" @click="reloadConfig" :disabled="!!routerLoading">
+              <span v-if="routerLoading === 'reload'" class="spinner"></span>
+              <span v-else>Reload Config</span>
             </button>
-            <button class="action-btn red" @click="routerAction('stop')"
-              :disabled="['inactive','error'].includes(routerStatus) || routerLoading">
-              <span v-if="routerLoading === 'stop'" class="spinner"></span>
-              <span v-else>Stop</span>
-            </button>
-            <button class="action-btn yellow" @click="routerAction('restart')" :disabled="!!routerLoading">
-              <span v-if="routerLoading === 'restart'" class="spinner"></span>
-              <span v-else>Restart</span>
+            <button class="action-btn red" @click="unloadAll" :disabled="!!routerLoading || !routerPorts.length">
+              <span v-if="routerLoading === 'unload'" class="spinner"></span>
+              <span v-else>Unload All</span>
             </button>
           </div>
         </div>
