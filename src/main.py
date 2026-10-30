@@ -49,6 +49,35 @@ def _detach_stdio():
         pass
 
 
+class _DetachingStream:
+    """
+    sys.stdout or sys.stderr that outlives its reader: a failed write detaches the fds, never raises
+
+    Ctrl-C reaches `| tee` too, and a shutdown print that raised BrokenPipeError (Python ignores
+    SIGPIPE) ended the shutdown before its kills. The terminal's signal never reaches a Strata
+    engine (its own session), so that left it running with the model in VRAM.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def write(self, text):
+        try:
+            return self._stream.write(text)
+        except OSError:
+            _detach_stdio()
+            return len(text)
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except OSError:
+            _detach_stdio()
+
+
 def _print_status(router: LLMRouter):
     """
     Prints the router's listening port, status, and live instance ports
@@ -174,9 +203,8 @@ async def main():
         loop.add_signal_handler(sig, _signal_handler)
 
     # SIGHUP means what the router was started under. From a terminal (stdin a tty: /opt runs
-    # `./run.sh | tee` in a terminal tab) it is the hangup of closing that terminal, which also
-    # kills tee and the replicas in the job's process group: the router shuts down like SIGTERM.
-    # Under a supervisor (systemd: stdin is /dev/null) it is ExecReload=/bin/kill -HUP $MAINPID:
+    # `./run.sh` in a terminal tab) it is the hangup of closing that terminal, which also kills
+    # the replicas in the job's process group: the router shuts down like SIGTERM. Under a supervisor (systemd: stdin is /dev/null) it is ExecReload=/bin/kill -HUP $MAINPID:
     # the config reloads. uvicorn captures only SIGINT/SIGTERM (HANDLED_SIGNALS), so it is ours.
     hangup = sys.stdin is not None and sys.stdin.isatty()
     print(f"[main] SIGHUP {'shuts down (stdin is a terminal: a hangup)' if hangup else 'reloads the config (stdin is not a terminal)'}",
@@ -192,10 +220,6 @@ async def main():
 
     def _sighup():
         if hangup:
-            # The terminal, and the tee behind it, are gone: a print would raise BrokenPipeError
-            # (Python ignores SIGPIPE) wherever it lands, so writes go to /dev/null and the
-            # shutdown's kills, Strata's session group included, always complete.
-            _detach_stdio()
             _signal_handler()
             return
         if shutdown is not None:
@@ -221,6 +245,10 @@ async def main():
 
 
 if __name__ == "__main__":
+    if sys.stdout is not None:
+        sys.stdout = _DetachingStream(sys.stdout)
+    if sys.stderr is not None:
+        sys.stderr = _DetachingStream(sys.stderr)
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

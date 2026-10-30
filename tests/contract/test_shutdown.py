@@ -105,3 +105,35 @@ def test_shutdown_signal_stops_models_before_draining_streams(tmp_path: Path, si
             os.killpg(pgid, 0)
     finally:
         proc.stop()
+
+
+def test_shutdown_signal_survives_a_dead_stdout(tmp_path: Path) -> None:
+    """
+    SIGINT with stdout's reader already gone still stops the models, with status 0
+
+    `./run.sh | tee router.log` and Ctrl-C: the terminal signals tee and the router together, and
+    the signal never reaches a Strata engine (its own session), so only the router's stop kills it.
+    tee dying first made the shutdown's first print raise BrokenPipeError, before any stop.
+    """
+    read_end, write_end = os.pipe()
+    proc = boot_router(tmp_path, fake_cfg(), stdout=write_end)
+    os.close(write_end)
+    try:
+        r = httpx.post(f"{proc.base_url}/models/load", json={"model": "FakeModel0-p2"}, timeout=30)
+        assert r.status_code == 200, r.text
+        pgid = os.getpgid(proc._proc.pid)
+        os.close(read_end)
+        proc._proc.send_signal(signal.SIGINT)
+        try:
+            code = proc._proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pytest.fail("router still running 15 s after SIGINT with a dead stdout")
+        assert code == 0
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+    finally:
+        proc.stop()
+        try:
+            os.killpg(pgid, signal.SIGKILL) # the orphan this test exists to catch
+        except ProcessLookupError:
+            pass

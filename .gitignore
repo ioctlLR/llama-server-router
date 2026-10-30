@@ -12,3 +12,6 @@ __pycache__/
 # pytest state (tests/pytest.ini keeps rootdir in tests/)
 .pytest_cache/
 .hypothesis/
+
+# run.sh's log
+/router.log

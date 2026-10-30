@@ -224,7 +224,7 @@ Start, in a terminal tab you can watch. Ctrl-C stops it, and so does closing
 the tab:
 
 ```bash
-cd /opt/llama-server-router && ./run.sh 2>&1 | tee -i -a router.log
+cd /opt/llama-server-router && ./run.sh # also appends to router.log
 ```
 
 With `ROUTER_API_KEY` set to an admin key:

@@ -194,7 +194,7 @@ A Strata model names its engine's own JSON instead of carrying `[args]`: `engine
 
 `POST /router/reload`, or `SIGHUP` to a router running under a supervisor (a systemd unit's `ExecReload=/bin/kill -HUP $MAINPID`; `run.sh` `exec`s python, so the signal reaches it), re-reads `router.toml` and every model file and applies them without a restart. Everything is read and validated first: an invalid file answers 400 with the loader's message, and the running config stays. `api_port`, `llm_base_port` and `NUM_GPUS` apply only at a restart, so a reload that changes one answers 409, naming it; every other `[router]` key is live (a lowered `MAX_MODELS_PER_GPU` applies at the next load, it evicts nothing by itself). The GPU count stays the one detected at startup. From SIGHUP the outcome is logged, since there is no caller to answer.
 
-What SIGHUP means is decided at startup and logged (`[main] SIGHUP ...`): if the router's stdin is a terminal, SIGHUP is the terminal closing (a tab running `./run.sh | tee router.log`, where the hangup also kills `tee` and the replicas in the job's process group), and the router shuts down exactly as on SIGTERM, with its output pointed at `/dev/null` first so the shutdown cannot die writing to the dead pipe. Under systemd (stdin is `/dev/null`) SIGHUP reloads. A router started from a terminal reloads through `POST /router/reload` only.
+What SIGHUP means is decided at startup and logged (`[main] SIGHUP ...`): if the router's stdin is a terminal, SIGHUP is the terminal closing (a tab running `./run.sh`, where the hangup also kills the replicas in the job's process group), and the router shuts down exactly as on SIGTERM. Under systemd (stdin is `/dev/null`) SIGHUP reloads. A router started from a terminal reloads through `POST /router/reload` only.
 
 Only the models whose spawn changed are unloaded; the rest keep running. A model is affected when its own file changed outside `[openai]`, when its engine's entry changed (`binary`, `defaults`, `vulkan_devices`, `env`: one engine edit affects every model on it), or, for Strata, when the referenced JSON changed (it is hashed at load). An `[openai]`-only edit applies at once with no unload. The affected models are unloaded the normal way, under their GPUs' exclusive lock, which waits for their in-flight requests to finish (it does not kill them; a GPU busy with any model's requests delays the reload the same way it delays an unload). The config is swapped while that lock is held, so no replica ever runs from a config other than the current one, and the affected models that were loaded and are still configured are loaded again, recorded in `/router/loads` with trigger `reload` (if a request queued for one gets the GPUs first, its own load brings the model back, trigger `request`).
 
@@ -222,7 +222,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ./run.sh
 ```
 
-`run.sh` reads `configs/router.toml` and `configs/models/` from the checkout. It needs a `llama-server` build per engine (and Strata's venv for a Strata engine). Configuration is passed via environment variables:
+`run.sh` reads `configs/router.toml` and `configs/models/` from the checkout. It needs a `llama-server` build per engine (and Strata's venv for a Strata engine). Its output, the children's included, goes to the console and is appended to `router.log` in the checkout, so don't pipe it into `tee` as well. The log is never rotated. Configuration is passed via environment variables:
 
 | Variable             | Default                              | Purpose                                          |
 | -------------------- | ------------------------------------ | ------------------------------------------------ |
@@ -230,6 +230,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | `MODELS_DIR`         | `models/` beside `router.toml`       | One `<id>.toml` per model                        |
 | `ROUTER_HOST`        | `0.0.0.0` (`run.sh`: `127.0.0.1`)    | API bind address                                 |
 | `HISTORY_DB_PATH`    | `/webui/monitor/history.db`          | SQLite request history                           |
+| `ROUTER_LOG`         | `run.sh` only: `router.log` in the checkout | Log file; empty for none (under systemd, which has the journal) |
 
 The router binds `0.0.0.0` unless told otherwise. Without a keys file (below) it has no auth of its own: put a reverse proxy in front of it or scope your firewall before exposing it. Its replicas are reachable only through it: each listens on `127.0.0.1` and wants a key the router draws at every start and keeps in memory (handed over as `LLAMA_API_KEY` / `STRATA_API_KEY` in the replica's environment, so it never shows in `ps`; llama-server's workers inherit it). The router sends it on its own calls (the stats behind `/status` and `/metrics` included); anything else on the host gets a 401 from a replica, except `/health`. `scripts/soak-exercise.py`'s `key` step checks this on the real binaries.
 
