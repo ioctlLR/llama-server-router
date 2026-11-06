@@ -2307,6 +2307,11 @@ class Scheduler:
             self._wake.set()
         return WorkerDied(reason)
 
+    @staticmethod
+    def _upstream_timeout(read: float) -> httpx.Timeout:
+        """A forward's timeouts: only the read is long (an engine is silent while it prefills or generates)"""
+        return httpx.Timeout(connect=10.0, read=read, write=60.0, pool=10.0)
+
     async def _forward(self, entry: Pending) -> None:
         """
         Forwards a non-streaming request and resolves its future with the Response
@@ -2323,7 +2328,8 @@ class Scheduler:
             method, url, content, headers = self._upstream(entry)
             try:
                 async with self.client() as http:
-                    resp = await http.request(method, url, content=content, headers=headers, timeout=300.0)
+                    resp = await http.request(method, url, content=content, headers=headers,
+                                              timeout=self._upstream_timeout(self.settings.UPSTREAM_READ_TIMEOUT))
             except httpx.HTTPError as exc:
                 raise await self._worker_died(entry) or exc
             if resp.status_code >= 400 and (died := await self._worker_died(entry)):
@@ -2361,7 +2367,8 @@ class Scheduler:
             done = False
             try:
                 async with self.client() as http:
-                    async with http.stream(method, url, content=content, headers=headers, timeout=300.0) as resp:
+                    async with http.stream(method, url, content=content, headers=headers,
+                                           timeout=self._upstream_timeout(self.settings.UPSTREAM_STREAM_READ_TIMEOUT)) as resp:
                         if resp.status_code >= 400 and (died := await self._worker_died(entry)):
                             raise died
                         async for chunk in resp.aiter_bytes():

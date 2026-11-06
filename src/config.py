@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import (BaseModel, ConfigDict, Field, NonNegativeFloat, NonNegativeInt, PositiveInt, StrictBool,
+from pydantic import (BaseModel, ConfigDict, Field, NonNegativeFloat, NonNegativeInt, PositiveFloat, PositiveInt, StrictBool,
                       StrictFloat, StrictInt, StrictStr, ValidationError, field_validator, model_validator)
 
 # Kept in step with api_addon.STANDARD_EFFORTS / DISABLE_KEYWORDS, which report them.
@@ -73,6 +73,8 @@ class RouterSettings(_Strict):
     LOAD_POLL_TIMEOUT: NonNegativeFloat = 120.0 # max seconds to wait for a model to finish loading
     START_RETRIES: PositiveInt = 3 # attempts per instance on start()
     GRACEFUL_KILL_TIMEOUT: NonNegativeFloat = 5.0 # seconds to wait after SIGTERM before SIGKILL
+    UPSTREAM_READ_TIMEOUT: PositiveFloat = 3600.0 # seconds a non-streamed reply may take: the engine sends nothing until it is done
+    UPSTREAM_STREAM_READ_TIMEOUT: PositiveFloat = 600.0 # seconds a stream may go without a chunk: the first comes only after prefill
     MAX_MODELS_PER_GPU: PositiveInt = 1 # resident-model cap PER GPU (not global)
     EVICTION_POLICY: Literal["lru", "fifo"] = "lru" # "lru" (last request) or "fifo" (load time)
     EVICTION_COOLDOWN: NonNegativeFloat = 120.0 # longest a load waits on one protected model, and a swapped-out model's window to come back protected (P2.9; 0 disables; default from the 2026-10-19 thrash test)

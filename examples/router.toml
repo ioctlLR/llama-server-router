@@ -13,6 +13,10 @@ MAX_MODELS_PER_GPU = 1
 EVICTION_POLICY = "lru"
 QUEUE_FORCE_LOAD_TIMEOUT = 300.0
 QUEUE_HEAD_GRACE = 0.0
+# Forward timeouts (seconds without a byte from the engine): a non-streamed reply
+# arrives only when generation is done, a stream's first chunk only after prefill.
+UPSTREAM_READ_TIMEOUT = 3600.0
+UPSTREAM_STREAM_READ_TIMEOUT = 600.0
 # P2.9: a swap may not evict a protected model. Every resident is protected
 # while it has requests queued or in flight and for EVICTION_GRACE seconds
 # after; a model swapped out and loaded again within EVICTION_COOLDOWN seconds
