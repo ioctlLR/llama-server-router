@@ -353,6 +353,24 @@ class FakeWorld:
         """
         await self._until_parked("chat", model, count)
 
+    def crash_worker(self, port: int, code: int = 139) -> str | None:
+        """
+        The worker behind the llama.cpp supervisor on port dies (a segfault); the supervisor stays up
+
+        /models then shows its model failed, requests get "model is not loaded",
+        and its held completions end the way router mode ends them. Returns the
+        model, None if the port hosts no loaded llama.cpp model.
+        """
+        child = self.by_port.get(port)
+        if child is None or not child.alive or child.kind != "llama" or child.model not in child.app.state.loaded:
+            return None
+        child.app.state.loaded.discard(child.model)
+        child.app.state.failed[child.model] = code
+        child.stderr.append("srv  log_server_r: http client error: Failed to read connection")
+        # Wake its parked completions so they see the death (other replicas' ones simply finish).
+        self.release_chat(child.model)
+        return child.model
+
     def release_all(self) -> None:
         for model in list(self.load_gates):
             self.release_load(model)

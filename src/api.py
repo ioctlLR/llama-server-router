@@ -167,6 +167,11 @@ def _model_leased(message: str, conflicts: list[dict], *, success_field: bool = 
     return JSONResponse(status_code=409, content=body)
 
 
+def _sse_error(exc: Exception) -> bytes:
+    """A failure after a stream's headers went out: a final SSE error event, not a silent close."""
+    return f"data: {json.dumps({'error': {'message': str(exc), 'code': 'upstream_error'}})}\n\n".encode()
+
+
 class ClientGone(Exception):
     """Raised when the requesting client disconnects before its reply is ready."""
 
@@ -894,7 +899,8 @@ async def router_translate(request: Request):
                     if chunk is None:
                         break
                     if isinstance(chunk, Exception):
-                        raise chunk
+                        yield _sse_error(chunk)
+                        break
                     yield chunk
             finally:
                 r.cancel_request(future)
@@ -1090,7 +1096,8 @@ async def proxy(full_path: str, request: Request):
                     if chunk is None:
                         break
                     if isinstance(chunk, Exception):
-                        raise chunk
+                        yield _sse_error(chunk)
+                        break
                     yield chunk
             finally:
                 r.cancel_request(future)

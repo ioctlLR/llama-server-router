@@ -73,7 +73,7 @@ from core.vtime import VirtualLoop, inline_aiosqlite
 from config import ConfigError, RestartRequired
 from replicas import llama_command, preset_ini, strata_command
 from router import LLMRouter
-from scheduler import ModelLeased, Status, UnknownModel
+from scheduler import ModelLeased, Status, UnknownModel, WorkerDied
 
 pytestmark = pytest.mark.stateful
 
@@ -488,6 +488,14 @@ class SchedulerMachine(RuleBasedStateMachine):
         self.ctx.crash(data.draw(st.sampled_from(live)))
         self.ctx.settle()
 
+    @rule(data=st.data())
+    def crash_worker(self, data: st.DataObject) -> None:
+        """A llama.cpp worker dies behind its live supervisor: found by the next request that reaches it"""
+        live = sorted(c.port for c in self.ctx.world.alive() if c.kind == "llama")
+        if live:
+            self.ctx.world.crash_worker(data.draw(st.sampled_from(live)))
+            self.ctx.settle()
+
     @rule(model=st.sampled_from(MODEL_IDS), hold=st.booleans())
     def gate_load(self, model: str, hold: bool) -> None:
         if hold:
@@ -789,6 +797,72 @@ def test_crashed_replica_reloads_on_next_request(ctx: InprocRouter) -> None:
     assert second.future.result().status_code == 200
     assert port not in snap.replicas or snap.replicas[port].alive
     assert {r.model for r in snap.replicas.values() if r.alive} == {"C"}
+    check_invariants(ctx)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_worker_crash_behind_live_supervisor(ctx: InprocRouter, stream: bool) -> None:
+    """A worker dying under a request (supervisor up) fails that request with the worker's reason,
+    the replica is reaped, and the next request reloads the model as reload_after_crash"""
+    recorder = LoadEventChecks(ctx.router, ctx.world, ctx.loop)
+    wait_quiet(ctx, [], [ctx.send("C")])
+    port = next(iter(ctx.router.model_ports("C")))
+    supervisor = ctx.world.by_port[port]
+    ctx.world.hold_chat("C")
+    req = ctx.send("C", stream=stream)
+    ctx.run(ctx.world.chats_parked("C"))
+    assert ctx.world.crash_worker(port) == "C"
+    wait_quiet(ctx, [], [req])
+    if stream:
+        queue = req.future.result()
+        items = []
+        while not queue.empty():
+            items.append(queue.get_nowait())
+        assert items[-1] is None and isinstance(items[-2], WorkerDied), items
+        err = items[-2]
+    else:
+        with pytest.raises(WorkerDied) as info:
+            req.future.result()
+        err = info.value
+    assert "exit_code 139" in str(err) and "Failed to read connection" in str(err), err
+    second = ctx.send("C")
+    wait_quiet(ctx, [], [second])
+    assert second.future.result().status_code == 200
+    assert not supervisor.alive, "the dead worker's supervisor was not reaped"
+    assert [r["trigger"] for r in recorder.rows][-1] == "reload_after_crash", recorder.rows
+    recorder.check()
+    check_invariants(ctx)
+
+
+def test_worker_crash_fails_every_request_in_flight(ctx: InprocRouter) -> None:
+    """Every request in flight on the dead worker's replica gets its reason, not only the first to look"""
+    wait_quiet(ctx, [], [ctx.send("C")])
+    ctx.world.hold_chat("C")
+    reqs = [ctx.send("C", stream=True), ctx.send("C", stream=True), ctx.send("C")]
+    ctx.run(ctx.world.chats_parked("C", 3))
+    ctx.world.crash_worker(next(iter(ctx.router.model_ports("C"))))
+    wait_quiet(ctx, [], reqs)
+    for req in reqs[:2]:
+        queue = req.future.result()
+        items = [queue.get_nowait() for _ in range(queue.qsize())]
+        assert items[-1] is None and isinstance(items[-2], WorkerDied), items
+    with pytest.raises(WorkerDied):
+        reqs[2].future.result()
+    check_invariants(ctx)
+
+
+def test_idle_worker_crash_fails_one_request_then_recovers(ctx: InprocRouter) -> None:
+    """With no request in flight, the next one meets the supervisor's 'not loaded': it fails with the
+    worker's reason (not the 400), and the one after is served from a fresh replica"""
+    wait_quiet(ctx, [], [ctx.send("C")])
+    ctx.world.crash_worker(next(iter(ctx.router.model_ports("C"))))
+    first = ctx.send("C")
+    wait_quiet(ctx, [], [first])
+    with pytest.raises(WorkerDied):
+        first.future.result()
+    second = ctx.send("C")
+    wait_quiet(ctx, [], [second])
+    assert second.future.result().status_code == 200
     check_invariants(ctx)
 
 

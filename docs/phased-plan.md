@@ -2013,6 +2013,49 @@ Added 2026-10-18. Not scoped, not sequenced.
   router-mode endpoints, and the stateful invariant that a child's preset is
   `[*]` plus its own section.
 
+## Unplanned — Engine crashes handled gracefully
+
+Added 2026-11-05 17:42 -06:00 (Andrew: out-of-band with the planned work).
+
+**Status (2026-11-05 21:34 -06:00): built on `amd-monitoring-param-tags`, fake tier
+only; not deployed, not seen on a real worker crash.** A failed forward asks the
+supervisor's `/models`; a model no longer `loaded` marks the replica dead, the
+request fails with the worker's line (502, or a final SSE `error` event), and the
+next request reloads it as `reload_after_crash`. Decided: no watchdog (an idle
+crash costs the next request, which fails; the one after reloads), no `unloads`
+row (the `reload_after_crash` load row is the record), no crash-loop back-off
+(every reload is demand-driven, and a crash on load is already the fatal
+fast-fail), no transparent retry of the failed request. To check on hardware:
+that a real segfaulted worker shows as not `loaded` in 27c7a769d's `/models`
+(the source says `UNLOADED` with the exit code), and what the client sees.
+
+**What happened.** During the model bench, the Qwen3-Coder-Next worker
+(`/opt/llama/rocm/bin/llama-server`, ROCm) segfaulted at 17:37:44 in
+`libamdhip64.so.7.16` (`segfault at 0 ... error 6`, kernel log). The router log
+shows `run: instance name=Qwen3-Coder-Next exited with status 1` after `http
+client error: Failed to read connection`. The supervisor process (router mode)
+stayed up. The in-flight streamed request ended with no `finish_reason`, and pi
+reported "Stream ended without finish_reason". Nothing told the client that the
+engine had died. The model was unloaded by hand (`POST /models/unload`) so the
+next request got a fresh process, so it was not seen whether the router would
+have recovered on its own. `_reap_dead()` checks only the tracked process, and
+here that was the healthy supervisor.
+
+**Need**
+
+- **Detect a worker death behind a live supervisor.** The llama.cpp arm's
+  `/models` shows the dead worker (`failed` / `exit_code`, as the load-failure
+  path already reads). Strata's arm already sees its process exit.
+- **End the in-flight requests with an error the client can act on.** A
+  streamed request gets a final SSE error event, not a silent close; a
+  non-streamed one gets a 502 that carries the worker's last stderr line, as a
+  failed load does today.
+- **Reap and recover.** Drop the replica, release its GPU leases and slots, and
+  reload on the next request, as for a whole-process crash. Record the event:
+  an `unloads` row with trigger `crash`, or a crash counter in `/metrics`.
+- **Don't let a crash loop thrash.** Decide what happens if a model crashes
+  again soon after its reload (back off, or refuse with the last error).
+
 ## Test strategy
 
 Three tiers, and the first two must run on a machine with no GPU and no weights.

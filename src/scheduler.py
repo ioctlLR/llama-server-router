@@ -102,6 +102,10 @@ class LeaseEnded(RuntimeError):
     """A grant's load dropped under the GPUs' lease: no live lease wants its model any more (no load, no row)."""
 
 
+class WorkerDied(RuntimeError):
+    """A llama.cpp worker died under a request behind its live supervisor; the message is the worker's reason."""
+
+
 class ModelProtected(RuntimeError):
     """A swap's eviction of a protected model, refused at the gate: the load waits or is deferred (P2.9)"""
 
@@ -2279,6 +2283,30 @@ class Scheduler:
         return (req.get("method", "POST").upper(), f"http://127.0.0.1:{entry.port}{req.get('path', '/v1/chat/completions')}",
                 content, headers)
 
+    async def _worker_died(self, entry: Pending) -> WorkerDied | None:
+        """
+        A forward failed: was it its llama.cpp worker dying behind the live supervisor?
+
+        Marks the replica dead, so the loop's next reap drops it and the model
+        reloads on its next request (as "reload_after_crash"). Every request the
+        death failed gets its reason, even after the reap. A model being evicted
+        is skipped: its supervisor going away is the router's doing, as is a
+        supervisor that exited (the process-exit path's to report).
+        """
+        replica = entry.replica
+        if not isinstance(replica, LlamaCppReplica):
+            return None
+        if replica.death is None and (not replica.proc.alive or replica.model in self.state.evicting):
+            return None
+        known = replica.death is not None
+        reason = await replica.worker_gone(self.client)
+        if reason is None:
+            return None
+        if not known:
+            print(f"[ROUTER] {reason}; reaping", flush=True)
+            self._wake.set()
+        return WorkerDied(reason)
+
     async def _forward(self, entry: Pending) -> None:
         """
         Forwards a non-streaming request and resolves its future with the Response
@@ -2293,8 +2321,13 @@ class Scheduler:
         try:
             lease = await self.locks.shared(entry.gpus)
             method, url, content, headers = self._upstream(entry)
-            async with self.client() as http:
-                resp = await http.request(method, url, content=content, headers=headers, timeout=300.0)
+            try:
+                async with self.client() as http:
+                    resp = await http.request(method, url, content=content, headers=headers, timeout=300.0)
+            except httpx.HTTPError as exc:
+                raise await self._worker_died(entry) or exc
+            if resp.status_code >= 400 and (died := await self._worker_died(entry)):
+                raise died
             entry.future.set_result(resp)
             try:
                 last_data = resp.json()
@@ -2314,22 +2347,38 @@ class Scheduler:
             await self._record(last_data, entry)
 
     async def _forward_streaming(self, entry: Pending, queue: StreamQueue) -> None:
-        """Forwards a streaming request, pushing chunks then a None sentinel; history from the last timings chunk."""
+        """
+        Forwards a streaming request, pushing chunks then a None sentinel; history from the last timings chunk
+
+        A stream that fails, or ends without its [DONE], asks whether the worker
+        died; if it did, the queue gets that as an exception before the sentinel.
+        """
         lease: GpuLease | None = None
         last_data: dict[str, Any] | None = None
         try:
             lease = await self.locks.shared(entry.gpus)
             method, url, content, headers = self._upstream(entry)
-            async with self.client() as http:
-                async with http.stream(method, url, content=content, headers=headers, timeout=300.0) as resp:
-                    async for chunk in resp.aiter_bytes():
-                        await queue.put(chunk)
-                        for line in chunk.decode("utf-8", errors="ignore").split("\n"):
-                            if line.startswith("data: ") and line.strip() != "data: [DONE]":
-                                try:
-                                    last_data = json.loads(line[6:])
-                                except (json.JSONDecodeError, ValueError):
-                                    pass
+            done = False
+            try:
+                async with self.client() as http:
+                    async with http.stream(method, url, content=content, headers=headers, timeout=300.0) as resp:
+                        if resp.status_code >= 400 and (died := await self._worker_died(entry)):
+                            raise died
+                        async for chunk in resp.aiter_bytes():
+                            await queue.put(chunk)
+                            # shortcut: a [DONE] split across two chunks is missed, which costs one /models probe
+                            done = done or b"data: [DONE]" in chunk
+                            for line in chunk.decode("utf-8", errors="ignore").split("\n"):
+                                if line.startswith("data: ") and line.strip() != "data: [DONE]":
+                                    try:
+                                        last_data = json.loads(line[6:])
+                                    except (json.JSONDecodeError, ValueError):
+                                        pass
+            except httpx.HTTPError as exc:
+                raise await self._worker_died(entry) or exc
+            # The supervisor closes the stream cleanly when its worker dies mid-generation.
+            if not done and (died := await self._worker_died(entry)):
+                raise died
         except asyncio.CancelledError:
             self._abandoned.discard(entry.future) # the stream's None sentinel is its answer
             raise

@@ -273,10 +273,37 @@ class LlamaCppReplica:
     proc: ProcessGroup
     inflight: int = 0 # requests being forwarded to it right now
     ready: bool = False # the model is loaded and the replica may serve
+    death: str | None = None # why its worker died behind the live supervisor (worker_gone saw it)
 
     @property
     def alive(self) -> bool:
-        return self.proc.alive
+        return self.proc.alive and self.death is None
+
+    async def worker_gone(self, client: ClientFactory) -> str | None:
+        """
+        After a failed forward: did the model's worker die behind the live supervisor?
+
+        Router mode keeps the supervisor up when a worker crashes and only shows
+        the model as no longer loaded in /models; requests then get its 400
+        "model is not loaded". Seeing that marks the replica dead (not alive),
+        so the next reap drops it and the model reloads on demand.
+
+        Returns:
+            The death's reason (exit code and the worker's own line), or None while
+            the model is loaded or /models cannot be read; the same reason for every
+            request the death failed
+        """
+        if self.death is not None:
+            return self.death
+        try:
+            status = (await fetch_model_reports(client, self.port)).get(self.model, {})
+        except Exception:
+            return None # an unreadable supervisor is the process-exit path's to find
+        if status.get("value") == "loaded" or self.death is not None:
+            return self.death
+        self.death = (f"{self.model} worker on port {self.port} died (exit_code {status.get('exit_code')}): "
+                      f"{worker_said(self.proc)}")
+        return self.death
 
     async def load(self, client: ClientFactory, poll_interval: float, timeout: float) -> LoadFailure | None:
         """

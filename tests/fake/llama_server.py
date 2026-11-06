@@ -248,6 +248,14 @@ def create_app(preset_path: str | None, autoload: bool = True, api_key: str | No
             except BaseException:
                 app.state.inflight[model] -= 1
                 raise
+            if model not in app.state.loaded:
+                # Its worker died meanwhile (crash_worker): the supervisor's proxy lost the connection,
+                # and router mode ends a stream cleanly, with no [DONE].
+                app.state.inflight[model] -= 1
+                if body.get("stream"):
+                    return StreamingResponse(iter(()), media_type="text/event-stream")
+                return JSONResponse(status_code=500, content={"error": {"message": "Failed to read connection",
+                                                                        "type": "server_error"}})
         usage = {"prompt_tokens": prompt_n, "completion_tokens": predicted_n,
                  "total_tokens": prompt_n + predicted_n,
                  "prompt_tokens_details": {"cached_tokens": 0}}
