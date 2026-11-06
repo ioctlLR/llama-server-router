@@ -1,0 +1,31 @@
+diff --git a/src/footprint/gguf_meta.py b/src/footprint/gguf_meta.py
+index 94dd1a0..c308c2b 100644
+--- a/src/footprint/gguf_meta.py
++++ b/src/footprint/gguf_meta.py
+@@ -192,7 +192,7 @@ def _read_header(f, name: str, size: int) -> _Header:
+         # an empty tensor's data starts exactly at the end of the file
+         # (gguf-py pads each tensor to the alignment and pad(0) is 0); only
+         # an offset past the end means the file was cut
+-        if data_start + off > size:
++        if data_start + off >= size:
+             raise ValueError(
+                 f"{name}: truncated GGUF: tensor {name_!r}'s data at offset "
+                 f"{data_start + off}, past the end of the file ({size} bytes)")
+@@ -331,7 +331,7 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
+         def arch_key_count(a: str) -> int:
+             return sum(1 for k in kv if k.startswith(a + "."))
+         arch = max(arch_names,
+-                   key=lambda a: (arch_key_count(a), -arch_names.index(a)))
++                   key=lambda a: (arch_key_count(a), arch_names.index(a)))
+         if isinstance(kv.get("general.architecture"), list) \
+                 and arch_key_count(arch) == 0:
+             raise ValueError(
+@@ -383,7 +383,7 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
+     category = {"dense": 0, "expert": 0, "nextn": 0}
+     for name, nbytes in tensor_bytes.items():
+         i, _ = _block_and_component(name)
+-        if nextn and n_layer and i is not None and i >= n_layer - nextn:
++        if nextn and n_layer and i is not None and i > n_layer - nextn:
+             category["nextn"] += nbytes
+         elif "_exps" in name:
+             category["expert"] += nbytes

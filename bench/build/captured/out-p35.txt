@@ -1,0 +1,126 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-p35/tests
+configfile: pytest.ini
+plugins: anyio-4.15.1, hypothesis-6.168.5
+collected 27 items
+
+tests/unit/test_engine_reported.py .....                                 [ 18%]
+tests/unit/test_fit_parse.py FFF...F                                     [ 44%]
+tests/unit/test_strata_log.py ...............                            [100%]
+
+=================================== FAILURES ===================================
+_______________________________ test_fit_35b_a3b _______________________________
+
+    def test_fit_35b_a3b() -> None:
+        """The 35B-A3B run: the projected line and the Vulkan0 and Host rows"""
+        f = parse(fixture("Qwen3.6-35B-A3B.fit.txt"))
+        assert f.no_oracle is False and f.reason is None
+        assert f.projected_mib == 26493 and f.free_mib == 32367
+        assert len(f.devices) == 1
+        d = f.devices[0]
+        assert d.name == "Vulkan0 (AI PRO R9700 (RADV GFX1201))"
+        assert d.total_mib == 32624 and d.free_mib == 32367 and d.self_mib == 26493
+        assert d.terms["weights"] == 19399
+        assert d.terms["kv"] == 4340
+        assert d.terms["compute"] == 2753
+        assert d.terms["unaccounted"] == -26236
+>       assert f.host == {"weights": 515, "kv": 0, "compute": 553}
+E       AssertionError: assert {'weights': 1... 'compute': 0} == {'weights': 5...compute': 553}
+E         
+E         Differing items:
+E         {'weights': 1068} != {'weights': 515}
+E         {'kv': 515} != {'kv': 0}
+E         {'compute': 0} != {'compute': 553}
+E         Use -v to get more diff
+
+tests/unit/test_fit_parse.py:39: AssertionError
+_________________________________ test_fit_27b _________________________________
+
+    def test_fit_27b() -> None:
+        """The 27B run: the projected line and the Vulkan0 and Host rows"""
+        f = parse(fixture("Qwen3.8-27B.fit.txt"))
+        assert f.no_oracle is False and f.reason is None
+        assert f.projected_mib == 25571 and f.free_mib == 32106
+        d = f.devices[0]
+        assert d.name == "Vulkan0 (AI PRO R9700 (RADV GFX1201))"
+        assert d.total_mib == 32624 and d.free_mib == 32106 and d.self_mib == 25571
+        assert d.terms["weights"] == 10827
+        assert d.terms["kv"] == 13734
+        assert d.terms["compute"] == 1010
+        assert d.terms["unaccounted"] == -25054
+>       assert f.host == {"weights": 388, "kv": 0, "compute": 301}
+E       AssertionError: assert {'weights': 6... 'compute': 0} == {'weights': 3...compute': 301}
+E         
+E         Differing items:
+E         {'weights': 689} != {'weights': 388}
+E         {'kv': 388} != {'kv': 0}
+E         {'compute': 0} != {'compute': 301}
+E         Use -v to get more diff
+
+tests/unit/test_fit_parse.py:54: AssertionError
+_____________________________ test_fit_coder_next ______________________________
+
+    def test_fit_coder_next() -> None:
+        """The Coder-Next run (ROCm): the projected line and the ROCm0 and Host rows"""
+        f = parse(fixture("Qwen3-Coder-Next.fit.txt"))
+        assert f.no_oracle is False and f.reason is None
+        assert f.projected_mib == 29991 and f.free_mib == 32258
+        d = f.devices[0]
+        assert d.name == "ROCm0 (AI PRO R9700)"
+        assert d.total_mib == 32624 and d.free_mib == 32258 and d.self_mib == 29991
+        assert d.terms["weights"] == 17816
+        assert d.terms["kv"] == 9366
+        assert d.terms["compute"] == 2808
+        assert d.terms["unaccounted"] == -29625
+>       assert f.host == {"weights": 18827, "kv": 0, "compute": 1600}
+E       AssertionError: assert {'weights': 2... 'compute': 0} == {'weights': 1...ompute': 1600}
+E         
+E         Differing items:
+E         {'weights': 20427} != {'weights': 18827}
+E         {'kv': 18827} != {'kv': 0}
+E         {'compute': 0} != {'compute': 1600}
+E         Use -v to get more diff
+
+tests/unit/test_fit_parse.py:69: AssertionError
+_____________________ test_padded_columns_and_two_devices ______________________
+
+    def test_padded_columns_and_two_devices() -> None:
+        """common_memory_breakdown_print pads every column to its widest cell (common/fit.cpp at
+        27c7a769d): a nearly full card and a second, smaller device get runs of spaces"""
+        text = "\n".join([
+            "0.00.191.550 I common_memory_breakdown_print: | memory breakdown [MiB]   | total   free     self   model   context   compute    unaccounted |",
+            "0.00.191.552 I common_memory_breakdown_print: |   - ROCm0 (AI PRO R9700) | 32624 =  900 + (29991 = 17816 +    9366 +    2808) +        1733 |",
+            "0.00.191.552 I common_memory_breakdown_print: |   - ROCm1 (RX 560)       |  4096 = 3900 + (  150 =   100 +      30 +      20) +          46 |",
+            "0.00.191.553 I common_memory_breakdown_print: |   - Host                 |                  20427 = 18827 +       0 +    1600                |",
+            "0.00.207.170 I common_params_fit_impl: projected memory use with initial parameters [MiB]:",
+            "0.00.207.171 I common_params_fit_impl:   - ROCm0 (AI PRO R9700):  32624 total,  29991 used,  -29091 free vs. target of   1024",
+            "0.00.207.172 I common_params_fit_impl:   - ROCm1 (RX 560)      :   4096 total,    150 used,    3750 free vs. target of   1024",
+            "0.00.207.179 I common_params_fit_impl: projected to use 30141 MiB of device memory vs. 4800 MiB of free device memory",
+        ])
+        f = parse(text)
+        assert f.no_oracle is False and f.reason is None
+        assert (f.projected_mib, f.free_mib) == (30141, 4800)
+        assert [d.name for d in f.devices] == ["ROCm0 (AI PRO R9700)", "ROCm1 (RX 560)"]
+        a, b = f.devices
+        assert (a.total_mib, a.free_mib, a.self_mib) == (32624, 900, 29991)
+        assert a.terms == {"weights": 17816, "kv": 9366, "compute": 2808, "unaccounted": 1733}
+        assert (b.total_mib, b.free_mib, b.self_mib) == (4096, 3900, 150)
+        assert b.terms == {"weights": 100, "kv": 30, "compute": 20, "unaccounted": 46}
+>       assert f.host == {"weights": 18827, "kv": 0, "compute": 1600}
+E       AssertionError: assert {'weights': 2... 'compute': 0} == {'weights': 1...ompute': 1600}
+E         
+E         Differing items:
+E         {'weights': 20427} != {'weights': 18827}
+E         {'kv': 18827} != {'kv': 0}
+E         {'compute': 0} != {'compute': 1600}
+E         Use -v to get more diff
+
+tests/unit/test_fit_parse.py:128: AssertionError
+=========================== short test summary info ============================
+FAILED tests/unit/test_fit_parse.py::test_fit_35b_a3b - AssertionError: asser...
+FAILED tests/unit/test_fit_parse.py::test_fit_27b - AssertionError: assert {'...
+FAILED tests/unit/test_fit_parse.py::test_fit_coder_next - AssertionError: as...
+FAILED tests/unit/test_fit_parse.py::test_padded_columns_and_two_devices - As...
+========================= 4 failed, 23 passed in 0.32s =========================
+exit 1

@@ -1,0 +1,13 @@
+diff --git a/src/footprint/measure.py b/src/footprint/measure.py
+index 77013e1..a377f3f 100644
+--- a/src/footprint/measure.py
++++ b/src/footprint/measure.py
+@@ -32,7 +32,7 @@ PROC_ROOT = Path("/proc")
+ _STAT_MINLEN = 10
+ _STAT_PPID = 1
+ _STAT_MINFLT = 7
+-_STAT_MAJFLT = 9
++_STAT_MAJFLT = 11
+ 
+ # smaps_rollup values carry a " kB" suffix
+ _KIB = 1024

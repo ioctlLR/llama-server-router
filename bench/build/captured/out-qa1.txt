@@ -1,0 +1,187 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-qa1/tests
+configfile: pytest.ini
+plugins: anyio-4.15.1, hypothesis-6.168.5
+collected 860 items / 6 deselected / 854 selected
+
+tests/contract/test_api_keys.py ....F.....                               [  1%]
+tests/contract/test_config_reload.py ..F....                             [  1%]
+tests/contract/test_config_startup.py ..                                 [  2%]
+tests/contract/test_default_reasoning_effort.py ..                       [  2%]
+tests/contract/test_engine_env.py .......                                [  3%]
+tests/contract/test_footprint_served_http.py .                           [  3%]
+tests/contract/test_gpu_env_mask.py ....                                 [  3%]
+tests/contract/test_leases.py ................                           [  5%]
+tests/contract/test_load_cost_script.py ...                              [  6%]
+tests/contract/test_load_failure_reason.py .                             [  6%]
+tests/contract/test_loads_endpoint.py .......                            [  7%]
+tests/contract/test_models_report_paths.py ....                          [  7%]
+tests/contract/test_openai_models_api.py .....                           [  8%]
+tests/contract/test_protections.py ...                                   [  8%]
+tests/contract/test_replica_key.py ...                                   [  8%]
+tests/contract/test_route_table.py ....                                  [  9%]
+tests/contract/test_router_contracts.py ...                              [  9%]
+tests/contract/test_run_script.py ....                                   [ 10%]
+tests/contract/test_shutdown.py .....                                    [ 10%]
+tests/contract/test_status_metrics.py ...                                [ 11%]
+tests/fake/test_fake_llama_server.py ......                              [ 11%]
+tests/stateful/test_footprint_recording.py ..........                    [ 12%]
+tests/stateful/test_footprint_served_inproc.py ............              [ 14%]
+tests/stateful/test_loads_recording.py ................................. [ 18%]
+................                                                         [ 20%]
+tests/stateful/test_replica_stats.py ....                                [ 20%]
+tests/stateful/test_scheduler_invariants.py ............................ [ 23%]
+.........................                                                [ 26%]
+tests/stateful/test_scheduler_ops.py .....................               [ 29%]
+tests/unit/test_benchmark_load_cost.py ...........                       [ 30%]
+tests/unit/test_chat_template.py ......                                  [ 31%]
+tests/unit/test_config.py .............................................. [ 36%]
+...........................                                              [ 39%]
+tests/unit/test_convert_config.py .....                                  [ 40%]
+tests/unit/test_engine_reported.py .....                                 [ 40%]
+tests/unit/test_engine_stats.py ..........                               [ 42%]
+tests/unit/test_fdinfo_probe.py ....................                     [ 44%]
+tests/unit/test_fit_diff.py ............................................ [ 49%]
+..                                                                       [ 49%]
+tests/unit/test_fit_parse.py ...........                                 [ 51%]
+tests/unit/test_footprint_deployed.py ......................             [ 53%]
+tests/unit/test_footprint_estimate.py .................................. [ 57%]
+................                                                         [ 59%]
+tests/unit/test_footprint_sampler.py ................................... [ 63%]
+....                                                                     [ 64%]
+tests/unit/test_footprint_served.py ........                             [ 64%]
+tests/unit/test_gguf_meta.py ........................................... [ 70%]
+.......................                                                  [ 72%]
+tests/unit/test_measure.py ............................................. [ 77%]
+.                                                                        [ 78%]
+tests/unit/test_model_meta.py ..........                                 [ 79%]
+tests/unit/test_openai_spec.py ...........                               [ 80%]
+tests/unit/test_pagecache.py ..ss.........s..........                    [ 83%]
+tests/unit/test_pricing_report.py ....                                   [ 83%]
+tests/unit/test_procs.py .......                                         [ 84%]
+tests/unit/test_replicas.py .........                                    [ 85%]
+tests/unit/test_request_defaults.py ..........................           [ 88%]
+tests/unit/test_route_auth.py .....................................F.... [ 93%]
+...F........                                                             [ 95%]
+tests/unit/test_routes.py .                                              [ 95%]
+tests/unit/test_rwlock.py ....                                           [ 95%]
+tests/unit/test_strata_log.py ...............                            [ 97%]
+tests/unit/test_thrash_test.py ......                                    [ 98%]
+tests/unit/test_vtime.py .......                                         [ 98%]
+tests/unit/test_web_ui.py .........                                      [100%]
+
+=================================== FAILURES ===================================
+________________ test_a_client_key_is_refused_the_admin_routes _________________
+
+keyed = (<core.fake_boot.PatchedRouterProcess object at 0x7ce2eb1aea50>, PosixPath('/tmp/pytest-of-user/pytest-15/keyed-router0/api-keys.toml'))
+
+    def test_a_client_key_is_refused_the_admin_routes(keyed: Any) -> None:
+        proc, _ = keyed
+        for method, path, body in (("POST", "/router/reload", None), ("POST", "/models/load", {"model": M1}),
+                                   ("POST", "/models/unload", {"model": M0}), ("POST", "/router/reset_history", None)):
+            resp = httpx.request(method, f"{proc.base_url}{path}", json=body, headers=bearer(CLIENT_KEY), timeout=10.0)
+>           assert resp.status_code == 403, path
+E           AssertionError: /router/reset_history
+E           assert 200 == 403
+E            +  where 200 = <Response [200 OK]>.status_code
+
+tests/contract/test_api_keys.py:103: AssertionError
+_____________________ test_ui_title_edit_renames_the_pages _____________________
+
+booted = (<core.fake_boot.PatchedRouterProcess object at 0x7ce2eafcfa80>, PosixPath('/tmp/pytest-of-user/pytest-15/test_ui_title_edit_renames_the0/router.toml'), PosixPath('/tmp/pytest-of-user/pytest-15/test_ui_title_edit_renames_the0/models'))
+
+    def test_ui_title_edit_renames_the_pages(booted: Any) -> None:
+        """[router] ui_title names every UI page, escaped, and a reload renames them without a load"""
+        proc, router_path, _models = booted
+        pages = ("/dash", "/chat", "/translate")
+        for page in pages:
+            html = httpx.get(f"{proc.base_url}{page}", timeout=10.0).text
+            assert "<title>LLaMa Router" in html and "__ROUTER_TITLE__" not in html, page
+        tomlw.edit(router_path, lambda d: d["router"].__setitem__("ui_title", "Den <&> Router"))
+        body = httpx.post(f"{proc.base_url}/router/reload", timeout=30.0).json()
+        assert body["success"] and body["affected"] == [] and body["unloaded"] == [], body
+        for page in pages:
+            html = httpx.get(f"{proc.base_url}{page}", timeout=10.0).text
+>           assert '<span class="lr-brand-name">Den &lt;&amp;&gt; Router</span>' in html, page
+E           AssertionError: /dash
+E           assert '<span class="lr-brand-name">Den &lt;&amp;&gt; Router</span>' in '<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-...    </div>\n    </div>\n  </div>\n\n  <script type="module" src="/dash/assets/js/app.js"></script>\n</body>\n</html>\n'
+
+tests/contract/test_config_reload.py:93: AssertionError
+___ test_a_request_is_classified_as_routed[POST-/router/reset_history-admin] ___
+
+method = 'POST', path = '/router/reset_history', need = 'admin'
+
+    @pytest.mark.parametrize("method, path, need", [
+        ("GET", "/health", auth.OPEN),
+        ("GET", "/dash", auth.OPEN),
+        ("GET", "/dash/assets/js/replicas.js", auth.OPEN),
+        ("GET", "/webui/theme.css", auth.OPEN),
+        ("GET", "/", auth.OPEN),
+        ("POST", "/v1/chat/completions", auth.CLIENT),
+        ("GET", "/v1/models/FakeModel0", auth.CLIENT),
+        ("GET", "/status", auth.CLIENT),
+        ("POST", "/router/leases", auth.CLIENT),
+        ("DELETE", "/router/leases/abc", auth.CLIENT),
+        ("POST", "/router/reload", auth.ADMIN),
+        ("POST", "/models/load", auth.ADMIN),
+        ("POST", "/models/unload", auth.ADMIN),
+        ("POST", "/router/stop", auth.ADMIN),
+        ("POST", "/router/reset_history", auth.ADMIN),
+        # they were GETs before P2.8-3; a GET now falls to the catch-all's 404
+        ("GET", "/router/stop", auth.CLIENT),
+        # a known path with a method it does not take falls to the catch-all, as Starlette routes it
+        ("GET", "/models/load", auth.CLIENT),
+        ("POST", "/no/such/path", auth.CLIENT),
+    ])
+    def test_a_request_is_classified_as_routed(method: str, path: str, need: str) -> None:
+>       assert api.route_auth(http_scope(method, path)) == need
+E       AssertionError: assert 'client' == 'admin'
+E         
+E         - admin
+E         + client
+
+tests/unit/test_route_auth.py:151: AssertionError
+________ test_a_cross_site_browser_request_is_recognized[headers4-True] ________
+
+headers = [(b'sec-fetch-site', b'same-site')], refused = True
+
+    @pytest.mark.parametrize("headers, refused", [
+        ([], False),                                                       # curl, httpx, an SDK
+        ([(b"sec-fetch-site", b"same-origin")], False),                    # the router's own pages
+        ([(b"sec-fetch-site", b"none")], False),                           # typed or bookmarked
+        ([(b"sec-fetch-site", b"cross-site")], True),
+        ([(b"sec-fetch-site", b"same-site")], True),                       # another host on the same site
+        ([(b"origin", b"https://router.lan"), (b"host", b"router.lan")], False),
+        ([(b"origin", b"https://router.lan"), (b"host", b"router.lan:443")], False),
+        ([(b"origin", b"http://127.0.0.1:11434"), (b"host", b"127.0.0.1:11434")], False),
+        ([(b"origin", b"https://evil.example"), (b"host", b"router.lan")], True),
+        ([(b"origin", b"http://127.0.0.1:8080"), (b"host", b"127.0.0.1:11434")], True),
+        ([(b"origin", b"null"), (b"host", b"router.lan")], True),
+        ([(b"origin", b"https://router.lan")], True),                      # no Host to compare with
+        # Sec-Fetch-Site decides when both are sent
+        ([(b"sec-fetch-site", b"same-origin"), (b"origin", b"https://x"), (b"host", b"y")], False),
+    ])
+    def test_a_cross_site_browser_request_is_recognized(headers: list[tuple[bytes, bytes]], refused: bool) -> None:
+>       assert (auth.cross_site(headers) is not None) == refused
+E       AssertionError: assert (None is not None) == True
+E        +  where None = <function cross_site at 0x7ce2eaf95e80>([(b'sec-fetch-site', b'same-site')])
+E        +    where <function cross_site at 0x7ce2eaf95e80> = auth.cross_site
+
+tests/unit/test_route_auth.py:171: AssertionError
+=============================== warnings summary ===============================
+src/monitor.py:7
+  /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-qa1/src/monitor.py:7: FutureWarning: The pynvml package is deprecated. Please install nvidia-ml-py instead. If you did not install pynvml directly, please report this to the maintainers of the package that installed pynvml for you.
+    import pynvml
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] tests/unit/test_pagecache.py:136: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-qa1/tests/.pytest_cache is on tmpfs: DONTNEED drops nothing there
+SKIPPED [1] tests/unit/test_pagecache.py:161: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-qa1/tests/.pytest_cache is on tmpfs: DONTNEED drops nothing there
+SKIPPED [1] tests/unit/test_pagecache.py:330: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-qa1/tests/.pytest_cache is on tmpfs: DONTNEED drops nothing there
+FAILED tests/contract/test_api_keys.py::test_a_client_key_is_refused_the_admin_routes
+FAILED tests/contract/test_config_reload.py::test_ui_title_edit_renames_the_pages
+FAILED tests/unit/test_route_auth.py::test_a_request_is_classified_as_routed[POST-/router/reset_history-admin]
+FAILED tests/unit/test_route_auth.py::test_a_cross_site_browser_request_is_recognized[headers4-True]
+= 4 failed, 847 passed, 3 skipped, 6 deselected, 1 warning in 158.56s (0:02:38) =
+exit 1

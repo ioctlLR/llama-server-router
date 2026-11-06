@@ -1,0 +1,12 @@
+# model	contextWindow	maxTokens	efforts (first = the router's default; "none": no reasoning_effort)
+# contextWindow <= the router's per-request window (Flash-Next's 262144 capped at 131072);
+# maxTokens 32768 unless the window leaves too little room for the conversation (35B-A3B).
+Qwen3.8-27B	73728	24576	medium,low,xhigh
+Qwen3.6-35B-A3B	50000	16384	high
+Qwen3.8-Flash-Next	131072	32768	medium,low,xhigh
+Qwen3-Coder-Next	200000	32768	none
+gpt-oss-20b	131072	32768	medium,low,high
+Gemma-4-31B	65536	24576	high
+Devstral-Small-2	100000	32768	none
+Qwen3.8-Flash-Next-Q4	131072	32768	medium,low,xhigh
+Qwen3.8-27B-IQ4	131072	32768	medium,low,xhigh

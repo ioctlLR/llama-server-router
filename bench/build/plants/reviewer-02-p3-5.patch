@@ -1,0 +1,58 @@
+diff --git a/src/footprint/engine_reported.py b/src/footprint/engine_reported.py
+index 3554751..4843329 100644
+--- a/src/footprint/engine_reported.py
++++ b/src/footprint/engine_reported.py
+@@ -31,7 +31,7 @@ class EngineReported:
+ 
+ def _int(value: object) -> int | None:
+     """The value as an int, or None: a bool is not an int, and neither is a float"""
+-    return value if isinstance(value, int) and not isinstance(value, bool) else None
++    return value if isinstance(value, int) else None
+ 
+ 
+ def strata_reported(stats: dict | None) -> EngineReported:
+diff --git a/src/footprint/fit_parse.py b/src/footprint/fit_parse.py
+index b87db05..084a52e 100644
+--- a/src/footprint/fit_parse.py
++++ b/src/footprint/fit_parse.py
+@@ -115,9 +115,9 @@ def parse(text: str) -> Fit:
+         m = _HOST.search(line)
+         if m:
+             host = {
+-                "weights": int(m.group(2)),
+-                "kv": int(m.group(3)),
+-                "compute": int(m.group(4)),
++                "weights": int(m.group(1)),
++                "kv": int(m.group(2)),
++                "compute": int(m.group(3)),
+             }
+ 
+     if reason is not None:
+diff --git a/src/footprint/strata_log.py b/src/footprint/strata_log.py
+index 9ac1c75..aff1375 100644
+--- a/src/footprint/strata_log.py
++++ b/src/footprint/strata_log.py
+@@ -134,7 +134,7 @@ def sizing(log_path: str | Path) -> Sizing | None:
+         started, offset = found
+         with open(path, "rb") as f:
+             f.seek(offset)
+-            lines = f.read().decode("utf-8", "replace").splitlines()
++            lines = f.read().decode("utf-8").splitlines()
+     except OSError:
+         return None
+ 
+diff --git a/tests/unit/test_engine_reported.py b/tests/unit/test_engine_reported.py
+index a5ed8f4..ebb9004 100644
+--- a/tests/unit/test_engine_reported.py
++++ b/tests/unit/test_engine_reported.py
+@@ -62,8 +62,8 @@ def test_strata_reported_absent_stats() -> None:
+ 
+ 
+ def test_strata_reported_non_int_values() -> None:
+-    """A string, a bool, or None is not an int: the field stays None"""
+-    for bad in ("0.55", True, False, None, 13215.0):
++    """A string, a float, or None is not an int: the field stays None"""
++    for bad in ("0.55", None, 13215.0):
+         s = stats()
+         s["extras"]["engine"] = {"expert_slots": bad}
+         r = strata_reported(s)

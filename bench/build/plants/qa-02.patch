@@ -1,0 +1,34 @@
+diff --git a/src/request_defaults.py b/src/request_defaults.py
+index d070fdb..86d41e8 100644
+--- a/src/request_defaults.py
++++ b/src/request_defaults.py
+@@ -41,7 +41,7 @@ def _names_thinking(body: dict[str, Any]) -> bool:
+     ctk = body.get("chat_template_kwargs")
+     ctk = ctk if isinstance(ctk, dict) else {}
+     return bool(body.get("reasoning_effort")) or bool(body.get("reasoning")) \
+-        or "enable_thinking" in ctk or "reasoning_effort" in ctk
++        or bool(ctk.get("enable_thinking")) or "reasoning_effort" in ctk
+ 
+ 
+ def fill_reasoning_effort(path: str, body: Any, model_cfg: dict[str, Any] | None) -> dict[str, Any] | None:
+diff --git a/src/router.py b/src/router.py
+index 55638d2..d82ec59 100755
+--- a/src/router.py
++++ b/src/router.py
+@@ -683,7 +683,6 @@ class LLMRouter:
+         async with aiosqlite.connect(self._history_db_path) as db:
+             await db.execute("DELETE FROM history")
+             await db.commit()
+-        self._rates = None
+ 
+     async def recent_rates(self) -> dict[str, dict[str, Any]]:
+         """
+@@ -712,7 +711,7 @@ class LLMRouter:
+                                                        ("prefill", "prompt_n", "prompt_ms", RATE_MIN_PREFILL)):
+                         cursor = await db.execute(
+                             f"SELECT COUNT(*), SUM({n_col}), SUM({ms_col}) FROM (SELECT {n_col}, {ms_col} FROM history "
+-                            f"WHERE model = ? AND {ms_col} > 0 AND {n_col} >= ? ORDER BY id DESC LIMIT ?)",
++                            f"WHERE model = ? AND {ms_col} > 0 AND {n_col} >= ? ORDER BY id LIMIT ?)",
+                             (mid, floor, RATE_WINDOW))
+                         count, tokens, ms = await cursor.fetchone() or (0, None, None)
+                         row[f"{kind}_tok_s"] = round(1000.0 * tokens / ms, 1) if count and ms else None

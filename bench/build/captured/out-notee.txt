@@ -1,0 +1,112 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-qa2/tests
+configfile: pytest.ini
+plugins: anyio-4.15.1, hypothesis-6.168.5
+collected 4 items
+
+tests/contract/test_run_script.py FFFF                                   [100%]
+
+=================================== FAILURES ===================================
+__________ test_group_signal_stops_the_router_and_logs_it_all[SIGINT] __________
+
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-34/test_group_signal_stops_the_ro0')
+sig = <Signals.SIGINT: 2>
+
+    @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=lambda s: s.name)
+    def test_group_signal_stops_the_router_and_logs_it_all(tmp_path: Path, sig: signal.Signals) -> None:
+        """The router keeps run.sh's PID, exits 0, leaves nothing, and its last line is on the console and in the log"""
+        log = tmp_path / "router.log"
+        log.write_text("the previous run\n")
+        master, slave = pty.openpty() # a terminal's stdin, so SIGHUP is the hangup
+        proc, url = _start(tmp_path, slave, {})
+        os.close(slave)
+        try:
+            assert b"src/main.py" in Path(f"/proc/{proc.pid}/cmdline").read_bytes()
+            assert httpx.post(f"{url}/models/load", json={"model": MODEL}, timeout=30).status_code == 200
+            os.killpg(proc.pid, sig)
+            console = proc.communicate(timeout=15)[0].decode(errors="replace") # to EOF: tee has exited too
+            assert proc.returncode == 0, console
+>           assert "[STOP SUCCESS]" in console, console
+E           AssertionError: /tmp/pytest-of-user/pytest-34/test_group_signal_stops_the_ro0/run.sh: line 23: exec: tee: not found
+E             
+E           assert '[STOP SUCCESS]' in '/tmp/pytest-of-user/pytest-34/test_group_signal_stops_the_ro0/run.sh: line 23: exec: tee: not found\n'
+
+tests/contract/test_run_script.py:84: AssertionError
+_________ test_group_signal_stops_the_router_and_logs_it_all[SIGTERM] __________
+
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-34/test_group_signal_stops_the_ro1')
+sig = <Signals.SIGTERM: 15>
+
+    @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=lambda s: s.name)
+    def test_group_signal_stops_the_router_and_logs_it_all(tmp_path: Path, sig: signal.Signals) -> None:
+        """The router keeps run.sh's PID, exits 0, leaves nothing, and its last line is on the console and in the log"""
+        log = tmp_path / "router.log"
+        log.write_text("the previous run\n")
+        master, slave = pty.openpty() # a terminal's stdin, so SIGHUP is the hangup
+        proc, url = _start(tmp_path, slave, {})
+        os.close(slave)
+        try:
+            assert b"src/main.py" in Path(f"/proc/{proc.pid}/cmdline").read_bytes()
+            assert httpx.post(f"{url}/models/load", json={"model": MODEL}, timeout=30).status_code == 200
+            os.killpg(proc.pid, sig)
+            console = proc.communicate(timeout=15)[0].decode(errors="replace") # to EOF: tee has exited too
+            assert proc.returncode == 0, console
+>           assert "[STOP SUCCESS]" in console, console
+E           AssertionError: /tmp/pytest-of-user/pytest-34/test_group_signal_stops_the_ro1/run.sh: line 23: exec: tee: not found
+E             
+E           assert '[STOP SUCCESS]' in '/tmp/pytest-of-user/pytest-34/test_group_signal_stops_the_ro1/run.sh: line 23: exec: tee: not found\n'
+
+tests/contract/test_run_script.py:84: AssertionError
+__________ test_group_signal_stops_the_router_and_logs_it_all[SIGHUP] __________
+
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-34/test_group_signal_stops_the_ro2')
+sig = <Signals.SIGHUP: 1>
+
+    @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=lambda s: s.name)
+    def test_group_signal_stops_the_router_and_logs_it_all(tmp_path: Path, sig: signal.Signals) -> None:
+        """The router keeps run.sh's PID, exits 0, leaves nothing, and its last line is on the console and in the log"""
+        log = tmp_path / "router.log"
+        log.write_text("the previous run\n")
+        master, slave = pty.openpty() # a terminal's stdin, so SIGHUP is the hangup
+        proc, url = _start(tmp_path, slave, {})
+        os.close(slave)
+        try:
+            assert b"src/main.py" in Path(f"/proc/{proc.pid}/cmdline").read_bytes()
+            assert httpx.post(f"{url}/models/load", json={"model": MODEL}, timeout=30).status_code == 200
+            os.killpg(proc.pid, sig)
+            console = proc.communicate(timeout=15)[0].decode(errors="replace") # to EOF: tee has exited too
+            assert proc.returncode == 0, console
+>           assert "[STOP SUCCESS]" in console, console
+E           AssertionError: /tmp/pytest-of-user/pytest-34/test_group_signal_stops_the_ro2/run.sh: line 23: exec: tee: not found
+E             
+E           assert '[STOP SUCCESS]' in '/tmp/pytest-of-user/pytest-34/test_group_signal_stops_the_ro2/run.sh: line 23: exec: tee: not found\n'
+
+tests/contract/test_run_script.py:84: AssertionError
+_______________________ test_router_log_override_and_off _______________________
+
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-34/test_router_log_override_and_o0')
+
+    def test_router_log_override_and_off(tmp_path: Path) -> None:
+        """ROUTER_LOG names the file; set empty there is none, and python writes straight to the console"""
+        elsewhere = tmp_path / "elsewhere.log"
+        for name, env, written in (("named", {"ROUTER_LOG": str(elsewhere)}, elsewhere), ("off", {"ROUTER_LOG": ""}, None)):
+            root = tmp_path / name
+            root.mkdir()
+            proc, _ = _start(root, subprocess.DEVNULL, env)
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                console = proc.communicate(timeout=15)[0].decode(errors="replace")
+                assert proc.returncode == 0, console
+>               assert "[main] all instances stopped." in console, console
+E               AssertionError: /tmp/pytest-of-user/pytest-34/test_router_log_override_and_o0/named/run.sh: line 23: exec: tee: not found
+E                 
+E               assert '[main] all instances stopped.' in '/tmp/pytest-of-user/pytest-34/test_router_log_override_and_o0/named/run.sh: line 23: exec: tee: not found\n'
+
+tests/contract/test_run_script.py:109: AssertionError
+=========================== short test summary info ============================
+FAILED tests/contract/test_run_script.py::test_group_signal_stops_the_router_and_logs_it_all[SIGINT]
+FAILED tests/contract/test_run_script.py::test_group_signal_stops_the_router_and_logs_it_all[SIGTERM]
+FAILED tests/contract/test_run_script.py::test_group_signal_stops_the_router_and_logs_it_all[SIGHUP]
+FAILED tests/contract/test_run_script.py::test_router_log_override_and_off - ...
+============================== 4 failed in 2.66s ===============================

@@ -1,0 +1,14 @@
+{
+  "P3-1": {"base": "93fc39e^", "tests_commit": "93fc39e", "ref": "c48b7d0",
+           "ref_tests": ["tests/unit/test_measure.py"], "module": "footprint.measure",
+           "draft_target": "tests/unit/test_measure.py"},
+  "P3-2": {"base": "95abefc^", "tests_commit": "95abefc", "ref": "0664e96",
+           "ref_tests": ["tests/unit/test_footprint_sampler.py"], "module": "footprint.sampler",
+           "draft_target": "tests/unit/test_footprint_sampler.py"},
+  "P3-3": {"base": "f125804^", "tests_commit": "f125804", "ref": "fdba18c",
+           "ref_tests": ["tests/unit/test_gguf_meta.py"], "module": "footprint.gguf_meta",
+           "draft_target": "tests/unit/test_gguf_meta.py"},
+  "P3.5-2": {"base": "b2d53e8^", "tests_commit": "b2d53e8", "ref": "4e5de3e",
+             "ref_tests": ["tests/contract/test_loads_endpoint.py", "tests/stateful/test_loads_recording.py"],
+             "module": "loads", "draft_target": null}
+}

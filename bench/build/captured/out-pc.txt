@@ -1,0 +1,67 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-pc/tests
+configfile: pytest.ini
+plugins: anyio-4.15.1, hypothesis-6.168.5
+collected 22 items
+
+tests/unit/test_pagecache.py ..s..F..F..s..........                      [100%]
+
+=================================== FAILURES ===================================
+_________________ test_unreadable_path_is_reported_not_raised __________________
+
+pc = <module 'pagecache' from '/tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-pc/src/pagecache.py'>
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-1/test_unreadable_path_is_report0')
+
+    def test_unreadable_path_is_reported_not_raised(pc, tmp_path: Path) -> None:
+        """A file that cannot be opened (permission) also counts 0/0 and is listed, not raised"""
+        if os.geteuid() == 0:
+            pytest.skip("root reads through mode bits, so the unreadable path is not unreadable")
+        f = tmp_path / "locked.gguf"
+        f.write_bytes(os.urandom(8 * 1024))
+        f.chmod(0)
+        try:
+            resident, total, missing = pc.resident_bytes([f])
+            assert (resident, total) == (0, 0)
+>           assert [Path(m) for m in missing] == [f]
+E           AssertionError: assert [] == [PosixPath('/...locked.gguf')]
+E             
+E             Right contains one more item: PosixPath('/tmp/pytest-of-user/pytest-1/test_unreadable_path_is_report0/locked.gguf')
+E             Use -v to get more diff
+
+tests/unit/test_pagecache.py:185: AssertionError
+_________________ test_llama_cpp_model_with_shards_and_mmproj __________________
+
+pc = <module 'pagecache' from '/tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-pc/src/pagecache.py'>
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-1/test_llama_cpp_model_with_shar0')
+
+    def test_llama_cpp_model_with_shards_and_mmproj(pc, tmp_path: Path) -> None:
+        """llama.cpp: the preset's model plus its -00001-of-0000N siblings, and mmproj if set"""
+        weights = tmp_path / "weights"
+        weights.mkdir()
+        main = weights / "model-00001-of-00002.gguf"
+        shard2 = weights / "model-00002-of-00002.gguf"
+        mmproj = weights / "model-mmproj.gguf"
+        unrelated = weights / "other.gguf"
+        for f in (main, shard2, mmproj, unrelated):
+            f.write_bytes(b"gguf")
+        loaded = write_config(
+            tmp_path,
+            {"M": {"num_instance": 1, "gpus": [0]}},
+            f"[M]\nmodel = {main}\nmmproj = {mmproj}\n",
+        )
+>       assert pc.model_files("M", loaded) == sorted([main, shard2, mmproj])
+E       AssertionError: assert [PosixPath('/...mmproj.gguf')] == [PosixPath('/...mmproj.gguf')]
+E         
+E         At index 1 diff: PosixPath('/tmp/pytest-of-user/pytest-1/test_llama_cpp_model_with_shar0/weights/model-mmproj.gguf') != PosixPath('/tmp/pytest-of-user/pytest-1/test_llama_cpp_model_with_shar0/weights/model-00002-of-00002.gguf')
+E         Right contains one more item: PosixPath('/tmp/pytest-of-user/pytest-1/test_llama_cpp_model_with_shar0/weights/model-mmproj.gguf')
+E         Use -v to get more diff
+
+tests/unit/test_pagecache.py:227: AssertionError
+=========================== short test summary info ============================
+SKIPPED [1] tests/unit/test_pagecache.py:125: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-pc/tests/.pytest_cache is on tmpfs: DONTNEED drops nothing there
+SKIPPED [1] tests/unit/test_pagecache.py:288: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-pc/tests/.pytest_cache is on tmpfs: DONTNEED drops nothing there
+FAILED tests/unit/test_pagecache.py::test_unreadable_path_is_reported_not_raised
+FAILED tests/unit/test_pagecache.py::test_llama_cpp_model_with_shards_and_mmproj
+=================== 2 failed, 18 passed, 2 skipped in 0.11s ====================
+exit 1

@@ -1,0 +1,13 @@
+diff --git a/src/footprint/gguf_meta.py b/src/footprint/gguf_meta.py
+index 94dd1a0..ed6e1ce 100644
+--- a/src/footprint/gguf_meta.py
++++ b/src/footprint/gguf_meta.py
+@@ -385,7 +385,7 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
+         i, _ = _block_and_component(name)
+         if nextn and n_layer and i is not None and i >= n_layer - nextn:
+             category["nextn"] += nbytes
+-        elif "_exps" in name:
++        elif "exp" in name or "ffn_gate_inp" in name:  # the MoE FFN: experts, shared expert, router
+             category["expert"] += nbytes
+         else:
+             category["dense"] += nbytes

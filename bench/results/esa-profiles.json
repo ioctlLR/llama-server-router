@@ -1,0 +1,66 @@
+{
+  "_comment": "Proposed ESA profiles from the 2026-11-05/06 model role bench (bench/results/REPORT.md). Same shape as ~/.config/external-subagents/config.json's `profiles`. The bench sent no sampling overrides (router/model defaults); `implement` keeps the existing temperature 0.4 from the live config, which the bench did not test. Thinking levels are each model's router default (the bench could not separate 27B low/medium/xhigh). Merge by hand; `implement` and `scaffold` already exist. Since 2026-11-06 16:43 the id Qwen3.8-27B serves the IQ4_XS quant (3 x 128Ki slots; same quality within noise, 20% faster), so these profiles need no model change; pi/ESA context windows for it may go up to 131072. It overruns word limits: give hard length caps.",
+  "profiles": {
+    "implement": {
+      "model": "Qwen3.8-27B",
+      "kinds": ["code"],
+      "thinking": "medium",
+      "sampling": { "temperature": 0.4 },
+      "description": "Implementing a card against committed tests. Bench: P3-1 and P3-3 passed every card test in 5-10 min (2 runs on P3-3, plus 1 for the IQ4 quant)."
+    },
+    "test-write": {
+      "model": "Qwen3.8-27B",
+      "kinds": ["code"],
+      "thinking": "medium",
+      "description": "Writing tests from a card and its fact sheet. Bench: mutant kill rate 78/90/100% over 3 runs; tests 29-38 per card."
+    },
+    "test-write-flash": {
+      "model": "Qwen3.8-Flash-Next-Q4",
+      "kinds": ["code"],
+      "thinking": "medium",
+      "description": "Writing tests when RAM allows (holds ~40 GB host RAM). Bench: 100% mutant kill rate on all runs; 36-56 tests per card."
+    },
+    "fix": {
+      "model": "Qwen3.8-27B",
+      "kinds": ["code"],
+      "thinking": "medium",
+      "description": "Fixing work a reviewer sent back, red tests, integrate conflicts. Bench: both fix cards fully green in 3-8 min, no changes outside the bug."
+    },
+    "review": {
+      "model": "Qwen3.8-27B",
+      "kinds": ["code"],
+      "thinking": "medium",
+      "description": "First-pass review before an Opus judge. Bench 0.80: finds bugs the tests catch, misses silent ones."
+    },
+    "triage": {
+      "model": "Qwen3.8-27B",
+      "kinds": ["research"],
+      "thinking": "medium",
+      "description": "Sorting a QA defect list into cards, spec gaps, duplicates, flaky/environment and won't-fix; or writing the QA defect list from suite output. Bench: 1.00 on both."
+    },
+    "triage-fast": {
+      "model": "Qwen3.6-35B-A3B",
+      "kinds": ["research"],
+      "thinking": "high",
+      "description": "Fast triage, continuity checks and short single-shot checks; 50k window, so not for long agentic work. Bench: triage 0.96, continuity 0.91, ~158 tok/s."
+    },
+    "fiction-edit": {
+      "model": "Qwen3.8-27B",
+      "kinds": ["code"],
+      "thinking": "medium",
+      "description": "Copyedit, continuity check, chapter review, revision from notes, review writing, bible updates (with a check). Bench: copyedit 1.00, continuity 0.96, chapter review 0.72, reviser 0.79, review writer 0.78, bible updater 0.62."
+    },
+    "fiction-draft": {
+      "model": "Qwen3.8-Flash-Next-Q4",
+      "kinds": ["code"],
+      "thinking": "medium",
+      "description": "First drafts of chapters and revisions when a weaker draft is acceptable (holds ~40 GB host RAM). Bench: drafter 0.57 (best local; Anthropic recommended), reviser 0.84."
+    },
+    "summarize": {
+      "model": "Gemma-4-31B",
+      "kinds": ["research"],
+      "thinking": "high",
+      "description": "Compressing a bible or long document to a fact-dense summary. Bench: 0.69 of 28 facts recoverable (27B 0.63). Host RAM grows to ~40 GB under load unless cache-ram is lowered."
+    }
+  }
+}

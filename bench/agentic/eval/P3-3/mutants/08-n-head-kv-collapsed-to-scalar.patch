@@ -1,0 +1,20 @@
+diff --git a/src/footprint/gguf_meta.py b/src/footprint/gguf_meta.py
+index 94dd1a0..32e9d92 100644
+--- a/src/footprint/gguf_meta.py
++++ b/src/footprint/gguf_meta.py
+@@ -412,11 +412,14 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
+             return v
+         return None
+ 
++    n_head_kv = arch_key("attention.head_count_kv")
++    if isinstance(n_head_kv, list):
++        n_head_kv = max(n_head_kv)  # the widest layer bounds the KV cache
+     return GGUFMeta(
+         architecture=arch,
+         n_layer=n_layer,
+         n_head=n_head if isinstance(n_head, int) else None,
+-        n_head_kv=arch_key("attention.head_count_kv"),
++        n_head_kv=n_head_kv,
+         key_length=head_dim("key_length"),
+         value_length=head_dim("value_length"),
+         embedding_length=embedding_length if isinstance(embedding_length, int) else None,

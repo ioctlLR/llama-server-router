@@ -1,0 +1,25 @@
+diff --git a/src/footprint/gguf_meta.py b/src/footprint/gguf_meta.py
+index 94dd1a0..6919e1e 100644
+--- a/src/footprint/gguf_meta.py
++++ b/src/footprint/gguf_meta.py
+@@ -91,6 +91,9 @@ _V_F64 = 12
+ _BLOCK_RE = re.compile(r"^blk\.(\d+)\.([^.]+)")
+ _ATTENTION_COMPONENTS = ("attn_q", "attn_k", "attn_v", "attn_qkv")
+ 
++# ggml tensor types (GGMLQuantizationType); 4, 5 were removed upstream
++_GGML_TYPES = frozenset(range(0, 40)) - {4, 5}
++
+ # the split-shard file name: <stem>-<num>-of-<count>.gguf
+ _SPLIT_RE = re.compile(r"^(?P<stem>.+)-(?P<num>\d+)-of-(?P<count>\d+)\.gguf$")
+ 
+@@ -179,7 +182,9 @@ def _read_header(f, name: str, size: int) -> _Header:
+         n_dims = c.u32()
+         for _ in range(n_dims):
+             c.u64()
+-        c.u32()  # the ggml type: the gap rule needs no type table
++        ggml_type = c.u32()
++        if ggml_type not in _GGML_TYPES:
++            raise ValueError(f"{name}: tensor {name_!r}: unknown ggml type {ggml_type}")
+         tensors.append((name_, c.u64()))
+     # the data section starts at the first aligned offset past the header;
+     # the tensor offsets are relative to it

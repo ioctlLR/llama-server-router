@@ -1,0 +1,30 @@
+diff --git a/src/pagecache.py b/src/pagecache.py
+index 0cf47cf..39615e8 100644
+--- a/src/pagecache.py
++++ b/src/pagecache.py
+@@ -74,7 +74,7 @@ def _mincore_pages(addr: int, length: int) -> tuple[int, int]:
+         return 0, length
+ 
+     # Only bit 0 of each byte is defined, so mask it before counting.
+-    resident_count = bytes(bitmap).translate(_LOW_BIT).count(1)
++    resident_count = bytes(bitmap).count(1)
+ 
+     # Count the last partial page as at most the remaining bytes,
+     # so resident and total are on the same scale (bytes, not pages).
+@@ -206,7 +206,6 @@ def process_file(path: Path, missing: list[str]) -> tuple[int, int]:
+                 os.close(fd)
+ 
+     except (OSError, IOError):
+-        missing.append(str(path))
+         return 0, 0
+ 
+ 
+@@ -281,7 +280,7 @@ def _llama_cpp_model_files(preset: PresetFacts | None) -> list[Path]:
+         base = match.group(1)
+         total = int(match.group(3))
+ 
+-        for i in range(1, total + 1):
++        for i in range(1, total):
+             shard_path = parent / f"{base}-{i:05d}-of-{total:05d}.gguf"
+             if shard_path.is_file():
+                 files.append(shard_path)

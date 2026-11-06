@@ -1,0 +1,6 @@
+# <run-id> <task> <card> <model> <effort|-> <limit-min>     (drive.sh <this file>)
+# the dry run: gpt-oss-20b at the router's default effort, implement P3-1, 8 minutes
+dry-gptoss-impl-P3-1 implement P3-1 gpt-oss-20b - 8
+# more lines, e.g.
+# r1-27b-tw-P3-3 test-write P3-3 Qwen3.8-27B medium 60
+# r1-coder-fix-P3-1 fix P3-1 Qwen3-Coder-Next - 30
