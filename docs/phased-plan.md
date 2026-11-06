@@ -2202,8 +2202,10 @@ Still open:
   the stats fixtures and the borrowed chat UI pin. Deploying it re-records
   the fixtures (the `INFO` line gained a `logit_bias=1` prefix).
 - **Not yet seen on real engines** (2026-10-16 deploy, re-checked 2026-10-18):
-  - SIGHUP as reload under systemd: no unit exists yet, and `/opt` runs from a
-    terminal, where SIGHUP shuts down.
+  - SIGHUP as reload under systemd: the user unit
+    (`examples/llama-server-router.service`, installed and enabled
+    2026-11-05 21:06 -06:00) has not been started yet; `/opt` still runs from
+    a terminal, where SIGHUP shuts down.
   - An engine `env` on a real llama-server (`/opt` sets none).
   - A reload rolled back by a real load failure.
   - Whether each model's chat template does something sensible with the

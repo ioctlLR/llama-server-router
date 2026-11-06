@@ -222,7 +222,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ./run.sh
 ```
 
-`run.sh` reads `configs/router.toml` and `configs/models/` from the checkout. It needs a `llama-server` build per engine (and Strata's venv for a Strata engine). Its output, the children's included, goes to the console and is appended to `router.log` in the checkout, so don't pipe it into `tee` as well. The log is never rotated. Configuration is passed via environment variables:
+`run.sh` reads `configs/router.toml` and `configs/models/` from the checkout. It needs a `llama-server` build per engine (and Strata's venv for a Strata engine). Its output, the children's included, goes to the console and is appended to `router.log` in the checkout, so don't pipe it into `tee` as well. The log is never rotated. To run it as a systemd user service instead (journal for the log, `systemctl --user reload` for a SIGHUP reload), install `examples/llama-server-router.service`; its header says how. Configuration is passed via environment variables:
 
 | Variable             | Default                              | Purpose                                          |
 | -------------------- | ------------------------------------ | ------------------------------------------------ |

@@ -241,7 +241,8 @@ curl -s -H "$H" 'http://127.0.0.1:11434/router/history?limit=5' | jq '.[] | {mod
 - **Add or revoke a key:** `router-key.py add|remove` as above, then the reload.
   A keys file that fails to load answers 400 and keeps the keys in force.
 - **SIGHUP:** from a terminal start, SIGHUP shuts the router down; under
-  systemd it reloads. Use the reload route from a terminal start.
+  systemd it reloads (`systemctl --user reload llama-server-router`). Use the
+  reload route from a terminal start.
 - **Soak** (it kills replica leaders and reads their `/proc`, so it runs as
   the router's user, you):
 
