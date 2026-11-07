@@ -73,6 +73,7 @@ class GPUMonitor:
                 "_temp_samples": [],
                 "_power_samples": [],
             })
+        self.cpu = _cpu_entry()
         self._last_flush_time: float = time.time()
 
     @property
@@ -88,11 +89,12 @@ class GPUMonitor:
         window maxima and drops history older than WINDOW_SECONDS
         """
         self._sample()
+        _sample_cpu(self.cpu)
 
         now = time.time()
         if now - self._last_flush_time >= FLUSH_INTERVAL:
             cutoff = now - WINDOW_SECONDS
-            for g in self.gpus:
+            for g in [*self.gpus, self.cpu]:
                 for metric in ("util", "vram", "temp", "power"):
                     samples = g[f"_{metric}_samples"]
                     if samples:
@@ -140,6 +142,74 @@ class GPUMonitor:
             }))
             for g in self.gpus
         ]
+
+    def cpu_snapshot(self) -> dict[str, Any]:
+        """Returns the CPU's name and util/temp/power histories, shaped like a GpuSnapshot's."""
+        return {k: self.cpu[k] for k in ("name", "util_history", "temp_history", "power_history")}
+
+
+def _cpu_entry() -> dict[str, Any]:
+    """
+    Finds the CPU's sensors: /proc/stat for utilization, the k10temp/coretemp
+    hwmon (Tctl / package) for temperature, RAPL package energy for power
+
+    A sensor that is missing or unreadable is left None, so its history stays empty.
+    """
+    name = "CPU"
+    try:
+        with open("/proc/cpuinfo") as f:
+            name = next((l.split(":", 1)[1].strip() for l in f if l.startswith("model name")), name)
+    except OSError:
+        pass
+    temp_path = None
+    for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if _read_sysfs(os.path.join(hwmon, "name")) in ("k10temp", "coretemp"):
+            labels = {
+                _read_sysfs(lbl): lbl.removesuffix("_label") + "_input"
+                for lbl in glob.glob(os.path.join(hwmon, "temp*_label"))
+            }
+            temp_path = labels.get("Tctl") or labels.get("Package id 0") or os.path.join(hwmon, "temp1_input")
+            break
+    rapl = "/sys/class/powercap/intel-rapl:0"  # package 0; AMD's RAPL is listed under the same name
+    energy_path = os.path.join(rapl, "energy_uj")
+    return {
+        "name": name,
+        "temp_path": temp_path,
+        "energy_path": energy_path if _read_sysfs_int(energy_path) is not None else None,
+        "energy_range": _read_sysfs_int(os.path.join(rapl, "max_energy_range_uj")) or 0,
+        "_prev_stat": None,     # (idle, total) jiffies
+        "_prev_energy": None,   # (monotonic_s, uj)
+        **{f"{m}_history": [] for m in ("util", "vram", "temp", "power")},
+        **{f"_{m}_samples": [] for m in ("util", "vram", "temp", "power")},
+    }
+
+
+def _sample_cpu(c: dict[str, Any]):
+    """Appends one CPU util/temp/power reading; util and power are deltas, so the first call only primes them."""
+    try:
+        with open("/proc/stat") as f:
+            jiffies = [int(x) for x in f.readline().split()[1:9]]  # guest time is already in user/nice
+        idle, total = jiffies[3] + jiffies[4], sum(jiffies)
+        prev = c["_prev_stat"]
+        if prev and total > prev[1]:
+            c["_util_samples"].append(100.0 * (1 - (idle - prev[0]) / (total - prev[1])))
+        c["_prev_stat"] = (idle, total)
+    except (OSError, ValueError, IndexError):
+        pass
+    temp = _read_sysfs_int(c["temp_path"]) if c["temp_path"] else None
+    if temp is not None:
+        c["_temp_samples"].append(temp / 1000.0)
+    energy = _read_sysfs_int(c["energy_path"]) if c["energy_path"] else None
+    if energy is not None:
+        now = time.monotonic()
+        prev = c["_prev_energy"]
+        if prev and now > prev[0]:
+            delta = energy - prev[1]
+            if delta < 0:  # the counter wrapped
+                delta += c["energy_range"]
+            if delta >= 0:
+                c["_power_samples"].append(delta / 1e6 / (now - prev[0]))
+        c["_prev_energy"] = (now, energy)
 
 
 def _read_sysfs(path: str) -> str | None:
@@ -269,6 +339,7 @@ class AMDGPUMonitor(GPUMonitor):
                 "_temp_samples": [],
                 "_power_samples": [],
             })
+        self.cpu = _cpu_entry()
         self._last_flush_time = time.time()
 
     def _sample(self):

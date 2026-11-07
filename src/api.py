@@ -789,7 +789,7 @@ async def router_gpu():
     if gpu_monitor is None:
         empty: list[GpuSnapshot] = []
         return {"error": "GPU monitor not available", "gpus": empty}
-    return {"gpus": gpu_monitor.snapshot()}
+    return {"gpus": gpu_monitor.snapshot(), "cpu": gpu_monitor.cpu_snapshot()}
 
 @app.get("/router/status_timeline")
 async def router_status_timeline():

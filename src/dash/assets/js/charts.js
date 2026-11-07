@@ -68,8 +68,9 @@ function smoothWithGaps(points, sigma = 2) {
 // All GPUs on four grids (utilization, VRAM, temperature, power), one line per
 // GPU in its fixed color, sharing one zoom slider. temp/power histories may be
 // absent from an older backend;
-// those grids just render empty.
-export function renderGpu(chart, gpus) {
+// those grids just render empty. cpu (optional) adds one line to the
+// utilization, temp and power grids.
+export function renderGpu(chart, gpus, cpu) {
   const p = pal();
 
   // Carry the zoom window across the 5s re-renders; first render with data
@@ -94,7 +95,6 @@ export function renderGpu(chart, gpus) {
   const totals = [...new Set(gpus.map(g => g.total_vram_mb).filter(Boolean))];
   const limits = [...new Set(gpus.map(g => g.power_limit_w).filter(Boolean))];
   const maxPower = limits.length ? Math.ceil(Math.max(...limits) * 1.05) : undefined;
-  const n = gpus.length;
   const GRID_LEFT = ['0%', '25.75%', '51.5%', '77.25%'];
 
   const titleStyle = { color: p.overlay1, fontSize: 10, fontWeight: 600 };
@@ -124,11 +124,20 @@ export function renderGpu(chart, gpus) {
       label: { show: false },
     },
   });
-  const metricSeries = (axis, key, caps) => gpus.map((g, i) => ({
-    ...lineBase(g), xAxisIndex: axis, yAxisIndex: axis,
-    data: smoothWithGaps((g[key] || []).map(([t, v]) => [t * 1000, v])),
-    ...(i === 0 && caps && caps.length ? capLines(caps) : {}),
-  }));
+  const metricSeries = (axis, key, caps) => [
+    ...gpus.map((g, i) => ({
+      ...lineBase(g), id: `${axis}:${i}`, xAxisIndex: axis, yAxisIndex: axis,
+      data: smoothWithGaps((g[key] || []).map(([t, v]) => [t * 1000, v])),
+      ...(i === 0 && caps && caps.length ? capLines(caps) : {}),
+    })),
+    ...(cpu && cpu[key] ? [{
+      name: 'CPU', id: `${axis}:cpu`, type: 'line', showSymbol: false, smooth: 0.25,
+      lineStyle: { color: p.subtext0, width: 1.5, type: 'dashed' },
+      itemStyle: { color: p.subtext0 },
+      xAxisIndex: axis, yAxisIndex: axis,
+      data: smoothWithGaps(cpu[key].map(([t, v]) => [t * 1000, v])),
+    }] : []),
+  ];
 
   chart.setOption({
     animation: false,
@@ -151,12 +160,13 @@ export function renderGpu(chart, gpus) {
         const head = new Date(live[0].value[0]).toLocaleTimeString();
         let body = '';
         for (const s of live) {
-          const kind = Math.floor(s.seriesIndex / n);
+          const [kindStr, who] = s.seriesId.split(':');
+          const kind = +kindStr;
           const v = kind === 0 ? `${s.value[1].toFixed(0)}%`
             : kind === 1 ? `${(s.value[1] / 1024).toFixed(1)} GB`
             : kind === 2 ? `${s.value[1].toFixed(0)}°C`
             : `${s.value[1].toFixed(0)}W`;
-          const name = (gpus[s.seriesIndex % n] || {}).name || '';
+          const name = (who === 'cpu' ? cpu : gpus[who] || {}).name || '';
           body += `<div style="display:flex;justify-content:space-between;gap:16px">` +
                   `<span>${s.marker}${s.seriesName} <span style="opacity:.55">${name}</span></span><b>${v}</b></div>`;
         }
@@ -169,7 +179,8 @@ export function renderGpu(chart, gpus) {
       { ...yBase, gridIndex: 0, min: 0, max: 100, axisLabel: { color: p.overlay0, fontSize: 9, formatter: '{value}%' } },
       { ...yBase, gridIndex: 1, min: 0, max: Math.ceil(maxVram), axisLabel: { color: p.overlay0, fontSize: 9, formatter: v => `${(v / 1024).toFixed(0)}G` } },
       { ...yBase, gridIndex: 2, min: 0, max: 100, axisLabel: { color: p.overlay0, fontSize: 9, formatter: '{value}°' } },
-      { ...yBase, gridIndex: 3, min: 0, max: maxPower, axisLabel: { color: p.overlay0, fontSize: 9, formatter: '{value}W' } },
+      // The CPU has no cap line, so let its draw raise the axis past the GPU caps.
+      { ...yBase, gridIndex: 3, min: 0, max: maxPower && (v => Math.max(maxPower, Math.ceil(v.max))), axisLabel: { color: p.overlay0, fontSize: 9, formatter: '{value}W' } },
     ],
     dataZoom: [
       { type: 'inside', xAxisIndex: [0, 1, 2, 3], filterMode: 'none', start: zStart, end: zEnd },

@@ -248,10 +248,12 @@ createApp({
       } catch {}
     }
 
+    let cpu = null;
     async function fetchGpu() {
       try {
         const data = await api.getGpu();
         gpus.value = data.gpus || [];
+        cpu = data.cpu || null;
         updateGpuCharts();
       } catch {}
     }
@@ -391,7 +393,7 @@ createApp({
 
     function updateGpuCharts() {
       if (!chartSet) return;
-      charts.renderGpu(chartSet.gpu, gpus.value);
+      charts.renderGpu(chartSet.gpu, gpus.value, cpu);
     }
 
     function updateHistoryChart() {
