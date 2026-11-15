@@ -32,6 +32,7 @@ createApp({
 
     const routerStatus = ref('unknown');
     const routerPorts = ref([]);
+    const gpuReleased = ref(false);
     const numGpus = ref(0);
     const routerLoading = ref(null); // 'reload' | 'unload' | null
     const routerResult = ref(null);  // the last action's outcome: { ok, text, full? }
@@ -221,6 +222,7 @@ createApp({
         const data = await api.getStatus();
         routerStatus.value = data.status;
         routerPorts.value = data.ports || [];
+        gpuReleased.value = !!data.gpu_released;
         if (data.num_gpus) numGpus.value = data.num_gpus;
       } catch {}
     }
@@ -330,6 +332,21 @@ createApp({
       routerAction('unload', 'restart', (status, body) => body && body.success
         ? { ok: true, text: 'every model unloaded' }
         : { ok: false, text: `unload failed: HTTP ${status}` });
+    }
+
+    // POST /router/release | reclaim: outside GPU use. Release unloads everything (as Unload All)
+    // and refuses every load and lease (503 gpu_released) until reclaimed, across router restarts.
+    function toggleRelease() {
+      if (gpuReleased.value) {
+        routerAction('release', 'reclaim', (status, body) => body && body.success
+          ? { ok: true, text: 'GPU reclaimed: models load on demand again' }
+          : { ok: false, text: `reclaim failed: HTTP ${status}` });
+        return;
+      }
+      if (!confirm('Release the GPU for outside use? Every model is unloaded, leases are revoked, and requests are refused until you reclaim it.')) return;
+      routerAction('release', 'release', (status, body) => body && body.success
+        ? { ok: true, text: 'GPU released: loads refused until reclaimed' }
+        : { ok: false, text: body && body.error ? body.error.message : `release failed: HTTP ${status}` });
     }
 
     async function toggleModel(m) {
@@ -450,7 +467,7 @@ createApp({
 
     return {
       ui, themeNames, modeOptions, sizeOptions, swatchStyle, selectTheme, selectVariant, selectFontSize,
-      routerStatus, routerPorts, routerLoading, routerResult, statusDotStyle, statusPulse,
+      routerStatus, routerPorts, gpuReleased, toggleRelease, routerLoading, routerResult, statusDotStyle, statusPulse,
       models, rows, gpus, gpuName,
       gpuLegend, stripColor, tagStyle, modelColor, gpuColor, toggleModel,
       pop, popBody, openPop, closePop,

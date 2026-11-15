@@ -65,6 +65,21 @@ Everything before P4 is built and deployed.
    the traffic `/opt` has served since P3-6 went live (2026-10-18) already
    answers, and which models still need loads (a scripted run takes the
    GPU).
+   **Blocked on persistence (found 2026-11-15):** the projected and measured
+   VRAM and the correction live only in the sampler's in-memory window, so
+   every router restart (systemd's included) erases them; on 2026-11-15 the
+   window held only that day's 27B and Heretic loads. First persist them:
+   per replica, at its kill, the projected VRAM, the measured p95 per tier
+   and the correction, as columns on its `unloads` row (or a `footprint`
+   table keyed by the load's row id), so the check reads SQL across
+   restarts. Then let traffic accumulate, and state the tolerance (Andrew).
+   **Built 2026-11-15 and deployed to `/opt` (with the GPU release toggle):** a `footprint`
+   table in the history DB, one row per model at its `unloads` row and per
+   resident model at a stop (trigger `stop`), with the window's per-replica
+   p95/max MiB, the projection, the correction, `load_id`/`unload_id` and
+   both blocks as JSON. A crash writes none (its window carries on into the
+   reload's next row); the window is the sampler's 2 h, so a long residency
+   is measured over its last 2 h.
 2. **P3.5's two open items** (P3.5, Exit criteria): separate offload from
    engine (a VRAM-fitting model on the ROCm engine, or Coder-Next with
    `lm = mmap`, warm and cold), and enough Coder-Next cycles to tell its

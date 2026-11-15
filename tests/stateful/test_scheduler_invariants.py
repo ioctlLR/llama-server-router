@@ -73,7 +73,7 @@ from core.vtime import VirtualLoop, inline_aiosqlite
 from config import ConfigError, RestartRequired
 from replicas import llama_command, preset_ini, strata_command
 from router import LLMRouter
-from scheduler import ModelLeased, Status, UnknownModel, WorkerDied
+from scheduler import GpuReleased, ModelLeased, RouterStopping, Status, UnknownModel, WorkerDied
 
 pytestmark = pytest.mark.stateful
 
@@ -439,6 +439,11 @@ class SchedulerMachine(RuleBasedStateMachine):
         if model not in self.ctx.router.config.models:
             return multiple() # removed by a reload
         self.holders += 1
+        if self.ctx.router.gpu_released:
+            with pytest.raises((GpuReleased, RouterStopping)): # RouterStopping: the release's stop still runs
+                self.ctx.run(self.ctx.router.acquire_lease(model, f"holder-{self.holders}", ttl, queue=queue, load=load))
+            event("lease: refused, GPUs released")
+            return multiple()
         outcome = self.ctx.run(self.ctx.router.acquire_lease(model, f"holder-{self.holders}", ttl,
                                                              queue=queue, load=load))
         self.ctx.settle()
@@ -724,6 +729,34 @@ class ProtectionMachine(SchedulerMachine):
             event("protection: a load held back")
 
 
+class ReleaseMachine(SchedulerMachine):
+    """The same rules with outside GPU use toggled in between (its own machine, so the others keep their loads)"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.releases: list[asyncio.Task] = [] # release_gpus calls, each a stop and a start
+
+    @rule(on=st.booleans())
+    def release_gpus(self, on: bool) -> None:
+        """Outside GPU use: release unloads everything and refuses every load and lease until reclaimed"""
+        if on:
+            self.releases.append(self.ctx.loop.create_task(self.ctx.router.release_gpus()))
+        else:
+            self.ctx.router.reclaim_gpus()
+        self.ctx.settle()
+
+    @invariant()
+    def check_released(self) -> None:
+        """Once a release has finished, while still released: no child runs and no lease is granted"""
+        if not self.ctx.router.gpu_released or not self.releases or not all(t.done() for t in self.releases):
+            return
+        alive = [(c.kind, c.port) for c in self.ctx.world.alive()]
+        assert not alive, f"GPUs released but children alive: {alive}"
+        granted = [l["model"] for l in self.ctx.router.scheduler.inspect()["leases"] if l["state"] == "granted"]
+        assert not granted, f"GPUs released but leases granted on {granted}"
+        event("released: checked")
+
+
 MACHINE_SETTINGS = settings(
     max_examples=40, stateful_step_count=25, deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
@@ -734,6 +767,8 @@ TestTwoPerGpuInvariants = TwoPerGpuMachine.TestCase
 TestTwoPerGpuInvariants.settings = MACHINE_SETTINGS
 TestProtectionInvariants = ProtectionMachine.TestCase
 TestProtectionInvariants.settings = MACHINE_SETTINGS
+TestReleaseInvariants = ReleaseMachine.TestCase
+TestReleaseInvariants.settings = MACHINE_SETTINGS
 
 
 # Explicit sequences the plan names.
