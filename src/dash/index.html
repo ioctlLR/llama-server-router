@@ -63,7 +63,7 @@
       <div class="col-side">
         <div class="card router-card">
           <h2 class="panel-title">Router</h2>
-          <div class="ports mono">{{ routerPorts.length ? 'ports ' + routerPorts.join(', ') : 'nothing loaded' }}</div>
+          <div class="ports mono">{{ gpuReleased ? 'GPU released for outside use' : routerPorts.length ? 'ports ' + routerPorts.join(', ') : 'nothing loaded' }}</div>
           <!-- The last action's outcome; the full text on hover. -->
           <div class="action-result mono" :class="routerResult && routerResult.ok === false ? 'bad' : ''"
             :title="routerResult ? routerResult.full || routerResult.text : ''">{{ routerResult ? routerResult.text : '' }}</div>
@@ -75,6 +75,11 @@
             <button class="action-btn red" @click="unloadAll" :disabled="!!routerLoading || !routerPorts.length">
               <span v-if="routerLoading === 'unload'" class="spinner"></span>
               <span v-else>Unload All</span>
+            </button>
+            <button class="action-btn" :class="gpuReleased ? 'green' : 'red'" @click="toggleRelease" :disabled="!!routerLoading"
+              :title="gpuReleased ? 'Allow models to load again' : 'Unload everything and refuse loads until reclaimed'">
+              <span v-if="routerLoading === 'release'" class="spinner"></span>
+              <span v-else>{{ gpuReleased ? 'Reclaim GPU' : 'Release GPU' }}</span>
             </button>
           </div>
         </div>

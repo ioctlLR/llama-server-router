@@ -106,6 +106,10 @@ class WorkerDied(RuntimeError):
     """A llama.cpp worker died under a request behind its live supervisor; the message is the worker's reason."""
 
 
+class GpuReleased(RuntimeError):
+    """A load or lease refused while the GPUs are released for outside use (POST /router/release, until /router/reclaim)."""
+
+
 class ModelProtected(RuntimeError):
     """A swap's eviction of a protected model, refused at the gate: the load waits or is deferred (P2.9)"""
 
@@ -329,6 +333,7 @@ class Scheduler:
         self.state = SchedulerState(placement)
         self.locks = GpuLocks(placement.num_gpus)
         self.status: Status = Status.INACTIVE
+        self.gpu_released = False # outside GPU use: _load refuses every load; here, not in state, so stop() keeps it
         self._preset_dir: tempfile.TemporaryDirectory[str] | None = None # the replicas' generated presets
         self._spawner = spawner
         self._transport = transport
@@ -899,6 +904,7 @@ class Scheduler:
 
         Raises:
             ValueError: If model_id is not configured
+            GpuReleased: If the GPUs are released for outside use
             ModelLeased: If it would evict a model a live lease pins, and force is not set
             ModelProtected: If it would evict a protected model and override is None
             RuntimeError: If no replica could be started
@@ -907,6 +913,8 @@ class Scheduler:
         # evict) for a model that is not configured, whatever handed add_request the request.
         if model_id not in self.config.models:
             raise UnknownModel(f"[LOAD/UNLOAD ERROR] Model [{model_id}] not present in list {list(self.config.models)}")
+        if self.gpu_released:
+            raise GpuReleased(f"the GPUs are released for outside use; {model_id} loads once they are reclaimed")
         started = self._clock()
         plan: LoadPlan | None = None
         lease: GpuLease | None = None
@@ -1788,6 +1796,8 @@ class Scheduler:
             raise UnknownModel(f"The model `{model_id}` does not exist")
         if self.status is Status.STOPPING:
             raise RouterStopping("Router is stopping")
+        if self.gpu_released:
+            raise GpuReleased("the GPUs are released for outside use: no lease until they are reclaimed")
         if not self._running:
             await self.start()
         self.sweep_leases()

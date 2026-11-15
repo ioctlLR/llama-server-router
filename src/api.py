@@ -12,7 +12,7 @@ from starlette.routing import Match
 import auth
 from config import DEFAULT_UI_TITLE, ConfigError, RestartRequired
 from router import LLMRouter, Envelope, HistoryRow, ReloadResult
-from scheduler import ModelLeased, RouterStopping, UnknownModel
+from scheduler import GpuReleased, ModelLeased, RouterStopping, UnknownModel
 import leases
 from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
 from translate.translate import TranslationService
@@ -104,6 +104,7 @@ ROUTE_AUTH: dict[str, auth.RouteAuth] = {
     "/webui": auth.OPEN, "/dash/assets": auth.OPEN, "/chat/assets": auth.OPEN,
     "/health": auth.OPEN, "/v1/health": auth.OPEN,
     "/router/start": auth.ADMIN, "/router/stop": auth.ADMIN, "/router/restart": auth.ADMIN,
+    "/router/release": auth.ADMIN, "/router/reclaim": auth.ADMIN,
     "/router/reload": auth.ADMIN, "/router/reset_history": auth.ADMIN,
     "/models/load": auth.ADMIN, "/models/unload": auth.ADMIN,
     "/router": auth.CLIENT, "/router/models": auth.CLIENT, "/router/gpu": auth.CLIENT,
@@ -151,6 +152,14 @@ app.add_middleware(auth.ApiKeyAuth, keys=_api_keys, classify=route_auth)
 def _key_name(request: Request) -> str | None:
     """The name of the key the request presented (auth.ApiKeyAuth), None with no keys file."""
     return getattr(request.state, auth.STATE_KEY_NAME, None)
+
+
+def _gpu_released(e: GpuReleased, *, success_field: bool = False) -> JSONResponse:
+    """Every 503 gpu_released: the GPUs are out for outside use until POST /router/reclaim"""
+    body: dict[str, Any] = {"error": {"message": str(e), "type": "server_error", "code": "gpu_released"}}
+    if success_field:
+        body["success"] = False
+    return JSONResponse(status_code=503, content=body)
 
 
 def _model_leased(message: str, conflicts: list[dict], *, success_field: bool = False) -> JSONResponse:
@@ -254,6 +263,7 @@ async def router_status():
         "max_models_per_gpu": r.MAX_MODELS_PER_GPU,
         "eviction_policy": r.EVICTION_POLICY,
         "model_gpus": r.model_gpus,
+        "gpu_released": r.gpu_released,
         "models": snapshot["models"],
         "lease_queue": snapshot["lease_queue"],
     }
@@ -282,6 +292,20 @@ async def router_restart():
     r = get_router()
     await r.restart()
     return {"success": True, "status": r.status.value}
+
+@app.post("/router/release")
+async def router_release():
+    """Outside GPU use: unloads every model and refuses loads and leases (503 gpu_released) until /router/reclaim"""
+    if not await get_router().release_gpus():
+        return JSONResponse(status_code=500, content={"success": False, "gpu_released": True, "error": {
+            "message": "released, but a replica did not exit: check the GPU before using it", "code": "release_incomplete"}})
+    return {"success": True, "gpu_released": True}
+
+@app.post("/router/reclaim")
+async def router_reclaim():
+    """Ends outside GPU use: the next request loads its model again"""
+    get_router().reclaim_gpus()
+    return {"success": True, "gpu_released": False}
 
 def reload_body(result: ReloadResult) -> dict:
     """A reload's outcome as the /router/reload reply (and the SIGHUP log line)"""
@@ -392,6 +416,8 @@ async def router_load(body: ModelActionRequest, request: Request):
         result = await r.load_model(model_id, force=bool(body.get("force", False)), key=_key_name(request))
     except ModelLeased as e:
         return _model_leased(str(e), e.conflicts, success_field=True)
+    except GpuReleased as e:
+        return _gpu_released(e, success_field=True)
     except Exception as e:
         return JSONResponse(
             status_code=502,
@@ -453,6 +479,8 @@ async def lease_acquire(request: Request):
         return _model_not_found(model)
     except RouterStopping as e:
         return JSONResponse(status_code=503, content={"error": {"message": str(e), "code": "router_stopping"}})
+    except GpuReleased as e:
+        return _gpu_released(e)
     if outcome.lease is None:
         holders = ", ".join(sorted({f"{c['holder']} ({c['model']})" for c in outcome.conflicts}))
         return _model_leased(f"A lease on {model} conflicts with {holders}", outcome.conflicts)
@@ -888,6 +916,8 @@ async def router_translate(request: Request):
         return Response(status_code=499)
     except ModelLeased as e:
         return _model_leased(str(e), e.conflicts)
+    except GpuReleased as e:
+        return _gpu_released(e)
 
     if is_streaming:
         queue = cast("asyncio.Queue[bytes | Exception | None]", result)
@@ -1075,6 +1105,8 @@ async def proxy(full_path: str, request: Request):
     except ModelLeased as e:
         # Its load would evict a leased model, decided when the scheduler would have planned it.
         return _model_leased(str(e), e.conflicts)
+    except GpuReleased as e:
+        return _gpu_released(e)
     except Exception as e:
         return JSONResponse(
             status_code=502,

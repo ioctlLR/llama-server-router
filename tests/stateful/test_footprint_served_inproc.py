@@ -375,3 +375,31 @@ def test_metrics_measured_host_and_mapped_are_per_replica_like_the_projection(h:
         assert found[0] == pytest.approx(per_replica), (
             f"tier {tier}: the gauge reads {found[0]:.4f} MiB, one replica holds {per_replica:.4f} MiB "
             f"(the sum is {window[key]['last'] / MiB:.4f})")
+
+
+def test_an_unload_and_a_stop_persist_the_footprint(h: Inproc) -> None:
+    """A model's window and estimate outlive the process: a row per unload (linked to it and its load) and per stop"""
+    import sqlite3
+    from core.fakeproc import FakeWorld as ProcWorld
+    from footprint.sampler import FootprintSampler
+
+    pw = ProcWorld(h.work_dir / "proc", h.work_dir / "sys")
+    pw.spawn("A", 9001, 500, vram=40 * MiB)
+    pw.spawn("B", 9002, 600, vram=50 * MiB)
+    s = FootprintSampler(proc_root=pw.proc_root, sysfs_root=pw.sysfs_root, on_sample=h.router.footprint_sample)
+    h.router.footprint_sampler = s
+    s.sample(pw.snapshot())
+    h.send("A"); h.send("B")
+    h.run(h.router.unload_model("A"))
+    h.run(h.router.stop()) # B is resident: a stop row; A, already unloaded, gets none
+    db = sqlite3.connect(h.router._history_db_path)
+    db.row_factory = sqlite3.Row
+    rows = {r["model"]: r for r in db.execute("SELECT * FROM footprint")}
+    assert set(rows) == {"A", "B"}
+    a, b = rows["A"], rows["B"]
+    assert a["trigger"] == "unload" and a["unload_id"] == db.execute("SELECT id FROM unloads WHERE model = 'A'").fetchone()[0]
+    assert a["load_id"] == db.execute("SELECT max(id) FROM loads WHERE model = 'A'").fetchone()[0]
+    assert a["vram_p95_mib"] == pytest.approx(40.0) and a["samples"] == 1
+    assert a["projected_vram_mib"] == pytest.approx(estimate("A", h.router.config).total("vram"))
+    assert json.loads(a["projected"])["model"] == "A" and json.loads(a["measured"])["samples"] == 1
+    assert b["trigger"] == "stop" and b["unload_id"] is None and b["vram_p95_mib"] == pytest.approx(50.0)

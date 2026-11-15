@@ -141,6 +141,11 @@ class LLMRouter:
                                    on_swap=self._footprint_forget)
         self.started_at: float = time.time() # one timestamp behind /v1/models "created" and /api/tags "modified_at"
         self._history_db_path = HISTORY_DB_PATH
+        # Outside GPU use survives a restart: a router restarted mid-benchmark must not load onto the GPU.
+        self.scheduler.gpu_released = os.path.exists(self._released_marker)
+        if self.gpu_released:
+            print(f"[ROUTER] GPUs released for outside use ({self._released_marker}): every load refused until "
+                  "POST /router/reclaim", flush=True)
         self._history_db_ready = False
         self._rates: dict[str, dict[str, Any]] | None = None # recent_rates(), until history changes
         self._meta = MetaCache()
@@ -241,14 +246,51 @@ class LLMRouter:
         print("[START SUCCESS] Router started, replicas spawn on demand", flush=True)
 
     async def stop(self):
-        """Hard-resets the router: kills every instance and clears the state."""
+        """Hard-resets the router: kills every instance and clears the state; the residents' footprint is recorded."""
+        # Read before the stop: the models whose replicas it ends (a model mid-eviction gets its unloads row's).
+        ending, config, report = self.scheduler.state.ready_models(), self.config, self._footprint_window()
         await self.scheduler.stop()
+        await self._record_footprint(ending, "stop", config, report)
         print("[STOP SUCCESS] Router stopped successfully", flush=True)
 
     async def restart(self):
         """Restarts the router by stopping and starting again."""
         await self.stop()
         await self.start()
+
+    @property
+    def _released_marker(self) -> str:
+        """Outside GPU use's marker, beside the history DB (read through the path, which tests repoint)"""
+        return os.path.join(os.path.dirname(self._history_db_path), "gpu-released")
+
+    @property
+    def gpu_released(self) -> bool:
+        return self.scheduler.gpu_released
+
+    async def release_gpus(self) -> bool:
+        """
+        Outside GPU use (POST /router/release): unloads everything and refuses every load until reclaim_gpus
+
+        Kept in a marker file beside the history DB, so a restart keeps it.
+        Unloading is restart()'s: every replica killed, every lease revoked,
+        queued requests failed. False if a replica would not exit (the GPU may
+        not be free).
+        """
+        os.makedirs(os.path.dirname(self._released_marker), exist_ok=True)
+        open(self._released_marker, "w").close() # before the flag: a failed write must leave loads allowed
+        self.scheduler.gpu_released = True # before the stop: no load may start while it runs
+        await self.stop()
+        ok = self.status is not Status.ERROR
+        await self.start()
+        print(f"[ROUTER] GPUs released for outside use{'' if ok else ', but a replica did not exit'}", flush=True)
+        return ok
+
+    def reclaim_gpus(self) -> None:
+        """Ends outside GPU use (POST /router/reclaim): the next request loads its model again."""
+        if os.path.exists(self._released_marker):
+            os.remove(self._released_marker) # before the flag: a failed remove must leave the release in force
+        self.scheduler.gpu_released = False
+        print("[ROUTER] GPUs reclaimed, loads allowed again", flush=True)
 
     async def reload(self) -> ReloadResult:
         """
@@ -449,6 +491,28 @@ class LLMRouter:
             """)
             await db.execute("CREATE INDEX IF NOT EXISTS idx_unloads_model ON unloads(model)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_unloads_time ON unloads(ts)")
+            # P3's exit check: one row per model whose replicas went (its unloads row's, or a stop's), the
+            # sampler's window and the estimate as they were then, so they outlive the process. MiB, per replica.
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS footprint (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    model TEXT NOT NULL,
+                    "trigger" TEXT NOT NULL,
+                    unload_id INTEGER,
+                    load_id INTEGER,
+                    samples INTEGER NOT NULL,
+                    projected_vram_mib REAL,
+                    vram_p95_mib REAL,
+                    vram_max_mib REAL,
+                    host_p95_mib REAL,
+                    mapped_p95_mib REAL,
+                    correction REAL,
+                    projected TEXT,
+                    measured TEXT NOT NULL
+                )
+            """)
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_footprint_model ON footprint(model)")
             await db.commit()
         self._history_db_ready = True
 
@@ -557,22 +621,66 @@ class LLMRouter:
         killed, with the trigger (swap / unload / reload), the model a swap
         evicted it for, the outcome, the lease wait and the kill time.
 
+        Then the model's footprint row (_record_footprint), linked to it.
+
         Args:
             event (dict): The unload event the scheduler built (_kill_model)
         """
+        config, report = self.config, self._footprint_window() # before any await: a reload's config swap follows
+        unload_id = None
         try:
             await self._ensure_history_db()
             async with aiosqlite.connect(self._history_db_path) as db:
-                await db.execute(
+                cursor = await db.execute(
                     'INSERT INTO unloads (ts, model, engine, gpus, "trigger", evicted_for, outcome, replicas, wait_s, kill_s, '
                     "key_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (event["ts"], event["model"], event["engine"], json.dumps(event["gpus"]), event["trigger"],
                      event.get("evicted_for"), event["outcome"], event["replicas"], event.get("wait_s"), event["kill_s"],
                      event.get("key_name")),
                 )
+                unload_id = cursor.lastrowid
                 await db.commit()
         except Exception as e:
             print(f"[ROUTER] failed to record unload event: {e}", flush=True)
+        await self._record_footprint([event["model"]], event["trigger"], config, report, unload_id)
+
+    async def _record_footprint(self, models: Iterable[str], trigger: str, config: LoadedConfig,
+                                report: dict[str, Any] | None, unload_id: int | None = None) -> None:
+        """
+        Inserts one footprint row per model whose replicas just went, swallowing any storage error
+
+        The sampler's window (per-replica MiB) and the estimate, as config and
+        report had them when the caller read both, before its first await; a
+        model with no point in the window writes nothing. load_id is the
+        model's latest ok loads row, the residency the window measured.
+        """
+        models = [m for m in models if report is not None and m in report["models"]]
+        if not models:
+            return
+        try:
+            rows = await asyncio.to_thread(self._footprint_rows, config, report, self._engine_reported, models)
+            await self._ensure_history_db()
+            async with aiosqlite.connect(self._history_db_path) as db:
+                for mid in models:
+                    row = rows[mid]
+                    measured, projected, corr = row["measured"], row["projected"], row["correction"]
+                    cursor = await db.execute("SELECT max(id) FROM loads WHERE model = ? AND outcome = 'ok'", (mid,))
+                    load_id = (await cursor.fetchone())[0]
+                    await db.execute(
+                        'INSERT INTO footprint (ts, model, "trigger", unload_id, load_id, samples, projected_vram_mib, '
+                        "vram_p95_mib, vram_max_mib, host_p95_mib, mapped_p95_mib, correction, projected, measured) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (time.time(), mid, trigger, unload_id, load_id, measured["samples"],
+                         projected.total("vram") if projected is not None else None,
+                         measured["vram_per_replica"]["p95"], measured["vram_per_replica"]["max"],
+                         measured["host_per_replica"]["p95"], measured["mapped_per_replica"]["p95"],
+                         corr["vram"] if corr is not None else None,
+                         json.dumps(projected.to_dict()) if projected is not None else None,
+                         json.dumps(measured)),
+                    )
+                await db.commit()
+        except Exception as e:
+            print(f"[ROUTER] failed to record footprint: {e}", flush=True)
 
     async def get_loads(
         self,
@@ -882,7 +990,8 @@ class LLMRouter:
 
     def _footprint_rows(self, config: LoadedConfig,
                         report: dict[str, Any] | None,
-                        engine_reported: dict[str, list[dict]]) -> dict[str, dict[str, Any]]:
+                        engine_reported: dict[str, list[dict]],
+                        only: Iterable[str] | None = None) -> dict[str, dict[str, Any]]:
         """Every model of *config* as a footprint row without engine_reported
         (the estimate, the sampler *report*'s window, the correction), as plain
         data. Sync: the estimates read GGUF headers, so the callers run it
@@ -893,9 +1002,10 @@ class LLMRouter:
         *engine_reported* is the stored per-model engine numbers (fix 2): a
         Strata model's estimate is joined with them before it is served, so
         the projection the callers take from the rows already carries the
-        engine-sized expert cache."""
+        engine-sized expert cache. *only* names the models to row instead
+        (one config lacks, as a rollback's, gets projected None and the error)."""
         rows: dict[str, dict[str, Any]] = {}
-        for mid in config.models:
+        for mid in (config.models if only is None else only):
             projected, projected_error = None, None
             try:
                 projected = self._join_reported(estimate(mid, config, read=self._gguf.read),
@@ -994,6 +1104,7 @@ class LLMRouter:
         return {
             "status": self.overall_status().value,
             "lifecycle": self.status.value,
+            "gpu_released": self.gpu_released,
             "gpu_status": {str(g): s for g, s in self.gpu_statuses().items()},
             "num_gpus": self.num_gpus,
             "queue": {"depth": sum(queued.values())},
