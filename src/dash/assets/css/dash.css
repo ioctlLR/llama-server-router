@@ -89,6 +89,21 @@ body {
 .action-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .action-btn.green { --accent: var(--green); }
 .action-btn.red { --accent: var(--red); }
+/* Outside GPU use, in the Router card's head: no taller than the title line, so the card's height holds. */
+.release-switch { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.72rem; opacity: 0.6; cursor: pointer; }
+.release-switch.on { color: var(--red); opacity: 1; }
+.release-switch input {
+  appearance: none; position: relative; margin: 0; width: 1.8rem; height: 1rem; border-radius: 1rem;
+  background: var(--surface2); cursor: pointer; transition: background-color 0.15s;
+}
+.release-switch input::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: calc(1rem - 4px); height: calc(1rem - 4px);
+  border-radius: 50%; background: var(--text); transition: transform 0.15s;
+}
+.release-switch input:checked { background: var(--red); }
+.release-switch input:checked::after { transform: translateX(0.8rem); }
+.release-switch input:disabled { opacity: 0.5; cursor: wait; }
+.release-switch input:focus-visible { outline: 2px solid var(--tertiary); outline-offset: 2px; }
 
 .spinner {
   width: 12px; height: 12px; flex-shrink: 0; display: inline-block;
