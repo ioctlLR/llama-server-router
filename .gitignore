@@ -25,3 +25,9 @@ __pycache__/
 /bench/items/fiction/
 /bench/build/fiction/build.py
 /bench/build/fiction/texts/
+
+# run logs and one-off drivers, kept local
+/bench/agentic/queues/*.q.log
+/bench/rerun-q4.sh
+/bench/run-q4-effort.sh
+/docs/alt27B.md
