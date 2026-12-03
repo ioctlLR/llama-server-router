@@ -40,7 +40,9 @@ SCOPE = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=6G", "-p", "
 def pytest(tree: Path, junit: Path, targets: list[str]) -> dict:
     with open(f"{junit}.log", "w") as log:
         p = subprocess.run([*SCOPE, "timeout", "300", ".venv/bin/python", "-m", "pytest", "-q",
-                            "-p", "no:cacheprovider", "-m", "not gpu", f"--junitxml={junit}", *targets],
+                            "-p", "no:cacheprovider", "-m", "not gpu",
+                            # a random seed made P3-3's mutation fuzz test OOM about 1 run in 4 (STATUS.md, 11-25)
+                            "--hypothesis-seed=0", f"--junitxml={junit}", *targets],
                            cwd=tree, stdout=log, stderr=subprocess.STDOUT)
     try:
         root = ET.parse(junit).getroot()

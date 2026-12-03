@@ -10,3 +10,4 @@ Gemma-4-31B	65536	24576	high
 Devstral-Small-2	100000	32768	none
 Qwen3.8-Flash-Next-Q4	131072	32768	medium,low,xhigh
 Qwen3.8-27B-IQ4	131072	32768	medium,low,xhigh
+Qwen3.8-Flash-Next-Q4-oldtpl	131072	32768	medium,low,xhigh

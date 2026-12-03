@@ -1682,6 +1682,23 @@ in the committed `expert_residual_mib`, which subtracted the reserve twice).
 Flash-Next's two research jobs (llama.cpp and Strata sources) returned nothing
 and the facts above were read by Claude.
 
+**Open (2026-11-15 18:50 -06:00): the estimator does not know `moe-cache-mib`.**
+llama.cpp 1719dbb0e (installed to `/opt/llama` 2026-11-15) adds
+`--moe-cache-mib N`: a device-side cache of the hot host experts, N MiB on
+the GPU (split like the layers across several GPUs), plus
+`--moe-cache-cpu-share F` (no memory effect). The `/opt` Kolibri-1 preset now
+uses `n-cpu-moe = 24` with `moe-cache-mib = 3072`. `estimate.py` sizes the
+experts from `n-cpu-moe`/`cpu-moe` only, and the key passes through `[args]`
+untyped, so for Kolibri it puts 4 more blocks of experts on the host (correct)
+and nothing for the cache: VRAM is **undercounted by ~3072 MiB**. Measured on
+`/opt`: 31154 MiB used at load, 31376 after a 98K prompt (c 131072, np 1). This
+does no harm while `MAX_MODELS_PER_GPU = 1`, but it would let a co-resident
+placement overcommit. Fix: type `moe-cache-mib` in `config.PRESET_KEYS` and add a
+`moe_cache` VRAM term (N MiB, split by `tensor-split` across the model's GPUs).
+That changes the fixed 14 `(name, tier)` pairs P3-6/P3-7 key on, so also update
+the term list and its tests. Source: `docs/moe-cache.md` in llama.cpp; bench in
+llama.cpp's `regress-2026-11-15/OPTIONS.md`.
+
 ## P3.5 — Reload cost, measured
 
 Eviction optimizes reload cost, and it cannot be calibrated before it is
@@ -2032,8 +2049,9 @@ Added 2026-10-18. Not scoped, not sequenced.
 
 Added 2026-11-05 17:42 -06:00 (Andrew: out-of-band with the planned work).
 
-**Status (2026-11-05 21:34 -06:00): built on `amd-monitoring-param-tags`, fake tier
-only; not deployed, not seen on a real worker crash.** A failed forward asks the
+**Status (2026-11-06 20:24 -06:00): built on `amd-monitoring-param-tags`
+(e83ea6f) and deployed (`/opt` at f796031); not yet seen on a real worker
+crash.** A failed forward asks the
 supervisor's `/models`; a model no longer `loaded` marks the replica dead, the
 request fails with the worker's line (502, or a final SSE `error` event), and the
 next request reloads it as `reload_after_crash`. Decided: no watchdog (an idle
@@ -2070,6 +2088,59 @@ here that was the healthy supervisor.
   an `unloads` row with trigger `crash`, or a crash counter in `/metrics`.
 - **Don't let a crash loop thrash.** Decide what happens if a model crashes
   again soon after its reload (back off, or refuse with the last error).
+
+## Unplanned — Usage report by API key
+
+Added 2026-11-06 08:42 -06:00, revised 09:01 (Andrew). Not scoped, not
+sequenced.
+
+**Need**
+
+A simple report tab in the web UI: per API key (and per model under it), over
+a chosen date range, requests and tokens, plus three dollar figures. Nobody is
+billed: the figures are for comparing against cloud providers, not real money.
+
+| Figure | Rule |
+|---|---|
+| Billed value | `prompt_n`·input + `cache_n`·cached_input + `predicted_n`·output, $/MTok from the model's `[openai.pricing]` (all three columns are already in history) |
+| Direct cost | inference Wh / 0.91 (PSU efficiency) × $0.095/kWh |
+| Recovered value | $0.177 per inference hour − direct cost: roughly how much of the AI-specific upgrades the use has paid off |
+
+- Inference watts are the draw above idle, which differs per model config:
+  the GPU's, plus the CPU's (RAPL package energy) for models that run experts
+  on the host. About 300 W on average (before the PSU adjustment) is the
+  fallback.
+- GPU hours are a close proxy for inference hours.
+- A checkbox, off by default, adds `cache_n` to the token counts. Cached
+  tokens cost nothing in practice.
+
+**To settle when scoped**
+
+- Watts per model: a configured figure per model (router-side, so a key in
+  `config.py`, not `[openai]`), or measured. `GPUMonitor` samples each GPU's
+  power (NVML, or hwmon for AMD on this branch), but only into a 2-hour window
+  in memory, so a measured figure needs energy stored per request or per busy
+  interval.
+- Inference hours: the time a GPU was busy, not the sum of request times.
+  Parallel slots overlap, so a key's share of an overlapping interval needs a
+  rule (by tokens, or split evenly). Rows have `prompt_ms` + `predicted_ms`
+  (engine time, NULL on a `usage`-only reply) and `response_time -
+  request_time` (wall time, queue wait included).
+- RAPL is readable by the operator's user since 2026-11-06 (fixed
+  `/etc/udev/rules.d/99-rapl.rules`: `energy_uj` is `root:powercap` mode
+  0440, the operator's user is in `powercap`; read back 20:24, and btop shows CPU
+  watts). Kernels made it root-only after the 2020 Platypus side channel, so
+  this re-opens that channel to the `powercap` group. The counter is
+  package-wide and wraps at `max_energy_range_uj`, so a reader still needs
+  the idle delta and wrap handling.
+- Where the tab lives: a tab in `/dash`, or a `/report` page on the shared
+  navbar. Either way it needs a new `api.ROUTE_AUTH` entry.
+- The data today: `GET /router/history` (`router.get_history`) filters by
+  model and time but not by key. Grouping should happen in SQL, not in the
+  browser over 500-row pages.
+- Gaps that undercount a key. A stream the client drops mid-way writes no row
+  (`Scheduler._record` needs the final chunk's counts), and a refused or
+  failed request writes none either. `reset_history` erases everything.
 
 ## Test strategy
 

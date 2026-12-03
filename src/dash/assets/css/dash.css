@@ -90,7 +90,7 @@ body {
 .action-btn.green { --accent: var(--green); }
 .action-btn.red { --accent: var(--red); }
 /* Outside GPU use, in the Router card's head: no taller than the title line, so the card's height holds. */
-.release-switch { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.72rem; opacity: 0.6; cursor: pointer; }
+.release-switch { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.54rem; opacity: 0.6; cursor: pointer; }
 .release-switch.on { color: var(--red); opacity: 1; }
 .release-switch input {
   appearance: none; position: relative; margin: 0; width: 1.8rem; height: 1rem; border-radius: 1rem;

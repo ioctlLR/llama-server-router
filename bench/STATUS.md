@@ -1,15 +1,40 @@
 # Model role bench: running status
 
-**What changed:** 2026-11-06 16:31 -06:00. Finished; GPU handed back, key removed. See `results/REPORT.md`.
-**Human section checked:** 2026-11-06 16:31 -06:00
+**What changed:** 2026-11-25 15:56 -06:00. Medium-vs-xhigh run done (all 5 blocks), judged, reported; P3-3 scoring seed pinned and rows rescored.
+**Human section checked:** 2026-11-25 15:56 -06:00
 
 ## Read this first
 
-- **Goal:** find out which local model can fill each software-engineering and fiction role (see "Roles"), and write ESA profiles and a fleetd model table into `bench/results/`.
-- **GPU held until:** 2026-11-06 18:00 -06:00 (Andrew's grant). Nothing else should use the router until then.
-- **State:** finished 2026-11-06 16:28. The report is `results/REPORT.md`.
-- **Temporary key:** `modelbench` was removed (it now gets a 401).
-- **Needs Andrew:** the decisions listed under "Needs Andrew" in `results/REPORT.md`.
+- **Next:** nothing is running. Andrew's read of the medium-vs-xhigh result.
+- **Last result (2026-11-25):** xhigh costs about 2.8x the wall time for +0.014 on the mean (noise). It is better only at reviewing (0.63 → 0.94) and worse wherever length is fixed. The recommendation is medium, with xhigh for reviewers. The old template at xhigh is about equal to the new one. `results/REPORT.md`, "Flash-Next-Q4: medium vs xhigh".
+- **Earlier (2026-11-23):** the fixed chat template is a small gain: mean 0.712 → 0.730 at medium, 0.772 at xhigh; too few runs to call it. `results/REPORT.md`, "Flash-Next-Q4 after the chat template fix".
+- **Key:** client key `q4rerun` is a standing bench key (Andrew, 2026-11-24), in `~/.config/llama-router/bench-key` (0600). Don't remove it.
+- **Needs Andrew:** whether to remove the `Qwen3.8-Flash-Next-Q4-oldtpl` model (block 5 setup in `/opt` and `/srv`), and to commit tonight's changes (nothing is committed).
+- The 11-06 role bench is finished; its open decisions are under "Needs Andrew" in `results/REPORT.md`.
+
+## Tonight: Flash-Next-Q4 medium vs xhigh
+
+The question: on the fixed template, is xhigh worth its cost over medium? The community warns xhigh overthinks and loops; on this template it seems not to. Effort is per request, so blocks 1–4 need no model swap.
+
+| # | Block | Runs | Time |
+|---|---|---|---|
+| 1 | Single-shot, medium | 3rd run of all 25 items | ~45 min |
+| 2 | Agentic, medium | 2nd run of P3-3 implement and fix (test-write already has 2) | ~45 min |
+| 3 | Single-shot, xhigh | runs 2 and 3 of all items | ~2.8 h |
+| 4 | Agentic, xhigh | P3-3 implement, fix, test-write × 3 | ~3 h (Andrew's guess: ~20–30% over medium) |
+| 5 | Optional: the 11-06 template at xhigh | 1 single-shot run + the 3 cards once | ~2.3 h, cut first |
+
+About 7.3 h, 9.5 h with block 5. Rules agreed with Andrew (2026-11-24):
+- **Length caps unchanged** (items 16k–30k, agentic 32k per turn), so the old data stays comparable. An answer that hits its cap is moved aside, not scored, and the count per effort is reported: the cap is a bench artifact, since in real use thinking stops at 16Ki (`reasoning_budget_tokens`) and output is 32Ki. The models never see the cap, so under-cap answers are fair.
+- **Word limits are part of the task** and their failures stay scored.
+- **Agentic sessions get 60 min** (was 40), medium included.
+- **Report per effort:** score by role, reasoning tokens and wall time per answer (the overthinking question), capped count; agentic score, turns, wall time.
+
+**Kick-off (Andrew, then the session):**
+1. Optional block 5 setup, Andrew's (writes `/opt`, `/srv`): see Agent detail, "Block 5 setup". Skip it and the script logs `Q4EFFORT 5 skipped`.
+2. Close the browser (RAM; Flash-Next-Q4 holds ~40 GB).
+3. `systemd-run --user --unit=q4effort --working-directory="$PWD" bench/run-q4-effort.sh` from the repo. Progress in `bench/results/run-all.log` (`Q4EFFORT` lines); `touch bench/STOP` stops between blocks.
+4. Afterwards: Opus judging (~100 prompts), then a REPORT section "Flash-Next-Q4: medium vs xhigh".
 
 ## Models in scope
 
@@ -87,6 +112,7 @@ I messaged Fleetd-Implementer at 00:56 that the router is free for its systemd r
 | 11:26 | Andrew: test 27B at IQ4_XS (on disk), 3 × 131072. New model file `/opt/.../models/Qwen3.8-27B-IQ4.toml` (a copy of the 27B file with the IQ4_XS GGUF, `c` 393216, `np` 3; estimate 30.7 GiB), reloaded. `after-rep3.sh` runs, after `AGENTIC REP3 END`: speed, footprint, single-shot ×2 at concurrency 3, then `iq4.q` (P3-3 implement, test-write, fix), ending with `IQ4 END`, about 2 h. Andrew leans toward 27B over Flash-Next-Q4 in the recommendations: Flash-Next takes 39.5 GB of the box's RAM |
 | 15:03 | IQ4 at 3 × 128Ki measures 30.3 GiB VRAM (1.5 GiB free). Decode 52.6 tok/s alone (+20% over Q5's 43.9) and 70 total at 2 users. The suite ran slowly (19 of 50 answers in 1 h), so I cut it: rep 1 is dropped, the rest of rep 0 runs with a 75-min timeout, then only `d-27biq4-impl-P3-3` (30 min). A `pkill -f` matched its own shell, so the old runner was killed by PID |
 | 16:28 | **Done.** All GPU work ended at 16:27. IQ4 on P3-3: implement passed (53/66 on the reference tests, the best of any model), test-write 30 tests with a 100% kill rate, fix in 3 min. Close-out: models unloaded, no leases; `modelbench` removed from the keys file, then a reload with that key, which now gets a 401; scratchpad key file deleted; watchers stopped. Deliverables in `results/`: `REPORT.md`, `esa-profiles.json`, `fleetd-models.md`, `data-appendix.md`, `judge-agreement.md`, `card-lessons.md`, `prompts/` |
+| 17:20 | After the bench: `Qwen3.8-27B` serves IQ4_XS (3 × 128Ki), Gemma `cache-ram` 8192, forward timeouts are tunables (d9e66dd). Bench committed (f796031). `/opt` fast-forwarded to f796031 with the router stopped; config validated. Andrew reboots to test the systemd units |
 | 14:50 | Three builders started: fiction items (`bench/items/fiction/`), software single-shot items (`bench/items/swe/`), agentic harness revival (`bench/agentic/`) |
 
 ## Plan
@@ -137,7 +163,30 @@ Decisions so far:
 - Scoring: `bench/score.py` (`auto`, `judge-prompts`, `judge-ingest`, `report`). Its judge prompts go to `bench/results/judge-queue/`, and Opus subagents fill them.
 - Heartbeat: `<scratchpad>/idlewatch.sh`, run in the background, exits after 2,900 s, or as soon as the router has had nothing in flight or queued for 12 min, which wakes the session. Re-arm it after each wake.
 
-- Key file: `/tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/key.out` (0600). Send it with `curl -H @- ... <<< "Authorization: Bearer $(cat FILE)"`, never on the command line. A successor session cannot read another session's scratchpad if it was cleaned; if it is gone, ask Andrew to remove the key.
+- Key file: `~/.config/llama-router/bench-key` (0600, client key `q4rerun`; the 11-06 `modelbench` key is gone). Send it with `curl -H @- ... <<< "Authorization: Bearer $(tr -d '\n' < FILE)"`, never on the command line. The agentic sessions use pi's own key (`~/.pi/agent/router-key`).
+
+### Tonight's run (2026-11-24), detail
+
+- Script `bench/run-q4-effort.sh` (syntax-checked, not run), reads the key file itself (`BENCH_KEY_FILE` overrides). Queues: `agentic/queues/flash-q4-effort-m.q` (`m2-*`, effort `-` like the 11-23 `t-` runs, which is medium), `flash-q4-effort-x.q` (`x-`/`x2-`/`x3-*`, interleaved by card so a late cut keeps every card covered), `flash-q4-oldtpl-x.q` (`o-*`). `models.tsv` has a `Qwen3.8-Flash-Next-Q4-oldtpl` row for block 5.
+- Run it detached (`systemd-run --user`): on 11-06 and 11-23 Claude Code's low-memory reaper killed the session's background shells, and on 11-23 it killed the 50-min status watcher too (the run itself survived). Don't restart a reaped watcher without Andrew's say-so; status updates were every 50 min on request.
+- `run_items.py --reps 3` fills missing (id, rep) pairs. At xhigh that includes rep 0 of fic-bible-writer-01, whose capped answer is in `stale/Qwen3.8-Flash-Next-Q4@xhigh.length-v1.jsonl`: it reruns, and the capped count must read the stale files too.
+- 11-23 Q4 rerun facts: GPU 17:33–22:02 (unit `q4rerun`); seven cgroup OOM kills of a ~10 GB python 19:21–20:14 inside agent sessions, no row lost; `rerun-q4.sh`'s archive step missed the judge queue (old `.out.md`, `index.jsonl` lines, blinded copies under `judge-work/`), which blocks re-judging the same (model, id, rep); now in `stale/judge-opus.flashq4.pre-template-1119/`. Tonight adds new reps, so no archive is needed. Pre-run backup: `~/archive/q4-rerun-2026-11-23/`.
+- 11-24/25 Q4 effort run facts:
+  - Ran 20:41–06:23 (unit `q4effort`), all 5 blocks.
+  - P3-3 scoring loses results at random. `test_no_mutation_of_a_file_escapes_as_anything_but_value_error` flips bytes. A flip of `block_count` makes the reader (`src/footprint/gguf_meta.py:380`, every version) build a list billions long. About 1 seed in 700 does it, so about 20–25% of runs of `test_gguf_meta.py` hit the 6G cap, from 11-06 on. The same blowup is likely behind the 10 GB kills inside agent sessions (not checked), and one of those crashed `x-flashq4-impl-P3-3` (pi killed).
+  - 2026-11-25 rescore (retries of `score.py`): 8 rows replaced and marked `rescored`. Backup in `results/agentic.jsonl.pre-rescore-1125`.
+  - Then `score.py` and `sandbox.sh` were changed to pin `--hypothesis-seed=0`, and all 45 implement and fix rows were rescored. 4 more rows changed. Running four suites in parallel made `test_models_report_paths` fail, a parallel-run artifact: those rows were kept.
+  - Still unscored, failing on every retry: `a-gptoss-impl-P3-3` and `a-35b-impl-P3-3` (6/6 kills, likely their own code), and `a-coder-fix-P3-3`'s suite (now a 300 s timeout).
+- Templates: `-xhighline` backup (Nov 3) in the pack's `tokenizer-free-after-tool/` is the 11-06 template (Andrew, 2026-11-24). It already had the generic fix; the 11-19 change is the xhigh fix, which also touches low/medium (benign). Strata unchanged since 11-06; items, harness and scorer unchanged since f796031.
+- xhigh vs medium on 11-23's single-shot data: wall 2.1x per item (median, 0.98–5.2), output tokens 1.9x. One xhigh answer per item.
+- Judging: `score.py auto`, `judge-prompts --judge opus`, `judge_blind.py out opus`, split the new blinded prompts into batches of 13 for Opus subagents (each writes `<hash>.out.md`, reads nothing else), `judge_blind.py in opus`, `judge-ingest`. Final per (id, effort, rep): the judge row, else the auto row with `needs_judge` false.
+
+### Block 5 setup (Andrew; the classifier refuses writes to /opt and /srv)
+
+1. `cp -a /srv/ai/strata-data/packs/swift-iq4_xs/tokenizer-free-after-tool /srv/ai/strata-data/packs/swift-iq4_xs/tokenizer-old-template`, then in the copy `cp chat_template.jinja.bak-20261119-xhighline chat_template.jinja`.
+2. Copy `/opt/strata/strata-swift-iq4_xs.json` to `strata-swift-iq4_xs-oldtpl.json` with `model_name` = `Qwen3.8-Flash-Next-Q4-oldtpl` and `tokenizer` = the copy (the loader requires `model_name` to equal the id).
+3. Copy `/opt/llama-server-router/configs/models/Qwen3.8-Flash-Next-Q4.toml` to `Qwen3.8-Flash-Next-Q4-oldtpl.toml` with `config` = the new JSON; `systemctl --user reload llama-server-router`.
+4. Check `/v1/models` lists it. A swap between the two ids takes ~25 s (Andrew).
 - Router: `127.0.0.1:11434`. Per-request windows from `/v1/models`: 27B 100000, 35B-A3B 50000, Flash-Next 262144, Coder-Next 200000, gpt-oss 131072, Gemma 131072, Devstral 100000, Heretic 393216.
 - Thinking levels from `/v1/models`: 27B low/medium/xhigh; 35B high only; Flash-Next low/medium/xhigh; gpt-oss low/medium/high; Gemma high; Devstral and Coder-Next none.
 - Plan of record: `docs/model-bench-plan.md`, with Andrew's 2026-11-05 changes: the roles above, no Ornith, use `../Strata` KLD data instead of re-running it if it covers the quants, cards must be clean and fully specified.

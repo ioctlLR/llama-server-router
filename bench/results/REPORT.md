@@ -98,6 +98,83 @@ Andrew asked whether a coverage-demanding prompt gets Gemma to write a fuller su
 
 The variant doubles Gemma's suite on the easier card but does not lift it past 27B or Flash-Next. It costs nothing on the strong models, so it is a reasonable default for the test-writer prompt.
 
+## Flash-Next-Q4 after the chat template fix (rerun 2026-11-23)
+
+Andrew fixed two mismatches between the pack's chat template and the model's training on 2026-11-19 (`tokenizer-free-after-tool/chat_template.jinja`, sha256 `937f067c…`). Nothing else changed: Strata, the items, the agentic harness and the scorer are as on 11-06. Same suite, Opus judges, blind. The old rows are in `stale/*pre-template-1119*`.
+
+Mean scores by role, 0 to 1, answers per cell in brackets. With 1–6 answers per cell, a gap under about 0.1 is noise.
+
+| Role | Old template, medium | New, medium | New, xhigh |
+|---|---|---|---|
+| bible writer | 0.44 (4) | 0.45 (4) | 0.75 (1; the other hit the length limit, not scored) |
+| chapter reviewer | 0.54 (4) | **0.66** (4) | **0.77** (2) |
+| reviewer | 0.76 (6) | 0.58 (6) | **0.94** (3) |
+| review writer | 0.70 (2) | 0.78 (2) | 0.85 (1) |
+| chapter notes | 0.26 (2) | **0.38** (2) | 0.38 (1) |
+| bible updater | 0.55 (4) | **0.67** (4) | 0.59 (2) |
+| continuity, copyeditor, QA, triage | 0.91–1.00 | 0.92–1.00 | 0.95–1.00 |
+| heretic sanity | 0.69 | 0.75 | 0.75 |
+| reviser | **0.84** (2) | 0.75 (2) | 0.78 (1) |
+| bible summarizer | 0.61 (4) | 0.60 (4) | 0.45 (2; one over the word limit, 0) |
+| drafter | 0.57 (4) | 0.62 (4) | 0.35 (2; one chapter stopped mid-sentence at 1,384 words) |
+| **mean over 25 items** | 0.712 | 0.730 | 0.772 (24 items) |
+
+Agentic, one run each (reference tests passed, wall time):
+
+| Run | Old template | New template |
+|---|---|---|
+| P3-3 implement | 43/66, 6 min | **50/66**, 20 min, 79 turns |
+| P3-3 fix / P3-1 fix | full pass, 6 / 5 min | full pass, **3 / 3 min** |
+| P3-1 implement | 40/46 | 39/46 |
+| test-write (4 runs) | 100% kill rate, 31–56 tests | 100% kill rate, 27–34 tests |
+
+**Reading.** At medium the new template is a small gain on the judged fiction roles (chapter reviewer, chapter notes, bible updater) and a wash elsewhere; the reviewer drop at medium rests on one answer (reviewer-03: 1.00 → 0.50). xhigh is better at reviewing and worse where length is fixed: it overran one word limit, one length cap, and cut one chapter short. Agentic, the new template spent longer on implement for a better result and finished the fixes in half the time. One run per agentic card and 1–2 answers per xhigh item cannot settle any of this; a fair test reruns both templates side by side (the old one is `chat_template.jinja.bak-20261119-xhighline`, to be confirmed as the 11-06 one).
+
+## Flash-Next-Q4: medium vs xhigh (2026-11-24/25)
+
+The question: on the fixed template, is xhigh worth its cost over medium? Run 20:41–06:23. Medium now has 3 answers per item (11-23's two plus one tonight), xhigh 3, and the 11-06 template at xhigh 1. Length caps unchanged. An answer that hit its cap is set aside, not scored (`stale/*length-v2*`): medium 0, xhigh 5, old template xhigh 2, all bible-writer. Word limits stay scored. Opus judges, blind.
+
+| | Medium | xhigh | Old template, xhigh |
+|---|---|---|---|
+| mean over items | 0.724 (25 items) | 0.738 (24) | 0.727 (23) |
+| median wall per answer | 83 s | 233 s | 244 s |
+| median output tokens per answer | 7.0k | 16.5k | 16.5k |
+| capped answers | 0 of 75 | 5 of 75 | 2 of 25 |
+
+By role (answers in brackets; a gap under about 0.1 is noise at these counts):
+
+| Role | Medium | xhigh | Old template, xhigh |
+|---|---|---|---|
+| reviewer | 0.63 (9) | **0.94** (9) | 0.60 (3) |
+| reviser | 0.50 (3) | 0.68 (3) | 0.78 (1) |
+| bible summarizer | **0.54** (6) | 0.15 (6: 5 over the word limit, 0) | 0.38 (2) |
+| drafter | **0.62** (6) | 0.30 (6) | 0.38 (2) |
+| bible writer | 0.46 (6) | 0.75 (1; 5 capped) | none (both capped) |
+| chapter notes, chapter reviewer, bible updater, continuity, copyeditor, review writer, triage, QA, heretic | within 0.05 of each other | | |
+
+Agentic, P3-3 (reference tests passed, wall time):
+
+| Run | Medium (11-23 + tonight) | xhigh (3 runs) | Old template, xhigh |
+|---|---|---|---|
+| implement | 49/66 and 51/66; 20, 28 min | 51, 50, 56 /66; 34 (crash), 12, 15 min | 46/66, 19 min |
+| fix | full pass; 3, 6 min | full pass; 8, 10, 4 min | full pass, 4 min |
+| test-write | 100% kill rate; 11–26 min | 100% kill rate; 26–33 min, 39–116 tests | 100% kill rate, 26 min |
+
+**Reading.**
+- xhigh costs about 2.8x the wall time and 2.4x the tokens per answer for +0.014 on the mean. That is noise.
+- The gain is real in one role: reviewing, 0.63 → 0.94 over 9 answers each.
+- xhigh loses wherever length is fixed:
+  - the summaries ran over the word limit (5 of 6 scored 0);
+  - the chapters came in short, at 1,400–2,600 words against the band;
+  - 5 of 6 bible-writer answers hit the 21k cap.
+
+  The long thinking (about 15–16k tokens per answer) seems to crowd out the output. Real use caps thinking at 16Ki, so this is roughly what xhigh would do in production too.
+- Agentic, xhigh is no better than medium. Implement lands at 50–56/66 either way, and fix and test-write are full passes at every level.
+- The old template at xhigh is about as good as the new one, at 0.727 against 0.738 on 23 items with 1 answer each. This run cannot separate the templates.
+- **Recommendation:** medium by default, and xhigh for the reviewer role only.
+
+Scoring note: P3-3's mutation fuzz test (`test_no_mutation_of_a_file_escapes_as_anything_but_value_error`) used a random seed. About 1 run in 4 hit a runaway `block_count` and was killed at the scorer's 6G cap, losing that score; this had happened since 11-06. The scorer and the agents' sandbox now pin `--hypothesis-seed=0`. All implement and fix rows were rescored with it: 12 rows changed (marked `rescored` in `agentic.jsonl`, backup `agentic.jsonl.pre-rescore-1125`). `a-gptoss-impl-P3-3` and `a-35b-impl-P3-3` stay unscored (already excluded), and `a-devstral-impl-P3-3` still hangs.
+
 <!-- agents: read the whole file. Humans can stop here. -->
 
 ## Agent detail
