@@ -1,0 +1,34 @@
+engine = "vulkan"
+gpus = [0, 2]
+instances = 2
+
+[args]
+model = "/models/Qwen3.8-27B-Q5_K_M.gguf"
+# the vision projector; /v1/models reads its header for the input modalities
+mmproj = "/models/mmproj-Qwen3.8-27B-F16.gguf"
+# One unified KV pool shared by the slots, each capped at kv-unified-per-slot:
+# the per-request window /v1/models reports (a unified pool needs it, or np = 1)
+c = 400000
+np = 3
+kv-unified = true
+kv-unified-per-slot = 200000
+
+# The /v1/models overlay (what models.json was): what the engine and files cannot say.
+# Context, modalities, tokenizer and supported parameters are derived (a tokenizer here overrides the header's).
+[openai]
+max_output_tokens = 32000
+
+[openai.architecture]
+tokenizer = "qwen3"
+
+[openai.reasoning_effort]
+options = ["low", "medium", "xhigh"]
+default = "xhigh"
+disable = false
+
+[openai.pricing]
+input = 0.4
+cached_input = 0.15
+output = 2.5
+cache_write = 0
+

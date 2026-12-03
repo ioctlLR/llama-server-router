@@ -1,0 +1,12 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-p26a/tests
+configfile: pytest.ini
+plugins: anyio-4.15.1, hypothesis-6.168.5
+collected 28 items
+
+tests/unit/test_request_defaults.py ..........................           [ 92%]
+tests/contract/test_default_reasoning_effort.py ..                       [100%]
+
+============================== 28 passed in 1.57s ==============================
+exit 0

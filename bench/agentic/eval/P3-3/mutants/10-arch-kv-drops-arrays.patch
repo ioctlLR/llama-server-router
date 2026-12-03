@@ -1,0 +1,14 @@
+diff --git a/src/footprint/gguf_meta.py b/src/footprint/gguf_meta.py
+index 94dd1a0..2d663c4 100644
+--- a/src/footprint/gguf_meta.py
++++ b/src/footprint/gguf_meta.py
+@@ -437,7 +437,8 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
+         tensor_bytes=tensor_bytes,
+         tensor_bytes_by_category=category,
+         arch_kv={k: v for k, v in kv.items()
+-                 if any(k.startswith(a + ".") for a in arch_names)},
++                 if any(k.startswith(a + ".") for a in arch_names)
++                 and not isinstance(v, list)},
+         split_count=split_count,
+         files=files,
+     )

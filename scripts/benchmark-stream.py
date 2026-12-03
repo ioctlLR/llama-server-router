@@ -27,6 +27,9 @@ from collections import Counter
 from urllib.error import URLError, HTTPError
 from urllib.request import Request, urlopen
 
+# The router's API key (P2.8-3), sent when it has a keys file
+AUTH = {"Authorization": f"Bearer {os.environ['ROUTER_API_KEY']}"} if os.environ.get("ROUTER_API_KEY") else {}
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(os.path.dirname(HERE), "outputs")
 OUTPUT_PATH = os.path.join(OUTPUT_DIR, "benchmark-stream.json")
@@ -114,7 +117,7 @@ def stream_request(base_url: str, model: str, prompt: str, max_tokens: int, time
         "chat_template_kwargs": {"enable_thinking": False},
     }
     body = json.dumps(payload).encode()
-    req = Request(f"{base_url}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
+    req = Request(f"{base_url}/v1/chat/completions", data=body, headers={"Content-Type": "application/json", **AUTH})
     ctx = ssl._create_unverified_context() if base_url.startswith("https") else None
     start = time.monotonic()
     ttft = None

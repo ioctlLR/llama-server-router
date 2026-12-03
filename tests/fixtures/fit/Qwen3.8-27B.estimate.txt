@@ -1,0 +1,6 @@
+# ~/src/vendor/llama.cpp/build-vulkan/bin/llama-fit-params --model /srv/ai/models/ukisai/Swift-1.5-Qwen3.8-27B-GSQ-RCO-GGUF/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf -fa on -b 4096 -ub 1024 -c 400000 -np 3 -ctk q8_0 -ctkd q8_0 -ctv q8_0 -ctvd q8_0 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0 --fit-print on 
+# env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 GGML_VK_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+0.00.020.102 I llama_fit_params: printing estimated memory in MiB to stdout (device, model, context, compute) ...
+Vulkan0 10827 13734 1010 
+Host 388 0 301 

@@ -1,0 +1,6 @@
+# Test-only deps, on top of ../requirements.txt (the runtime set).
+# .venv/bin/pip install -r requirements.txt -r tests/requirements.txt
+pytest>=8
+pyyaml>=6  # tests/unit/test_openai_spec.py reads the vendored specs/*.yaml
+hypothesis>=6  # tests/stateful: state machines over the in-process scheduler
+gguf>=0.17  # tests/unit: GGUFWriter builds the tiny GGUFs P3-3's reader is tested on

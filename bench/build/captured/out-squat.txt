@@ -1,0 +1,68 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-qa1/tests
+configfile: pytest.ini
+plugins: anyio-4.15.1, hypothesis-6.168.5
+collected 1 item
+
+tests/contract/test_status_metrics.py F                                  [100%]
+
+=================================== FAILURES ===================================
+_________________ test_status_and_metrics_with_nothing_loaded __________________
+
+tmp_path = PosixPath('/tmp/pytest-of-user/pytest-31/test_status_and_metrics_with_n0')
+
+    def test_status_and_metrics_with_nothing_loaded(tmp_path: Path) -> None:
+        """Every configured model is listed unloaded, no replica, no engine metrics, and nothing is spawned"""
+>       proc = boot_router(tmp_path, fake_cfg())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_status_metrics.py:35: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x71e68f7c5be0>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+>                   raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+E                   RuntimeError: router exited during startup
+E                   --- /tmp/pytest-of-user/pytest-31/test_status_and_metrics_with_n0/router.log ---
+E                   /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-qa1/src/monitor.py:7: FutureWarning: The pynvml package is deprecated. Please install nvidia-ml-py instead. If you did not install pynvml directly, please report this to the maintainers of the package that installed pynvml for you.
+E                     import pynvml
+E                   [ROUTER] loaded /tmp/pytest-of-user/pytest-31/test_status_and_metrics_with_n0/router.toml and 2 model(s) from /tmp/pytest-of-user/pytest-31/test_status_and_metrics_with_n0/models: ['FakeModel0-p2', 'FakeModel1-p2']
+E                   [START SUCCESS] Router started, replicas spawn on demand
+E                   [main] LLM Router listening on port 42479
+E                   [main] status : idle
+E                   [main] instances: []
+E                   [main] NVML unavailable (NVML Shared Library Not Found), trying amdgpu sysfs
+E                   [main] GPU monitor initialized (2 GPU(s): 0:AMD Radeon AI PRO R9700, 1:AMD Radeon Graphics (Granite Ridge))
+E                   [main] Translation service initialized
+E                   [main] SIGHUP reloads the config (stdin is not a terminal)
+E                   INFO:     Started server process [3053266]
+E                   INFO:     Waiting for application startup.
+E                   INFO:     Application startup complete.
+E                   ERROR:    [Errno 98] error while attempting to bind on address ('127.0.0.1', 42479): [errno 98] address already in use
+E                   INFO:     Waiting for application shutdown.
+E                   INFO:     Application shutdown complete.
+E                   [main] shutting down router (loaded: []) ...
+E                   [STOP SUCCESS] Router stopped successfully
+E                   [main] all instances stopped.
+
+tests/core/harness.py:240: RuntimeError
+=========================== short test summary info ============================
+FAILED tests/contract/test_status_metrics.py::test_status_and_metrics_with_nothing_loaded
+============================== 1 failed in 2.40s ===============================

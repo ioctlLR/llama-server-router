@@ -1,0 +1,16 @@
+diff --git a/src/footprint/measure.py b/src/footprint/measure.py
+index 77013e1..55dedb8 100644
+--- a/src/footprint/measure.py
++++ b/src/footprint/measure.py
+@@ -225,8 +225,9 @@ def ram(pids: list[int], proc_root: str | Path = PROC_ROOT) -> dict:
+         rollup = _smaps_rollup(proc_root, pid)
+         if rollup is not None:
+             anonymous = rollup.get("Anonymous", 0)
+-            anon += (anonymous + rollup.get("Swap", 0)) * _KIB
+-            mapped += (rollup.get("Rss", 0) - anonymous) * _KIB
++            anon_kb = anonymous + rollup.get("Swap", 0)
++            anon += anon_kb * _KIB
++            mapped += (rollup.get("Rss", 0) - anon_kb) * _KIB
+         tail = _stat_tail(proc_root, pid)
+         if tail is not None:
+             try:

@@ -1,0 +1,958 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-qa1/tests
+configfile: pytest.ini
+plugins: anyio-4.15.1, hypothesis-6.168.5
+collected 10 items
+
+tests/contract/test_api_keys.py EEEEEEEEFE                               [100%]
+
+==================================== ERRORS ====================================
+___________ ERROR at setup of test_no_key_is_a_401_in_openais_shape ____________
+
+tmp_path_factory = TempPathFactory(_given_basetemp=None, _trace=<pluggy._tracing.TagTracerSub object at 0x74e0ad274e90>, _basetemp=PosixPath('/tmp/pytest-of-user/pytest-33'), _retention_count=3, _retention_policy='all')
+
+    @pytest.fixture(scope="module")
+    def keyed(tmp_path_factory: pytest.TempPathFactory) -> Any:
+        """A router with a keys file: cli (client) and adm (admin); the file's path beside it"""
+        work = tmp_path_factory.mktemp("keyed-router")
+        keys = work / "api-keys.toml"
+        write_keys(keys, keys_text(("cli", "client", CLIENT_KEY), ("adm", "admin", ADMIN_KEY)))
+    
+        def patch(router_path: Path, _models: Path) -> None:
+            tomlw.edit(router_path, lambda d: d["router"].__setitem__("api_keys_file", "api-keys.toml"))
+    
+>       proc = boot_router(work, fake_cfg(), patch=patch)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:55: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x74e0acda2510>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+                try:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+>       raise RuntimeError(f"router never answered {self.base_url}/router\n{self.tail_log()}")
+E       RuntimeError: router never answered http://127.0.0.1:35657/router
+E       --- /tmp/pytest-of-user/pytest-33/keyed-router0/router.log ---
+E       INFO:     127.0.0.1:57212 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57218 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57220 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57226 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57236 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57238 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57252 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57258 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57262 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57268 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57274 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43702 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43708 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43718 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43724 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43732 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43740 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43752 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43758 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43774 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+
+tests/core/harness.py:246: RuntimeError
+________________ ERROR at setup of test_an_unknown_key_is_a_401 ________________
+
+tmp_path_factory = TempPathFactory(_given_basetemp=None, _trace=<pluggy._tracing.TagTracerSub object at 0x74e0ad274e90>, _basetemp=PosixPath('/tmp/pytest-of-user/pytest-33'), _retention_count=3, _retention_policy='all')
+
+    @pytest.fixture(scope="module")
+    def keyed(tmp_path_factory: pytest.TempPathFactory) -> Any:
+        """A router with a keys file: cli (client) and adm (admin); the file's path beside it"""
+        work = tmp_path_factory.mktemp("keyed-router")
+        keys = work / "api-keys.toml"
+        write_keys(keys, keys_text(("cli", "client", CLIENT_KEY), ("adm", "admin", ADMIN_KEY)))
+    
+        def patch(router_path: Path, _models: Path) -> None:
+            tomlw.edit(router_path, lambda d: d["router"].__setitem__("api_keys_file", "api-keys.toml"))
+    
+>       proc = boot_router(work, fake_cfg(), patch=patch)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:55: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x74e0acda2510>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+                try:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+>       raise RuntimeError(f"router never answered {self.base_url}/router\n{self.tail_log()}")
+E       RuntimeError: router never answered http://127.0.0.1:35657/router
+E       --- /tmp/pytest-of-user/pytest-33/keyed-router0/router.log ---
+E       INFO:     127.0.0.1:57212 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57218 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57220 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57226 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57236 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57238 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57252 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57258 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57262 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57268 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57274 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43702 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43708 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43718 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43724 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43732 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43740 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43752 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43758 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43774 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+
+tests/core/harness.py:246: RuntimeError
+___________ ERROR at setup of test_health_and_the_ui_files_stay_open ___________
+
+tmp_path_factory = TempPathFactory(_given_basetemp=None, _trace=<pluggy._tracing.TagTracerSub object at 0x74e0ad274e90>, _basetemp=PosixPath('/tmp/pytest-of-user/pytest-33'), _retention_count=3, _retention_policy='all')
+
+    @pytest.fixture(scope="module")
+    def keyed(tmp_path_factory: pytest.TempPathFactory) -> Any:
+        """A router with a keys file: cli (client) and adm (admin); the file's path beside it"""
+        work = tmp_path_factory.mktemp("keyed-router")
+        keys = work / "api-keys.toml"
+        write_keys(keys, keys_text(("cli", "client", CLIENT_KEY), ("adm", "admin", ADMIN_KEY)))
+    
+        def patch(router_path: Path, _models: Path) -> None:
+            tomlw.edit(router_path, lambda d: d["router"].__setitem__("api_keys_file", "api-keys.toml"))
+    
+>       proc = boot_router(work, fake_cfg(), patch=patch)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:55: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x74e0acda2510>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+                try:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+>       raise RuntimeError(f"router never answered {self.base_url}/router\n{self.tail_log()}")
+E       RuntimeError: router never answered http://127.0.0.1:35657/router
+E       --- /tmp/pytest-of-user/pytest-33/keyed-router0/router.log ---
+E       INFO:     127.0.0.1:57212 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57218 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57220 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57226 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57236 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57238 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57252 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57258 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57262 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57268 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57274 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43702 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43708 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43718 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43724 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43732 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43740 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43752 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43758 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43774 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+
+tests/core/harness.py:246: RuntimeError
+____ ERROR at setup of test_a_client_key_reads_and_serves_by_either_header _____
+
+tmp_path_factory = TempPathFactory(_given_basetemp=None, _trace=<pluggy._tracing.TagTracerSub object at 0x74e0ad274e90>, _basetemp=PosixPath('/tmp/pytest-of-user/pytest-33'), _retention_count=3, _retention_policy='all')
+
+    @pytest.fixture(scope="module")
+    def keyed(tmp_path_factory: pytest.TempPathFactory) -> Any:
+        """A router with a keys file: cli (client) and adm (admin); the file's path beside it"""
+        work = tmp_path_factory.mktemp("keyed-router")
+        keys = work / "api-keys.toml"
+        write_keys(keys, keys_text(("cli", "client", CLIENT_KEY), ("adm", "admin", ADMIN_KEY)))
+    
+        def patch(router_path: Path, _models: Path) -> None:
+            tomlw.edit(router_path, lambda d: d["router"].__setitem__("api_keys_file", "api-keys.toml"))
+    
+>       proc = boot_router(work, fake_cfg(), patch=patch)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:55: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x74e0acda2510>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+                try:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+>       raise RuntimeError(f"router never answered {self.base_url}/router\n{self.tail_log()}")
+E       RuntimeError: router never answered http://127.0.0.1:35657/router
+E       --- /tmp/pytest-of-user/pytest-33/keyed-router0/router.log ---
+E       INFO:     127.0.0.1:57212 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57218 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57220 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57226 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57236 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57238 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57252 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57258 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57262 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57268 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57274 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43702 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43708 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43718 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43724 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43732 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43740 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43752 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43758 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43774 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+
+tests/core/harness.py:246: RuntimeError
+_______ ERROR at setup of test_a_client_key_is_refused_the_admin_routes ________
+
+tmp_path_factory = TempPathFactory(_given_basetemp=None, _trace=<pluggy._tracing.TagTracerSub object at 0x74e0ad274e90>, _basetemp=PosixPath('/tmp/pytest-of-user/pytest-33'), _retention_count=3, _retention_policy='all')
+
+    @pytest.fixture(scope="module")
+    def keyed(tmp_path_factory: pytest.TempPathFactory) -> Any:
+        """A router with a keys file: cli (client) and adm (admin); the file's path beside it"""
+        work = tmp_path_factory.mktemp("keyed-router")
+        keys = work / "api-keys.toml"
+        write_keys(keys, keys_text(("cli", "client", CLIENT_KEY), ("adm", "admin", ADMIN_KEY)))
+    
+        def patch(router_path: Path, _models: Path) -> None:
+            tomlw.edit(router_path, lambda d: d["router"].__setitem__("api_keys_file", "api-keys.toml"))
+    
+>       proc = boot_router(work, fake_cfg(), patch=patch)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:55: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x74e0acda2510>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+                try:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+>       raise RuntimeError(f"router never answered {self.base_url}/router\n{self.tail_log()}")
+E       RuntimeError: router never answered http://127.0.0.1:35657/router
+E       --- /tmp/pytest-of-user/pytest-33/keyed-router0/router.log ---
+E       INFO:     127.0.0.1:57212 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57218 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57220 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57226 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57236 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57238 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57252 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57258 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57262 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57268 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57274 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43702 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43708 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43718 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43724 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43732 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43740 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43752 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43758 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43774 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+
+tests/core/harness.py:246: RuntimeError
+_ ERROR at setup of test_the_key_name_is_recorded_in_history_loads_and_leases __
+
+tmp_path_factory = TempPathFactory(_given_basetemp=None, _trace=<pluggy._tracing.TagTracerSub object at 0x74e0ad274e90>, _basetemp=PosixPath('/tmp/pytest-of-user/pytest-33'), _retention_count=3, _retention_policy='all')
+
+    @pytest.fixture(scope="module")
+    def keyed(tmp_path_factory: pytest.TempPathFactory) -> Any:
+        """A router with a keys file: cli (client) and adm (admin); the file's path beside it"""
+        work = tmp_path_factory.mktemp("keyed-router")
+        keys = work / "api-keys.toml"
+        write_keys(keys, keys_text(("cli", "client", CLIENT_KEY), ("adm", "admin", ADMIN_KEY)))
+    
+        def patch(router_path: Path, _models: Path) -> None:
+            tomlw.edit(router_path, lambda d: d["router"].__setitem__("api_keys_file", "api-keys.toml"))
+    
+>       proc = boot_router(work, fake_cfg(), patch=patch)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:55: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x74e0acda2510>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+                try:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+>       raise RuntimeError(f"router never answered {self.base_url}/router\n{self.tail_log()}")
+E       RuntimeError: router never answered http://127.0.0.1:35657/router
+E       --- /tmp/pytest-of-user/pytest-33/keyed-router0/router.log ---
+E       INFO:     127.0.0.1:57212 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57218 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57220 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57226 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57236 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57238 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57252 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57258 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57262 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57268 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57274 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43702 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43708 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43718 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43724 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43732 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43740 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43752 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43758 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43774 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+
+tests/core/harness.py:246: RuntimeError
+____________ ERROR at setup of test_a_reload_revokes_and_adds_keys _____________
+
+tmp_path_factory = TempPathFactory(_given_basetemp=None, _trace=<pluggy._tracing.TagTracerSub object at 0x74e0ad274e90>, _basetemp=PosixPath('/tmp/pytest-of-user/pytest-33'), _retention_count=3, _retention_policy='all')
+
+    @pytest.fixture(scope="module")
+    def keyed(tmp_path_factory: pytest.TempPathFactory) -> Any:
+        """A router with a keys file: cli (client) and adm (admin); the file's path beside it"""
+        work = tmp_path_factory.mktemp("keyed-router")
+        keys = work / "api-keys.toml"
+        write_keys(keys, keys_text(("cli", "client", CLIENT_KEY), ("adm", "admin", ADMIN_KEY)))
+    
+        def patch(router_path: Path, _models: Path) -> None:
+            tomlw.edit(router_path, lambda d: d["router"].__setitem__("api_keys_file", "api-keys.toml"))
+    
+>       proc = boot_router(work, fake_cfg(), patch=patch)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:55: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x74e0acda2510>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+                try:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+>       raise RuntimeError(f"router never answered {self.base_url}/router\n{self.tail_log()}")
+E       RuntimeError: router never answered http://127.0.0.1:35657/router
+E       --- /tmp/pytest-of-user/pytest-33/keyed-router0/router.log ---
+E       INFO:     127.0.0.1:57212 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57218 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57220 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57226 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57236 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57238 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57252 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57258 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57262 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57268 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57274 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43702 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43708 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43718 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43724 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43732 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43740 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43752 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43758 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43774 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+
+tests/core/harness.py:246: RuntimeError
+___ ERROR at setup of test_a_cross_site_request_is_refused_whatever_its_key ____
+
+tmp_path_factory = TempPathFactory(_given_basetemp=None, _trace=<pluggy._tracing.TagTracerSub object at 0x74e0ad274e90>, _basetemp=PosixPath('/tmp/pytest-of-user/pytest-33'), _retention_count=3, _retention_policy='all')
+
+    @pytest.fixture(scope="module")
+    def keyed(tmp_path_factory: pytest.TempPathFactory) -> Any:
+        """A router with a keys file: cli (client) and adm (admin); the file's path beside it"""
+        work = tmp_path_factory.mktemp("keyed-router")
+        keys = work / "api-keys.toml"
+        write_keys(keys, keys_text(("cli", "client", CLIENT_KEY), ("adm", "admin", ADMIN_KEY)))
+    
+        def patch(router_path: Path, _models: Path) -> None:
+            tomlw.edit(router_path, lambda d: d["router"].__setitem__("api_keys_file", "api-keys.toml"))
+    
+>       proc = boot_router(work, fake_cfg(), patch=patch)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:55: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x74e0acda2510>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+                try:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+>       raise RuntimeError(f"router never answered {self.base_url}/router\n{self.tail_log()}")
+E       RuntimeError: router never answered http://127.0.0.1:35657/router
+E       --- /tmp/pytest-of-user/pytest-33/keyed-router0/router.log ---
+E       INFO:     127.0.0.1:57212 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57218 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57220 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57226 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57236 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57238 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57252 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57258 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57262 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57268 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57274 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43702 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43708 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43718 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43724 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43732 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43740 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43752 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43758 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43774 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+
+tests/core/harness.py:246: RuntimeError
+_________ ERROR at setup of test_the_side_effect_routes_are_post_only __________
+
+tmp_path_factory = TempPathFactory(_given_basetemp=None, _trace=<pluggy._tracing.TagTracerSub object at 0x74e0ad274e90>, _basetemp=PosixPath('/tmp/pytest-of-user/pytest-33'), _retention_count=3, _retention_policy='all')
+
+    @pytest.fixture(scope="module")
+    def keyed(tmp_path_factory: pytest.TempPathFactory) -> Any:
+        """A router with a keys file: cli (client) and adm (admin); the file's path beside it"""
+        work = tmp_path_factory.mktemp("keyed-router")
+        keys = work / "api-keys.toml"
+        write_keys(keys, keys_text(("cli", "client", CLIENT_KEY), ("adm", "admin", ADMIN_KEY)))
+    
+        def patch(router_path: Path, _models: Path) -> None:
+            tomlw.edit(router_path, lambda d: d["router"].__setitem__("api_keys_file", "api-keys.toml"))
+    
+>       proc = boot_router(work, fake_cfg(), patch=patch)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:55: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/fake_boot.py:167: in boot_router
+    proc.start()
+tests/core/fake_boot.py:142: in start
+    self._wait_ready()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <core.fake_boot.PatchedRouterProcess object at 0x74e0acda2510>
+
+    def _wait_ready(self) -> None:
+        """
+        Polls /router until it answers or the startup budget runs out
+    
+        Raises:
+            RuntimeError: If the router exits early or never becomes reachable.
+        """
+        deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
+            while time.monotonic() < deadline:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
+                try:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+>       raise RuntimeError(f"router never answered {self.base_url}/router\n{self.tail_log()}")
+E       RuntimeError: router never answered http://127.0.0.1:35657/router
+E       --- /tmp/pytest-of-user/pytest-33/keyed-router0/router.log ---
+E       INFO:     127.0.0.1:57212 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57218 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57220 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57226 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57236 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57238 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57252 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57258 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57262 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57268 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:57274 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43702 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43708 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43718 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43724 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43732 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43740 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43752 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43758 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+E       INFO:     127.0.0.1:43774 - "GET /router HTTP/1.1" 401 Unauthorized
+E       ERROR:    ASGI callable returned without completing response.
+
+tests/core/harness.py:246: RuntimeError
+=================================== FAILURES ===================================
+___________ test_a_cross_site_request_is_refused_without_a_keys_file ___________
+
+    @contextlib.contextmanager
+    def map_httpcore_exceptions() -> typing.Iterator[None]:
+        global HTTPCORE_EXC_MAP
+        if len(HTTPCORE_EXC_MAP) == 0:
+            HTTPCORE_EXC_MAP = _load_httpcore_exceptions()
+        try:
+>           yield
+
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_transports/default.py:101: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_transports/default.py:127: in __iter__
+    for part in self._httpcore_stream:
+                ^^^^^^^^^^^^^^^^^^^^^
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpcore/_sync/connection_pool.py:407: in __iter__
+    raise exc from None
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpcore/_sync/connection_pool.py:403: in __iter__
+    for part in self._stream:
+                ^^^^^^^^^^^^
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpcore/_sync/http11.py:342: in __iter__
+    raise exc
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpcore/_sync/http11.py:334: in __iter__
+    for chunk in self._connection._receive_response_body(**kwargs):
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpcore/_sync/http11.py:203: in _receive_response_body
+    event = self._receive_event(timeout=timeout)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpcore/_sync/http11.py:213: in _receive_event
+    with map_exceptions({h11.RemoteProtocolError: RemoteProtocolError}):
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/contextlib.py:162: in __exit__
+    self.gen.throw(value)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+map = {<class 'h11._util.RemoteProtocolError'>: <class 'httpcore.RemoteProtocolError'>}
+
+    @contextlib.contextmanager
+    def map_exceptions(map: ExceptionMapping) -> typing.Iterator[None]:
+        try:
+            yield
+        except Exception as exc:  # noqa: PIE786
+            for from_exc, to_exc in map.items():
+                if isinstance(exc, from_exc):
+>                   raise to_exc(exc) from exc
+E                   httpcore.RemoteProtocolError: peer closed connection without sending complete message body (received 0 bytes, expected 248)
+
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpcore/_exceptions.py:14: RemoteProtocolError
+
+The above exception was the direct cause of the following exception:
+
+fake_router = <core.fake_boot.PatchedRouterProcess object at 0x74e0acd291d0>
+
+    def test_a_cross_site_request_is_refused_without_a_keys_file(fake_router: Any) -> None:
+        """A router on localhost with no keys answers any page the browser visits, unless it refuses cross-site"""
+        for method, path in (("POST", "/router/stop"), ("POST", "/router/reload"), ("POST", "/v1/chat/completions")):
+>           resp = httpx.request(method, f"{fake_router.base_url}{path}", headers=CROSS_SITE, timeout=10.0)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/contract/test_api_keys.py:169: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_api.py:109: in request
+    return client.request(
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_client.py:825: in request
+    return self.send(request, auth=auth, follow_redirects=follow_redirects)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_client.py:928: in send
+    raise exc
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_client.py:922: in send
+    response.read()
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_models.py:881: in read
+    self._content = b"".join(self.iter_bytes())
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_models.py:897: in iter_bytes
+    for raw_bytes in self.iter_raw():
+                     ^^^^^^^^^^^^^^^
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_models.py:951: in iter_raw
+    for raw_stream_bytes in self.stream:
+                            ^^^^^^^^^^^
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_client.py:153: in __iter__
+    for chunk in self._stream:
+                 ^^^^^^^^^^^^
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_transports/default.py:126: in __iter__
+    with map_httpcore_exceptions():
+         ^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/contextlib.py:162: in __exit__
+    self.gen.throw(value)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    @contextlib.contextmanager
+    def map_httpcore_exceptions() -> typing.Iterator[None]:
+        global HTTPCORE_EXC_MAP
+        if len(HTTPCORE_EXC_MAP) == 0:
+            HTTPCORE_EXC_MAP = _load_httpcore_exceptions()
+        try:
+            yield
+        except Exception as exc:
+            mapped_exc = None
+    
+            for from_exc, to_exc in HTTPCORE_EXC_MAP.items():
+                if not isinstance(exc, from_exc):
+                    continue
+                # We want to map to the most specific exception we can find.
+                # Eg if `exc` is an `httpcore.ReadTimeout`, we want to map to
+                # `httpx.ReadTimeout`, not just `httpx.TimeoutException`.
+                if mapped_exc is None or issubclass(to_exc, mapped_exc):
+                    mapped_exc = to_exc
+    
+            if mapped_exc is None:  # pragma: no cover
+                raise
+    
+            message = str(exc)
+>           raise mapped_exc(message) from exc
+E           httpx.RemoteProtocolError: peer closed connection without sending complete message body (received 0 bytes, expected 248)
+
+~/src/vendor/llama-server-router/.venv/lib/python3.14/site-packages/httpx/_transports/default.py:118: RemoteProtocolError
+=========================== short test summary info ============================
+ERROR tests/contract/test_api_keys.py::test_no_key_is_a_401_in_openais_shape
+ERROR tests/contract/test_api_keys.py::test_an_unknown_key_is_a_401 - Runtime...
+ERROR tests/contract/test_api_keys.py::test_health_and_the_ui_files_stay_open
+ERROR tests/contract/test_api_keys.py::test_a_client_key_reads_and_serves_by_either_header
+ERROR tests/contract/test_api_keys.py::test_a_client_key_is_refused_the_admin_routes
+ERROR tests/contract/test_api_keys.py::test_the_key_name_is_recorded_in_history_loads_and_leases
+ERROR tests/contract/test_api_keys.py::test_a_reload_revokes_and_adds_keys - ...
+ERROR tests/contract/test_api_keys.py::test_a_cross_site_request_is_refused_whatever_its_key
+ERROR tests/contract/test_api_keys.py::test_the_side_effect_routes_are_post_only
+FAILED tests/contract/test_api_keys.py::test_a_cross_site_request_is_refused_without_a_keys_file
+========================= 1 failed, 9 errors in 30.84s =========================

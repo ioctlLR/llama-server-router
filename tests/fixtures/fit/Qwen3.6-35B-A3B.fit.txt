@@ -1,0 +1,13 @@
+# ~/src/vendor/llama.cpp/build-vulkan/bin/llama-fit-params --model /srv/ai/models/peculiar-ragdoll/Nail-Qwen3.6-35B-A3B-GGUF-MTP/Nail-Qwen3.6-35B-A3B-MTP-UD-Q4_K_S.gguf -fa on -b 4096 -ub 2048 -c 400000 -np 3 -ctk q8_0 -ctv q8_0 --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0 -lv 4 
+# env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 GGML_VK_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+0.00.016.802 I common_params_fit_impl: getting device memory data for initial parameters:
+0.00.241.318 I common_memory_breakdown_print: | memory breakdown [MiB]                    | total    free     self   model   context   compute    unaccounted |
+0.00.241.321 I common_memory_breakdown_print: |   - Vulkan0 (AI PRO R9700 (RADV GFX1201)) | 32624 = 32367 + (26493 = 19399 +    4340 +    2753) +      -26236 |
+0.00.241.321 I common_memory_breakdown_print: |   - Host                                  |                   1068 =   515 +       0 +     553                |
+0.00.264.606 I common_params_fit_impl: projected to use 26493 MiB of device memory vs. 32367 MiB of free device memory
+0.00.264.608 I common_params_fit_impl: will leave 5873 >= 1024 MiB of free device memory, no changes needed
+0.00.264.609 I common_fit_params: successfully fit params to free device memory
+0.00.264.612 I common_fit_params: fitting params to free memory took 0.25 seconds
+0.00.264.617 I llama_fit_params: printing fitted CLI arguments to stdout...
+-c 400000 -ngl -1

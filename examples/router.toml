@@ -1,0 +1,120 @@
+# The router's settings and its engines. Each model lives in its own file,
+# models/<id>.toml (the id is the file stem), beside this one unless MODELS_DIR
+# says otherwise. An unknown key here or in a model file stops startup, naming
+# the key and the file. POST /router/reload (or SIGHUP, when the router is not
+# started from a terminal) re-reads both and unloads only the models whose spawn
+# changed, rolling back if one of them fails to load again; api_port,
+# llm_base_port and NUM_GPUS need a restart.
+
+[router]
+api_port = 11434
+llm_base_port = 30000
+MAX_MODELS_PER_GPU = 1
+EVICTION_POLICY = "lru"
+QUEUE_FORCE_LOAD_TIMEOUT = 300.0
+QUEUE_HEAD_GRACE = 0.0
+# Forward timeouts (seconds without a byte from the engine): a non-streamed reply
+# arrives only when generation is done, a stream's first chunk only after prefill.
+UPSTREAM_READ_TIMEOUT = 3600.0
+UPSTREAM_STREAM_READ_TIMEOUT = 600.0
+# P2.9: a swap may not evict a protected model. Every resident is protected
+# while it has requests queued or in flight and for EVICTION_GRACE seconds
+# after; a model swapped out and loaded again within EVICTION_COOLDOWN seconds
+# is protected the same way from when it is ready. No load waits on one
+# protection longer than EVICTION_COOLDOWN; 0 turns it all off. The defaults
+# (120 and 5) come from the 2026-10-19 thrash test (docs/phased-plan.md, P2.9).
+EVICTION_COOLDOWN = 120.0
+EVICTION_GRACE = 5.0
+HEALTH_CHECK_INTERVAL = 0.1
+HEALTH_CHECK_TIMEOUT = 30.0
+UNLOAD_POLL_INTERVAL = 0.5
+UNLOAD_POLL_TIMEOUT = 60.0
+LOAD_POLL_INTERVAL = 0.1
+LOAD_POLL_TIMEOUT = 120.0
+START_RETRIES = 3
+GRACEFUL_KILL_TIMEOUT = 5.0
+STRICT_OPENAI_MODELS = false
+# The name /dash, /chat and /translate show in the navbar and the tab title.
+# ui_title = "LLaMa Router"
+# The clients' API keys (P2.8-3), relative to this file: names, scopes (client
+# or admin) and SHA-256 digests, written by scripts/router-key.py, mode 0600.
+# Unset, every route is open. Re-read on every reload. See examples/api-keys.toml.
+# api_keys_file = "api-keys.toml"
+
+# An engine is a llama-server build (type = "llama.cpp") or a Strata install
+# (type = "strata"). A model names its engine; a llama.cpp model's [args] are
+# merged over its engine's defaults into the preset its replicas are handed.
+[engines.vulkan]
+type = "llama.cpp"
+binary = "/opt/llama/vulkan/bin/llama-server"
+# Vulkan numbers devices its own way (an iGPU may be Vulkan0), so a Vulkan build
+# maps router GPU i to its Vulkan index; GGML_VK_VISIBLE_DEVICES is inherited
+# without it. A ROCm or CUDA build needs none.
+# vulkan_devices = [1, 2, 3]
+
+[engines.vulkan.defaults]
+# what presets.ini's [*] was: preset keys every model on this engine gets
+jinja = true
+fa = true
+ngl = 99
+
+# Prompt cache. "cram" is the host-memory cap, in MiB, for conversations that are
+# not in a slot right now, per llama-server process (llama.cpp default 8192, 0
+# disables it). Size it by what one conversation costs at the length you actually
+# run, measured, not extrapolated from a short prompt: each one costs a fixed part
+# plus a part that grows with the prompt. Gemma-4-26B-A4B is 176 MiB plus 5.7
+# KiB/token, so 909 MiB at its full 131k window; Wordslop-Qwen3.6-27B is 766 MiB
+# plus 30.2 KiB/token, so 8500 MiB at its full 262k window. Past the cap llama.cpp
+# drops the least recently used conversation and returning to it costs a full
+# reprocess. The cap is not an allocation. There is no time-based expiry: size and
+# LRU are the only controls, and a model swap ends the process, which drops its
+# cache with it. Override cram per model when one model's KV is much heavier than
+# the rest.
+cram = 8192
+ctk = "q4_0"
+ctv = "q4_0"
+
+# "cache-reuse" salvages a prompt whose middle changed, by KV shifting, but every
+# sliding-window and hybrid context ignores it and logs "cache_reuse is not
+# supported by this context" at load, so it is off here.
+# cache-reuse = 256
+
+# A model whose cache is much heavier than the rest overrides cram in its own
+# section, below. One global cram either starves the heavy model or wastes memory
+# on the light one, and because the cap is per llama-server process, only the
+# loaded model's cap is ever live.
+
+# Physical GPU placement comes from each model's "gpus" field: the router masks
+# each llama-server to those GPUs via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES
+# (and vulkan_devices above), so you do NOT set a "device" key. Devices are
+# renumbered from 0 inside the masked process, so absolute "device = CUDA2" ids
+# would not even resolve. Omit "gpus" = GPU 0 only; "all"/-1 = every GPU.
+# (Advanced: you may still add tensor-split style keys that refer to the
+# process-local 0-based device ids.)
+
+# env: set on every process spawned for this engine, over the router's own
+# environment, for settings with no command-line flag. The router's per-replica
+# masks win: CUDA_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES (and
+# GGML_VK_VISIBLE_DEVICES when vulkan_devices is set) here are a config error.
+# [engines.vulkan.env]
+# GGML_VK_DISABLE_INTEGER_DOT_PRODUCT = "1"
+
+# A second build for models that run better on it, e.g. ROCm for a MoE:
+# [engines.rocm]
+# type = "llama.cpp"
+# binary = "/opt/llama/rocm/bin/llama-server"
+# [engines.rocm.defaults]
+# jinja = true
+# [engines.rocm.env]
+# ROCR_VISIBLE_DEVICES = "0"   # instead of requiring it in /etc/environment
+
+# Strata runs serve/server.py under the venv's python (server defaults to
+# <venv>/../serve/server.py). Its models name their engine JSON with config.
+# [engines.strata]
+# type = "strata"
+# venv = "/opt/strata/.venv"
+# Its env reaches serve/server.py and through it the engine child (the JSON's
+# own env stays the engine's).
+# [engines.strata.env]
+# EXAMPLE_VAR = "1"
+

@@ -1,0 +1,25 @@
+diff --git a/src/footprint/measure.py b/src/footprint/measure.py
+index 77013e1..21c887a 100644
+--- a/src/footprint/measure.py
++++ b/src/footprint/measure.py
+@@ -115,16 +115,10 @@ def tree(pid: int, proc_root: str | Path = PROC_ROOT) -> list[int]:
+         ppid = _ppid(proc_root, int(entry.name))
+         if ppid is not None:
+             children.setdefault(ppid, []).append(int(entry.name))
+-    out: list[int] = []
+-    queue = deque([pid])
+-    visited = {pid}
+-    while queue:
+-        current = queue.popleft()
+-        out.append(current)
+-        for child in sorted(children.get(current, [])):
+-            if child not in visited:
+-                visited.add(child)
+-                queue.append(child)
++    out: list[int] = [pid]
++    for child in sorted(children.get(pid, [])):
++        if child != pid:
++            out.append(child)
+     return out
+ 
+ 

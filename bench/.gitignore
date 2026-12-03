@@ -1,0 +1,8 @@
+__pycache__/
+# raw results stay local (46 MB of answers, scores, transcripts); only the deliverables other projects import are tracked
+results/*
+!results/REPORT.md
+!results/esa-profiles.json
+!results/fleetd-models.md
+!results/card-lessons.md
+!results/data-appendix.md

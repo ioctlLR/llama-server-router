@@ -1,0 +1,17 @@
+diff --git a/src/footprint/gguf_meta.py b/src/footprint/gguf_meta.py
+index 94dd1a0..d9e372f 100644
+--- a/src/footprint/gguf_meta.py
++++ b/src/footprint/gguf_meta.py
+@@ -379,6 +379,12 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
+                     else "other"
+                     for i in range(n_layer)]
+                    if n_layer else [])
++    # the arch writes the hybrid layout compactly: every interval-th block is
++    # full attention, the rest are recurrent
++    interval = arch_key("full_attention_interval")
++    if isinstance(interval, int) and interval > 0 and n_layer:
++        layer_kinds = ["attention" if (i + 1) % interval == 0 else "recurrent"
++                       for i in range(n_layer)]
+ 
+     category = {"dense": 0, "expert": 0, "nextn": 0}
+     for name, nbytes in tensor_bytes.items():

@@ -1,0 +1,5 @@
+# ~/src/vendor/llama.cpp/build-rocm/bin/llama-fit-params --model /srv/ai/models/unsloth/Qwen3-Coder-Next-GGUF/Qwen3-Coder-Next-UD-IQ4_XS.gguf -fa on --n-cpu-moe 26 -b 4096 -ub 4096 -t 16 -c 393216 -np 2 -lm none --temp 0.7 --top-p 0.8 --top-k 20 --repeat-penalty 1.05 --fit-print on 
+# env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 GGML_VK_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+0.00.013.044 I llama_fit_params: printing estimated memory in MiB to stdout (device, model, context, compute) ...
+ROCm0 17816 9366 2808 
+Host 18827 0 1600 

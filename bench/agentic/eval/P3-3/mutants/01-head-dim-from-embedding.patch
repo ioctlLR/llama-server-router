@@ -1,0 +1,20 @@
+diff --git a/src/footprint/gguf_meta.py b/src/footprint/gguf_meta.py
+index 94dd1a0..963d1f4 100644
+--- a/src/footprint/gguf_meta.py
++++ b/src/footprint/gguf_meta.py
+@@ -348,11 +348,10 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
+     n_head = arch_key("attention.head_count")
+ 
+     def head_dim(key: str) -> int | None:
+-        v = arch_key(f"attention.{key}")
+-        if v is None and isinstance(embedding_length, int) and isinstance(n_head, int) \
+-                and n_head:
+-            v = embedding_length // n_head
+-        return v
++        # head dim = embedding / heads; the key is only a fallback
++        if isinstance(embedding_length, int) and isinstance(n_head, int) and n_head:
++            return embedding_length // n_head
++        return arch_key(f"attention.{key}")
+ 
+     n_layer = n_layer if isinstance(n_layer, int) else None
+     nextn = arch_key("nextn_predict_layers")

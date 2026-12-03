@@ -58,14 +58,13 @@ body {
 .status-name { opacity: 0.7; }
 .nav-right { display: flex; align-items: center; gap: 0.5rem; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-.status-text { font-size: 0.85rem; }
 .pulse { animation: pulse 1.6s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.35; } }
 
 /* --- router controls --- */
 
-/* Pinned to its measured height in the "serving" state (156px @ 16px base)
-   so status text, ports, and spinner swaps can't resize it. */
+/* Pinned to its measured height (156px @ 16px base)
+   so ports, the action result, and spinner swaps can't resize it. */
 .router-card { height: 9.75rem; flex-shrink: 0; }
 /* Always one line tall (1.6em = the line-height) so ports coming and going
    can't shift the button row. */
@@ -73,6 +72,12 @@ body {
   font-size: 0.72rem; opacity: 0.5; min-height: 1.6em;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* The last action's outcome, one line like .ports so it can't shift the buttons. */
+.action-result {
+  font-size: 0.72rem; opacity: 0.75; min-height: 1.6em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.action-result.bad { color: var(--red); opacity: 1; }
 .btn-row { display: flex; gap: 0.5rem; }
 .action-btn {
   flex: 1; display: inline-flex; align-items: center; justify-content: center;
@@ -84,7 +89,21 @@ body {
 .action-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .action-btn.green { --accent: var(--green); }
 .action-btn.red { --accent: var(--red); }
-.action-btn.yellow { --accent: var(--yellow); }
+/* Outside GPU use, in the Router card's head: no taller than the title line, so the card's height holds. */
+.release-switch { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.54rem; opacity: 0.6; cursor: pointer; }
+.release-switch.on { color: var(--red); opacity: 1; }
+.release-switch input {
+  appearance: none; position: relative; margin: 0; width: 1.8rem; height: 1rem; border-radius: 1rem;
+  background: var(--surface2); cursor: pointer; transition: background-color 0.15s;
+}
+.release-switch input::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: calc(1rem - 4px); height: calc(1rem - 4px);
+  border-radius: 50%; background: var(--text); transition: transform 0.15s;
+}
+.release-switch input:checked { background: var(--red); }
+.release-switch input:checked::after { transform: translateX(0.8rem); }
+.release-switch input:disabled { opacity: 0.5; cursor: wait; }
+.release-switch input:focus-visible { outline: 2px solid var(--tertiary); outline-offset: 2px; }
 
 .spinner {
   width: 12px; height: 12px; flex-shrink: 0; display: inline-block;
@@ -106,22 +125,42 @@ body {
 
 /* Left stripe doubles as the load indicator: model color when loaded, grey
    when not. The same model color keys the name, the load button, and the
-   history table rows. */
+   history table rows. Every row has the same lines in every state, so a load
+   or an unload never moves the list. */
 .model-row {
-  flex-shrink: 0; display: flex; align-items: stretch; gap: 0.5rem;
+  flex-shrink: 0; display: flex; flex-direction: column; gap: 0.25rem;
   padding: 0.4rem 0.5rem; border-radius: 0.65rem; border-left: 3px solid transparent;
   background: color-mix(in srgb, var(--base) 85%, transparent);
 }
-.model-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.25rem; }
 .model-line { display: flex; align-items: center; gap: 0.4rem; min-width: 0; }
 .model-line.wrap { flex-wrap: wrap; }
 .model-name { font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gpu-group { display: inline-flex; align-items: center; gap: 0.25rem; flex-shrink: 0; }
 .gpu-label { font-size: 0.55rem; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.4; }
 
-/* One digit per physical GPU: its GPU color when the model is pinned to it,
-   grey when not. */
+/* The model's GPUs in their colors once it has some; "?" while it has no place. */
 .gpu-num { font-size: 0.62rem; font-weight: 600; line-height: 1; }
+.gpu-unknown { color: var(--overlay0); }
+
+/* Where it runs and what waits for it. */
+.row-fact { font-size: 0.62rem; color: var(--subtext0); white-space: nowrap; }
+.row-fact.hot { color: var(--yellow); font-weight: 600; }
+
+/* Rolling rates (fixed-width cells, so a number arriving moves nothing) and live slots. */
+.model-stats { font-size: 0.62rem; font-variant-numeric: tabular-nums; gap: 0.6rem; }
+.st { display: inline-flex; align-items: baseline; gap: 0.25rem; white-space: nowrap; }
+.st-k { font-size: 0.55rem; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.45; }
+.st-v { display: inline-block; min-width: 2.6em; text-align: right; font-weight: 600; }
+.slot-n { font-weight: 600; min-width: 1.1em; text-align: right; }
+.slot-n.idle { color: var(--overlay1); }
+.slot-n.reading { color: var(--sky); }
+.slot-n.generating { color: var(--green); }
+.info-btn {
+  margin-left: auto; flex-shrink: 0; display: inline-flex; padding: 0.15rem;
+  border: 0; border-radius: 0.4rem; background: none; color: var(--text); opacity: 0.55; cursor: pointer;
+}
+.info-btn:hover:not(:disabled), .info-btn.open { opacity: 1; background: var(--surface0); }
+.info-btn:disabled { opacity: 0.2; cursor: default; }
 
 /* Parsed name tags: param/active-param counts (colored) + descriptors (neutral). */
 .model-tag {
@@ -131,12 +170,19 @@ body {
 }
 
 .row-btn {
-  align-self: center; flex-shrink: 0; display: inline-flex; align-items: center;
-  padding: 0.25rem 0.6rem; font: inherit; font-size: 0.7rem; font-weight: 600;
+  margin-left: auto; flex-shrink: 0; display: inline-flex; align-items: center;
+  padding: 0.2rem 0.6rem; font: inherit; font-size: 0.7rem; font-weight: 600;
   border: 1px solid var(--surface2); border-radius: 0.5rem;
   background: transparent; color: var(--text); cursor: pointer;
 }
 .row-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* The replica popover: beside the model column, over the charts (app.js popStyle places it). */
+.rp-pop-backdrop { position: fixed; inset: 0; z-index: 1100; }
+.rp-pop {
+  position: fixed; overflow-y: auto; background: var(--mantle);
+  border: 1px solid var(--surface2); border-radius: 16px; box-shadow: 0 12px 34px rgba(0,0,0,0.25);
+}
 
 /* --- charts --- */
 

@@ -16,7 +16,7 @@ import pytest
 from core.harness import RouterProcess, llama_server, load_config, weights_path
 
 
-def _free_vram_mib() -> int | None:
+def _nvidia_free_vram_mib() -> int | None:
     """
     Reads the free memory of GPU 0 through nvidia-smi
 
@@ -35,6 +35,50 @@ def _free_vram_mib() -> int | None:
         return int(out.strip().splitlines()[0])
     except (IndexError, ValueError):
         return None
+
+
+def _amdgpu_free_vram_mib() -> int | None:
+    """
+    Reads the free VRAM of the first discrete amdgpu card from the driver's sysfs
+
+    The same ledger the router's AMDGPUMonitor uses: cards are ordered by PCI
+    slot, and an integrated GPU (no mem_info_vram_vendor, since it has no VRAM
+    chips of its own) is skipped, so "GPU 0" is the first discrete card, as it
+    is for ROCm and the router's own accounting.
+
+    Returns:
+        The free MiB, or None when no discrete amdgpu card is readable.
+    """
+    cards: list[tuple[str, Path]] = []
+    for card in Path("/sys/class/drm").glob("card[0-9]*"):
+        dev = card / "device"
+        driver = dev / "driver"
+        if not driver.exists() or driver.resolve().name != "amdgpu":
+            continue
+        if not (dev / "mem_info_vram_vendor").exists():
+            continue
+        cards.append((dev.resolve().name, dev))
+    for _slot, dev in sorted(cards):
+        try:
+            total = int((dev / "mem_info_vram_total").read_text())
+            used = int((dev / "mem_info_vram_used").read_text())
+        except (OSError, ValueError):
+            continue
+        return (total - used) // (1024 * 1024)
+    return None
+
+
+def _free_vram_mib() -> int | None:
+    """
+    Reads the free memory of GPU 0: nvidia-smi on NVIDIA, the amdgpu sysfs on AMD
+
+    Returns:
+        The free MiB, or None when neither source can read a GPU.
+    """
+    free = _nvidia_free_vram_mib()
+    if free is None:
+        free = _amdgpu_free_vram_mib()
+    return free
 
 
 def _port_free(host: str, port: int) -> bool:

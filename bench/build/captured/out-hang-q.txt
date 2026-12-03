@@ -1,0 +1,6 @@
+..
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! KeyboardInterrupt !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+/tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-p35/src/footprint/strata_log.py:93: KeyboardInterrupt
+(to show a full traceback on KeyboardInterrupt use --full-trace)
+2 passed in 30.01s
+exit 124

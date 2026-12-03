@@ -4,7 +4,8 @@ import * as api from './api.js';
 import * as charts from './charts.js';
 import { pal, modelColor, gpuColor, statusColors } from './colors.js';
 import { parseModel } from './models.js';
-import { fmtNum, formatTime } from './format.js';
+import { fmtNum, fmtRate, fmtMib, formatTime } from './format.js';
+import { renderReplicas, bindReplicas } from './replicas.js';
 
 const T = window.LRTheme;
 const { createApp, ref, reactive, computed, onMounted, onUnmounted, nextTick } = Vue;
@@ -31,8 +32,10 @@ createApp({
 
     const routerStatus = ref('unknown');
     const routerPorts = ref([]);
+    const gpuReleased = ref(false);
     const numGpus = ref(0);
-    const routerLoading = ref(null); // 'start' | 'stop' | 'restart' | null
+    const routerLoading = ref(null); // 'reload' | 'unload' | null
+    const routerResult = ref(null);  // the last action's outcome: { ok, text, full? }
     const models = ref([]);
     const gpus = ref([]);
     const history = ref([]);
@@ -40,6 +43,11 @@ createApp({
     const historySort = ref({ key: 'request_time', asc: false });
     const historyChartMode = ref('static');
     const loadingModels = reactive({});
+    // GET /status, polled every 2 s: each model's state, ports, queue and
+    // rolling rates, and every ready replica's live stats.
+    const live = ref({ models: {}, replicas: [] });
+    const pop = ref(null);       // the open replica popover: { model, style }
+    const popBody = ref(null);
 
     // How far back to load; null means the whole DB. The chart's zoom slider
     // refines within the loaded window.
@@ -96,23 +104,68 @@ createApp({
       return g ? g.name : '';
     }
 
-    // One dot per physical GPU (falling back to the model's own span when the
-    // total count is unknown), flagging the GPUs the model is pinned to.
-    function gpuDots(m) {
-      const assigned = new Set(m.gpus || []);
-      const total = numGpus.value || gpuLegend.value.length ||
-        ((m.gpus && m.gpus.length) ? Math.max(...m.gpus) + 1 : 0);
-      const out = [];
-      for (let g = 0; g < total; g++) {
-        out.push({ idx: g, assigned: assigned.has(g), color: gpuColor(g) });
-      }
-      return out;
+    // The model's GPUs once it has some: in their colors when ready, pulsing
+    // while it loads. An unloaded model has no place yet (the GPU is chosen
+    // when it loads), so the row shows the unknown glyph instead.
+    function gpuDots(m, state, row) {
+      if (state !== 'ready' && state !== 'loading') return [];
+      const gs = (row && row.gpus && row.gpus.length) ? row.gpus : (m.gpus || []);
+      return gs.map(g => ({ idx: g, color: gpuColor(g), pending: state === 'loading' }));
     }
 
-    // GPU digits: GPU color when the model is pinned to that GPU, grey when not.
-    function gpuNumStyle(d) {
-      return { color: d.assigned ? d.color : pal().overlay0 };
+    function slotCounts(reps) {
+      const c = { idle: 0, reading: 0, generating: 0 };
+      for (const r of reps) for (const i of ((r.stats && r.stats.slots) || {}).items || []) {
+        if (i.phase in c) c[i.phase]++;
+      }
+      return c;
     }
+
+    // The row's compact footprint, per replica, from /status's model `footprint` block: projected VRAM, the
+    // sampler's p95 and the correction, a null a dash. Measured p95 and the correction outlive the replica
+    // (the 2 h window, the EWMA), so a row with no replica ready (unloaded, or loading) dims them as history.
+    function footprintLine(fp, state) {
+      fp = fp || {};
+      return {
+        projected: fmtMib(fp.projected_vram_mib),
+        p95: fmtMib(fp.measured_vram_p95_mib),
+        correction: fp.correction == null ? '–' : '×' + Number(fp.correction).toFixed(2),
+        // the line is dimmed (no added text: the column is 268 px) while nothing serves and a window is kept
+        history: (state === 'unloaded' || state === 'loading') && fp.measured_vram_p95_mib != null,
+      };
+    }
+
+    // The model list with each row's live part merged in from /status.
+    const rows = computed(() => {
+      paletteTick.value;
+      const st = live.value;
+      return models.value.map(m => {
+        const row = (st.models || {})[m.id];
+        const state = row ? row.state : (m.loaded ? 'ready' : 'unloaded');
+        const reps = (st.replicas || []).filter(r => r.model === m.id);
+        const ports = row ? row.ports : [];
+        const recent = (row && row.recent) || {};
+        const engineQueued = reps.reduce((a, r) => a + ((r.stats && r.stats.queued) || 0), 0);
+        return {
+          ...m,
+          state,
+          loaded: state === 'ready',
+          loading: !!loadingModels[m.id],
+          engine: row ? row.engine : '',
+          gpuDots: gpuDots(m, state, row),
+          portText: ports.length ? `:${ports[0]}` + (ports.length > 1 ? ` +${ports.length - 1}` : '') : ':–',
+          queued: (row ? row.queued : 0) + engineQueued,
+          decode: fmtRate(recent.decode_tok_s),
+          prefill: fmtRate(recent.prefill_tok_s),
+          rateTitle: `Token-weighted over the last ${recent.decode_n || 0} timed requests (decode) and ` +
+                     `${recent.prefill_n || 0} that read a prompt past the cache (prefill)`,
+          // the footprint block of /status's model row, shown in every state (replicas.js's popover has the full one)
+          footprint: footprintLine(row && row.footprint, state),
+          replicas: reps.length,
+          slots: reps.length ? slotCounts(reps) : null,
+        };
+      });
+    });
 
     // Left stripe: model color when loaded, grey when not.
     function stripColor(m) {
@@ -169,6 +222,7 @@ createApp({
         const data = await api.getStatus();
         routerStatus.value = data.status;
         routerPorts.value = data.ports || [];
+        gpuReleased.value = !!data.gpu_released;
         if (data.num_gpus) numGpus.value = data.num_gpus;
       } catch {}
     }
@@ -178,7 +232,7 @@ createApp({
         const data = await api.getModels();
         const list = data.data || data.models || [];
         models.value = list.map(m => {
-          const parsed = parseModel(m.id);
+          const parsed = parseModel(m.id, m.param_tags || []);
           return {
             id: m.id,
             displayName: parsed.name,
@@ -196,10 +250,12 @@ createApp({
       } catch {}
     }
 
+    let cpu = null;
     async function fetchGpu() {
       try {
         const data = await api.getGpu();
         gpus.value = data.gpus || [];
+        cpu = data.cpu || null;
         updateGpuCharts();
       } catch {}
     }
@@ -228,21 +284,122 @@ createApp({
       updateHistoryChart();
     }
 
-    async function routerAction(action) {
+    // POST /router/reload's reply as one line: what changed, or why nothing did.
+    function describeReload(status, body) {
+      if (!body) return { ok: false, text: `reload failed: HTTP ${status}` };
+      if (body.error) {
+        // The loader's message is "<path>: invalid config" then the reasons; the reasons go first
+        // so the one-line card shows them, the file by its name, the whole message on hover.
+        const [head, ...rest] = body.error.message.split('\n');
+        const file = head.split('/').pop();
+        const text = rest.length ? `${rest.map(s => s.trim()).join('; ')} (${file})` : file;
+        return { ok: false, text, full: body.error.message };
+      }
+      const parts = [];
+      const list = (label, ids) => { if (ids && ids.length) parts.push(`${label} ${ids.join(', ')}`); };
+      list('reloaded', body.reloaded);
+      list('unloaded', body.unloaded.filter(m => !body.reloaded.includes(m)));
+      list('added', body.added);
+      list('removed', body.removed);
+      // Changed but not loaded: nothing to restart, the next load takes the new config.
+      list('changed', body.affected.filter(m => !body.unloaded.includes(m) && !body.removed.includes(m)));
+      list('[openai] only', body.openai_only);
+      list('leased', body.leased);
+      return { ok: true, text: parts.length ? `config reloaded: ${parts.join('; ')}` : 'config reloaded: no changes' };
+    }
+
+    async function routerAction(action, command, describe) {
       routerLoading.value = action;
-      try { await api.routerCommand(action); } catch {}
+      try {
+        const res = await api.routerCommand(command);
+        let body = null;
+        try { body = await res.json(); } catch {} // a proxy's 401 page, say
+        routerResult.value = describe(res.status, body);
+      } catch (e) {
+        routerResult.value = { ok: false, text: `${action} failed: ${e.message}` };
+      }
       await fetchStatus();
       await fetchModels();
       routerLoading.value = null;
     }
 
+    const reloadConfig = () => routerAction('reload', 'reload', describeReload);
+
+    // POST /router/restart: kills every replica, revokes every lease and fails
+    // the queued requests; the next request loads its model again.
+    function unloadAll() {
+      if (!confirm('Unload every model? Leases are revoked and queued requests fail.')) return;
+      routerAction('unload', 'restart', (status, body) => body && body.success
+        ? { ok: true, text: 'every model unloaded' }
+        : { ok: false, text: `unload failed: HTTP ${status}` });
+    }
+
+    // POST /router/release | reclaim: outside GPU use. Release unloads everything (as Unload All)
+    // and refuses every load and lease (503 gpu_released) until reclaimed, across router restarts.
+    function toggleRelease() {
+      if (gpuReleased.value) {
+        routerAction('release', 'reclaim', (status, body) => body && body.success
+          ? { ok: true, text: 'GPU reclaimed: models load on demand again' }
+          : { ok: false, text: `reclaim failed: HTTP ${status}` });
+        return;
+      }
+      if (!confirm('Release the GPU for outside use? Every model is unloaded, leases are revoked, and requests are refused until you reclaim it.')) return;
+      routerAction('release', 'release', (status, body) => body && body.success
+        ? { ok: true, text: 'GPU released: loads refused until reclaimed' }
+        : { ok: false, text: body && body.error ? body.error.message : `release failed: HTTP ${status}` });
+    }
+
     async function toggleModel(m) {
       loadingModels[m.id] = true;
-      m.loading = true;
       try { await api.modelAction(m.loaded ? 'unload' : 'load', m.id); } catch {}
       delete loadingModels[m.id];
-      await fetchModels();
+      await Promise.all([fetchModels(), fetchLive()]);
     }
+
+    async function fetchLive() {
+      try {
+        live.value = await api.getLive();
+        drawPop();
+      } catch {} // keep the last view; the router may be restarting
+    }
+
+    let liveTimer = null;
+    async function pollLive() {
+      await fetchLive();
+      liveTimer = setTimeout(pollLive, document.hidden ? 10000 : 2000);
+    }
+
+    // --- replica popover ---
+
+    // Beside the model column on a wide screen, level with the row; across
+    // the page when the columns stack.
+    function popStyle(rowEl) {
+      const vw = window.innerWidth, vh = window.innerHeight;
+      if (vw < 1024) return { left: '16px', right: '16px', top: '72px', maxHeight: `${vh - 88}px` };
+      const side = rowEl.closest('.col-side').getBoundingClientRect();
+      const left = side.right + 12;
+      const top = Math.max(72, Math.min(rowEl.getBoundingClientRect().top, vh - 320));
+      return { left: `${left}px`, top: `${top}px`, width: `${Math.min(780, vw - left - 16)}px`,
+               maxHeight: `${vh - top - 16}px` };
+    }
+
+    const bound = new WeakSet();
+    function drawPop() {
+      const el = popBody.value;
+      if (!pop.value || !el) return;
+      if (!bound.has(el)) { bindReplicas(el, drawPop); bound.add(el); }
+      renderReplicas(el, live.value, pop.value.model);
+    }
+
+    function openPop(m, ev) {
+      if (pop.value && pop.value.model === m.id) { closePop(); return; }
+      pop.value = { model: m.id, style: popStyle(ev.currentTarget.closest('.model-row')) };
+      nextTick(drawPop);
+    }
+
+    function closePop() { pop.value = null; }
+
+    function onKey(ev) { if (ev.key === 'Escape') closePop(); }
 
     async function resetHistory() {
       try { await api.clearHistory(); } catch {}
@@ -253,7 +410,7 @@ createApp({
 
     function updateGpuCharts() {
       if (!chartSet) return;
-      charts.renderGpu(chartSet.gpu, gpus.value);
+      charts.renderGpu(chartSet.gpu, gpus.value, cpu);
     }
 
     function updateHistoryChart() {
@@ -292,6 +449,8 @@ createApp({
       initCharts();
       await pollAll();
       pollTimer = setInterval(pollAll, 5000);
+      pollLive();
+      window.addEventListener('keydown', onKey);
       window.addEventListener('resize', () => {
         if (chartSet) Object.values(chartSet).forEach(c => c.resize());
       });
@@ -301,17 +460,20 @@ createApp({
 
     onUnmounted(() => {
       clearInterval(pollTimer);
+      clearTimeout(liveTimer);
+      window.removeEventListener('keydown', onKey);
       disposeCharts();
     });
 
     return {
       ui, themeNames, modeOptions, sizeOptions, swatchStyle, selectTheme, selectVariant, selectFontSize,
-      routerStatus, routerPorts, routerLoading, statusDotStyle, statusPulse,
-      models, gpus, gpuName,
-      gpuLegend, gpuDots, gpuNumStyle, stripColor, tagStyle, modelColor, gpuColor, toggleModel,
+      routerStatus, routerPorts, gpuReleased, toggleRelease, routerLoading, routerResult, statusDotStyle, statusPulse,
+      models, rows, gpus, gpuName,
+      gpuLegend, stripColor, tagStyle, modelColor, gpuColor, toggleModel,
+      pop, popBody, openPop, closePop,
       history, historyModel, historySort, historyChartMode, sortedHistory, historyStats,
       ranges: RANGES, historyRange, setHistoryRange, setChartMode,
-      fetchHistory, resetHistory, sortHistory, routerAction,
+      fetchHistory, resetHistory, sortHistory, reloadConfig, unloadAll,
       fmtNum, formatTime, pal_blue, pal_green,
       gpuChart, historyChart,
     };

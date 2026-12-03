@@ -1,0 +1,6 @@
+# ~/src/vendor/llama.cpp/build-vulkan/bin/llama-fit-params --model /srv/ai/models/peculiar-ragdoll/Nail-Qwen3.6-35B-A3B-GGUF-MTP/Nail-Qwen3.6-35B-A3B-MTP-UD-Q4_K_S.gguf -fa on -b 4096 -ub 2048 -c 400000 -np 3 -ctk q8_0 -ctv q8_0 --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0 --fit-print on 
+# env: CUDA_VISIBLE_DEVICES=0 HIP_VISIBLE_DEVICES=0 GGML_VK_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=GPU-645c02b6243db073
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+0.00.016.174 I llama_fit_params: printing estimated memory in MiB to stdout (device, model, context, compute) ...
+Vulkan0 19399 4340 2753 
+Host 515 0 553 

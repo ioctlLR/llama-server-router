@@ -1,0 +1,51 @@
+/* The dashboard's live replica panels (replicas.js): Strata's Monitor state card, badges, progress bars
+   and request table (serve/web/app.css and components.css; Strata 0.1.41, fb58e0db; MIT License,
+   Copyright (c) 2026 Niko1221 and the Strata contributors, see src/chat/assets/NOTICE.md), on the
+   /webui palette. */
+
+.replica-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 0.75rem; min-height: 0; }
+.rp-card { display: flex; flex-direction: column; gap: 0.5rem; padding: 0.75rem; border-radius: 12px;
+           background: var(--base); border: 1px solid color-mix(in srgb, var(--overlay0) 60%, transparent); min-width: 0; }
+.rp-head { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; min-width: 0; }
+.rp-model { font-weight: 600; color: var(--primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.rp-tag { font-size: 0.68rem; padding: 0.05rem 0.45rem; border-radius: 9999px; background: var(--surface1); color: var(--subtext0); }
+.rp-badges { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+.rp-badge { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; border-radius: 9999px;
+            font-size: 0.68rem; font-weight: 700; background: var(--surface0); color: var(--subtext0);
+            border: 1px solid var(--overlay0); }
+.rp-badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.rp-badges .rp-badge { opacity: .38; transition: opacity 160ms; }
+.rp-badges .rp-badge.on { opacity: 1; }
+.rp-badge--reading { background: color-mix(in srgb, var(--sky) 14%, transparent); color: var(--sky); border-color: transparent; }
+.rp-badge--generating { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--green); border-color: transparent; }
+.rp-badge--queued { background: color-mix(in srgb, var(--yellow) 14%, transparent); color: var(--yellow); border-color: transparent; }
+.rp-badge--error { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); border-color: transparent; }
+.rp-state, .rp-bar-row { display: flex; justify-content: space-between; gap: 0.75rem; font-size: 0.78rem; font-weight: 500;
+                         font-variant-numeric: tabular-nums; }
+.rp-progress { height: 6px; border-radius: 9999px; background: var(--surface0); overflow: hidden; }
+.rp-progress__bar { height: 100%; border-radius: inherit; background: var(--green); transition: width 160ms; }
+.rp-progress[data-tone="info"] .rp-progress__bar { background: var(--sky); }
+.rp-progress[data-tone="idle"] .rp-progress__bar { background: var(--overlay1); }
+.rp-stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 0.5rem; }
+.rp-stat { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; }
+.rp-stat__k { font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.6; }
+.rp-stat__v { font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.rp-stat__v small { font-size: 0.7rem; font-weight: 500; opacity: 0.6; margin-left: 3px; }
+.rp-stat__sub { font-size: 0.66rem; opacity: 0.55; min-height: 1em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rp-slots { display: flex; flex-direction: column; gap: 0.25rem; }
+.rp-totals { margin: 0; font-size: 0.72rem; }
+.rp-totals:empty { display: none; }
+.rp-sub { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-top: 0.25rem; }
+.rp-more { flex: none; border: 1px solid var(--surface2); border-radius: 9999px; }
+.rp-table-wrap { overflow-x: auto; }
+.rp-table { width: 100%; border-collapse: collapse; font-size: 0.72rem; font-variant-numeric: tabular-nums; }
+.rp-table th { text-align: left; font-weight: 500; font-size: 0.62rem; letter-spacing: .04em; text-transform: uppercase;
+               opacity: 0.6; padding: 4px 6px; border-bottom: 1px solid var(--overlay0); white-space: nowrap; }
+.rp-table td { padding: 4px 6px; border-bottom: 1px solid color-mix(in srgb, var(--overlay0) 35%, transparent); white-space: nowrap; }
+.rp-table .num { text-align: right; }
+.rp-facts { display: grid; grid-template-columns: max-content 1fr; gap: 0.15rem 0.75rem; margin: 0; font-size: 0.74rem; }
+.rp-facts dt { opacity: 0.6; }
+.rp-facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.rp-error { font-size: 0.74rem; color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent);
+            border-radius: 8px; padding: 0.4rem 0.6rem; overflow-wrap: anywhere; }
+.muted { opacity: 0.6; }

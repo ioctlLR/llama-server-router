@@ -1,0 +1,13 @@
+diff --git a/src/footprint/gguf_meta.py b/src/footprint/gguf_meta.py
+index 94dd1a0..6e5148c 100644
+--- a/src/footprint/gguf_meta.py
++++ b/src/footprint/gguf_meta.py
+@@ -383,7 +383,7 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
+     category = {"dense": 0, "expert": 0, "nextn": 0}
+     for name, nbytes in tensor_bytes.items():
+         i, _ = _block_and_component(name)
+-        if nextn and n_layer and i is not None and i >= n_layer - nextn:
++        if nextn and ".nextn." in name:
+             category["nextn"] += nbytes
+         elif "_exps" in name:
+             category["expert"] += nbytes

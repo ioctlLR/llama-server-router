@@ -1,0 +1,320 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index f39785a..71b6229 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -48,7 +48,7 @@ The modules under `src/`, wired together in `main.py`:
+   - **`replicas.py`**: `SchedulerState` (replicas by port, per-model times, `Placement`), `LlamaCppReplica | StrataReplica`, `Placement` (pins → masks, the Vulkan map per model's engine), `preset_ini` and the command builders. **Only the llama.cpp arm has `load()`** (the incremental `POST /models/load` + `/models` poll); Strata loads before it listens, so the type has no such operation and a call site cannot forget the difference.
+   - **`procs.py`**: `ProcessGroup`, built only with a `SignalMode` (`LEADER` for llama-server, `SESSION_GROUP` for Strata, whose engine is a child that would otherwise be orphaned with the model in VRAM). The same value sets `start_new_session` at spawn and chooses `killpg` at signal time. The child's stderr is piped through the router (echoed, so journald still gets it) and tailed; `last_error_line()` is what a load failure reports. `await_probe` polls a readiness probe under `asyncio.timeout`, racing each nap against the process's exit. `asyncio_spawner` is the production `Spawner`; tests inject a fake one. Exit is detected from the protocol's `process_exited`, not from asyncio's `Process.wait()`: that resolves only once every pipe has closed, and a descendant holding the piped stderr (a Strata engine) would otherwise hide its parent's death.
+   - **`rwlock.py`**: `AsyncRWLock` whose `acquire_*` return a `Lease`, the only thing that can release and only once; `GpuLocks` hands out one `GpuLease` per operation over a GPU set.
+-- **`api.py`**: FastAPI app. Custom endpoints (`/router/*` incl. `POST /router/reload`, `/models/load`, `/models/unload`, `/dash`, `/translate`, `/chat`, `/instance/{port}/*`, `/v1/models`, `/v1/models/{model}` — the single-model route is registered **before** the catch-all and answers OpenAI's 404 shape for unknown ids), a **`/webui` StaticFiles mount** (shared UI assets — see below), a **`/dash/assets` StaticFiles mount** (the dashboard's own CSS/JS under `src/dash/assets/`), plus a **catch-all `/{full_path}` proxy** that wraps every other request into an "envelope" dict and hands it to `router.add_request()`. The `/webui` mount is registered before the catch-all so its paths are served locally, not forwarded. `api.router`/`api.gpu_monitor`/etc. are module-level globals set by `main.py` at startup.
++- **`api.py`**: FastAPI app. Custom endpoints (`/router/*` incl. `POST /router/reload`, `/models/load`, `/models/unload`, `/dash`, `/translate`, `/chat`, `/instance/{port}/*`, `/v1/models`, `/v1/models/{model}` — the single-model route is registered **before** the catch-all and answers OpenAI's 404 shape for unknown ids), a **`/webui` StaticFiles mount** (shared UI assets — see below), a **`/dash/assets` StaticFiles mount** (the dashboard's own CSS/JS under `src/dash/assets/`), plus a **catch-all `/{full_path}` proxy** that wraps every other request into an "envelope" dict and hands it to `router.add_request()`. Before enqueueing, the catch-all fills the model's `[openai].reasoning_effort.default` into a Chat Completions or Responses body that names no effort or thinking switch of its own (`request_defaults.fill_reasoning_effort`, Strata's rule; read per request so a reload applies it; a rewritten body drops the client's `Content-Length`). The `/webui` mount is registered before the catch-all so its paths are served locally, not forwarded. `api.router`/`api.gpu_monitor`/etc. are module-level globals set by `main.py` at startup.
+ - **`monitor.py`**: `GPUMonitor` (NVML util/VRAM/temp/power history) and `StatusTimeline` (router status changes). Polled once/sec from a background task in `main.py`. Both keep a 2-hour rolling window. **`GPUMonitor` samples every detected NVIDIA GPU**, keeping a per-GPU history plus its enforced power limit (`.gpus` list, `.snapshot()` serializes it); `/router/gpu` returns `{gpus: [...]}` and the dashboard draws all GPUs merged — one line per GPU across four grids (util/VRAM/temp/power) sharing a zoom slider. `/router/status_timeline` still serves the timeline but the dashboard no longer renders it.
+ - **`translate/`**: self-contained translation feature (service + SPA + `languages.csv` + `prompt.txt`). Builds a 3-chunk message array designed for llama.cpp prompt caching, then routes it through the normal request queue.
+ - **`chat/`**: the `/chat` SPA — a themed shell (shared `/webui` design + a tab per live instance) that **embeds llama.cpp's own web UI in an iframe**, one per running `llama-server` replica, for quick tok/s testing (the real chat client lives elsewhere, e.g. LibreChat). Tabs are derived from `/router`'s `instances` map; each iframe loads **`/instance/{port}/`** — the `instance_proxy` route (`api.py`), a **same-origin pass-through proxy** that forwards straight to `http://127.0.0.1:{port}/…` and **bypasses `router.add_request`/the RWLock entirely** (it streams, so SSE tok/s tick live). Two constraints drive this shape, and both are load-bearing:
+diff --git a/README.md b/README.md
+index d96d44c..a80cbfc 100644
+--- a/README.md
++++ b/README.md
+@@ -177,6 +177,8 @@ A Strata model names its engine's own JSON instead of carrying `[args]`: `engine
+ 
+ `[args]` is llama.cpp's passthrough: any key llama-server accepts in a preset, as a string, number or bool. The router reads only `model`, `c`/`ctx-size`, `np`/`parallel`, `cram`/`cache-ram`, `ctk`/`ctv`, `mmproj`, `kv-unified-per-slot` and `n-predict`, after the engine's `defaults` merge under the model's keys. Each replica gets a generated preset INI that names its model and no other: the engine's `defaults` as `[*]` and the model's `[args]` as its section, the shape the old shared `presets.ini` had, so llama.cpp merges them by option itself (a model's `n-gpu-layers` beats the defaults' `ngl`). It lives in a temp directory removed when the router stops.
+ 
++`[openai].reasoning_effort.default` is applied, not only advertised. A Chat Completions request (`/v1/chat/completions`) that names no effort gets `reasoning_effort` set to it before forwarding, and a Responses request (`/v1/responses`) gets `reasoning.effort`. A request that names its own is left alone: `reasoning_effort`, `reasoning`, or a `chat_template_kwargs` `enable_thinking` / `reasoning_effort` switch (so turning thinking off is never overridden). Other endpoints, Anthropic's `/v1/messages` included, go as sent. The default is read per request, so a reload that changes it applies with no unload.
++
+ `env` (`[engines.<name>.env]`, string values) is for settings with no command-line flag. It is set on every process spawned for the engine, a Strata engine's `serve/server.py` included (and through it the engine child; the Strata JSON's own `env` stays the engine's), over the router's own environment. The per-replica masks are applied after it and always win, so `CUDA_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES` (and `GGML_VK_VISIBLE_DEVICES` on an engine with `vulkan_devices`) in `env` are a config error naming the key rather than a silent override. A variable such as `ROCR_VISIBLE_DEVICES` that a ROCm build needs can live in that engine's `env` instead of the system environment. The `--list-devices` startup log runs with the engine's `env`, so it shows what the replicas see.
+ 
+ **Config is validated at startup (breaking change).** An unknown or misspelled key anywhere but `[args]`, a value of the wrong type, an unknown `EVICTION_POLICY`, a model naming an engine that does not exist, a Strata JSON serving another `model_name`, or an `[args]` value llama.cpp's INI cannot carry (a `#`, `;` or newline) stops the router with a message naming the file and every bad key, and exit code 2.
+diff --git a/src/api.py b/src/api.py
+index 8460237..37be474 100755
+--- a/src/api.py
++++ b/src/api.py
+@@ -2,7 +2,7 @@ import asyncio
+ import json
+ import re
+ from pathlib import Path
+-from typing import TypedDict, cast
++from typing import Any, TypedDict, cast
+ 
+ import httpx
+ from fastapi import FastAPI, Request, HTTPException
+@@ -15,6 +15,7 @@ from monitor import GPUMonitor, StatusTimeline, GpuSnapshot
+ from translate.translate import TranslationService
+ import ollama_compat
+ import openai_spec
++import request_defaults
+ from footprint.sampler import FootprintSampler
+ 
+ app = FastAPI()
+@@ -769,8 +770,10 @@ async def proxy(full_path: str, request: Request):
+     }
+ 
+     # detect streaming: try to parse JSON and check "stream" field
++    parsed_body: Any = None
+     try:
+         parsed = cast(ProxyBody, json.loads(raw_body))
++        parsed_body = parsed
+         envelope["is_streaming"] = parsed.get("stream", False)
+         # include parsed model in envelope so the router can check it
+         if "model" in parsed:
+@@ -787,6 +790,15 @@ async def proxy(full_path: str, request: Request):
+     if not(requested_model is None) and not(requested_model in r.config.models):
+         return _model_not_found(requested_model)
+ 
++    # the model's default effort, unless the request names its own (read per request: a reload applies it)
++    if requested_model is not None:
++        filled = request_defaults.fill_reasoning_effort(f"/{full_path}", parsed_body,
++                                                        r.models_config.get(requested_model))
++        if filled is not None:
++            envelope["body"] = json.dumps(filled).encode()
++            # the client's Content-Length sized the old body; httpx sizes the new one
++            envelope["headers"] = {k: v for k, v in envelope["headers"].items() if k.lower() != "content-length"}
++
+     is_streaming = envelope.get("is_streaming", False)
+ 
+     # enqueue and await result
+diff --git a/src/request_defaults.py b/src/request_defaults.py
+new file mode 100644
+index 0000000..d070fdb
+--- /dev/null
++++ b/src/request_defaults.py
+@@ -0,0 +1,74 @@
++"""
++Fills a model's configured defaults into a request that leaves them out
++
++`[openai].reasoning_effort.default` is what /v1/models advertises; this makes it
++what a request gets when it names no effort of its own, instead of the chat
++template's default. The rule for "names one of its own" is Strata's for its
++shared default (serve/server.py): any effort or thinking switch the client set
++wins, `chat_template_kwargs.enable_thinking` included, so a request that turns
++thinking off is never handed an effort level.
++
++Only Chat Completions and Responses bodies are touched; anything else (an
++Anthropic /v1/messages body, whose `thinking` is a budget, not a level) reaches
++the engine as sent.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++CHAT_PATHS = frozenset({"/v1/chat/completions", "/chat/completions"})
++RESPONSES_PATHS = frozenset({"/v1/responses", "/responses"})
++
++
++def default_effort(model_cfg: dict[str, Any] | None) -> str | None:
++    """
++    The model's configured default effort
++
++    Args:
++        model_cfg: The model's [openai] table, as models_dict() hands it
++
++    Returns:
++        The default level, or None when the model sets none
++    """
++    effort = (model_cfg or {}).get("reasoning_effort")
++    default = effort.get("default") if isinstance(effort, dict) else None
++    return default if isinstance(default, str) and default else None
++
++
++def _names_thinking(body: dict[str, Any]) -> bool:
++    """True when the body sets an effort or a thinking switch itself (Strata's rule)"""
++    ctk = body.get("chat_template_kwargs")
++    ctk = ctk if isinstance(ctk, dict) else {}
++    return bool(body.get("reasoning_effort")) or bool(body.get("reasoning")) \
++        or "enable_thinking" in ctk or "reasoning_effort" in ctk
++
++
++def fill_reasoning_effort(path: str, body: Any, model_cfg: dict[str, Any] | None) -> dict[str, Any] | None:
++    """
++    The body with the model's default effort filled in, or None when nothing changes
++
++    Args:
++        path: The request path, without its query
++        body: The parsed JSON body
++        model_cfg: The model's [openai] table
++
++    Returns:
++        A new body when the default was filled in; None when the request names
++        its own, the model has no default, or the path or body is not one this fills
++    """
++    effort = default_effort(model_cfg)
++    if effort is None or not isinstance(body, dict):
++        return None
++    if path in CHAT_PATHS:
++        if _names_thinking(body):
++            return None
++        return {**body, "reasoning_effort": effort}
++    if path in RESPONSES_PATHS:
++        reasoning = body.get("reasoning")
++        if reasoning is None:
++            return {**body, "reasoning": {"effort": effort}}
++        if isinstance(reasoning, dict) and not reasoning.get("effort"):
++            return {**body, "reasoning": {**reasoning, "effort": effort}}
++        return None
++    return None
+diff --git a/tests/contract/test_default_reasoning_effort.py b/tests/contract/test_default_reasoning_effort.py
+new file mode 100644
+index 0000000..293784e
+--- /dev/null
++++ b/tests/contract/test_default_reasoning_effort.py
+@@ -0,0 +1,64 @@
++"""
++A request that names no reasoning effort reaches the engine with the model's default
++
++`[openai].reasoning_effort.default` used to be advertised only. The catch-all
++now fills it into the forwarded body (dropping the client's Content-Length, so
++the rewritten body arrives whole), leaves a request that names its own effort
++or thinking switch as it was, and reads the config per request, so a reload
++that changes the default applies without unloading the model.
++"""
++
++from pathlib import Path
++from typing import Any
++
++import httpx
++import pytest
++
++from core import tomlw
++from core.fake_boot import boot_router, fake_cfg
++
++pytestmark = pytest.mark.contract
++
++M0 = "FakeModel0-p2"
++
++
++def effort_cfg(default: str) -> dict[str, Any]:
++    return {"options": ["low", "medium", "xhigh"], "default": default}
++
++
++def received(proc: Any, **extra: Any) -> Any:
++    resp = httpx.post(f"{proc.base_url}/v1/chat/completions",
++                      json={"model": M0, "messages": [{"role": "user", "content": "ping"}], **extra},
++                      timeout=60.0)
++    assert resp.status_code == 200, proc.tail_log()
++    return resp.json()["fake_received"]["reasoning_effort"]
++
++
++def test_the_default_effort_is_filled_in_and_follows_a_reload(tmp_path: Path) -> None:
++    def patch(_router: Path, models: Path) -> None:
++        tomlw.edit(models / f"{M0}.toml",
++                   lambda d: d.setdefault("openai", {}).__setitem__("reasoning_effort", effort_cfg("xhigh")))
++
++    proc = boot_router(tmp_path, fake_cfg(), patch)
++    try:
++        assert received(proc) == "xhigh"
++        assert received(proc, reasoning_effort="low") == "low"
++        assert received(proc, chat_template_kwargs={"enable_thinking": False}) is None
++
++        models = tmp_path / "models"
++        tomlw.edit(models / f"{M0}.toml",
++                   lambda d: d["openai"].__setitem__("reasoning_effort", effort_cfg("medium")))
++        reload = httpx.post(f"{proc.base_url}/router/reload", timeout=60.0)
++        assert reload.status_code == 200, proc.tail_log()
++        assert reload.json()["unloaded"] == [], "an [openai] edit unloaded the model"
++        assert received(proc) == "medium"
++    finally:
++        proc.stop()
++
++
++def test_a_model_without_a_default_gets_nothing_filled_in(tmp_path: Path) -> None:
++    proc = boot_router(tmp_path, fake_cfg())
++    try:
++        assert received(proc) is None
++    finally:
++        proc.stop()
+diff --git a/tests/fake/llama_server.py b/tests/fake/llama_server.py
+index ab28f60..7d47053 100644
+--- a/tests/fake/llama_server.py
++++ b/tests/fake/llama_server.py
+@@ -238,7 +238,9 @@ def create_app(preset_path: str | None, autoload: bool = True) -> FastAPI:
+         return {"id": ident, "object": "chat.completion", "created": CREATED, "model": model,
+                 "choices": [{"index": 0, "logprobs": None, "finish_reason": "stop",
+                              "message": {"role": "assistant", "content": content}}],
+-                "usage": usage, "timings": timings}
++                "usage": usage, "timings": timings,
++                # what the router forwarded, for tests of the fields it fills in
++                "fake_received": {"reasoning_effort": body.get("reasoning_effort")}}
+ 
+     @app.get("/props")
+     async def props(model: str | None = None):
+diff --git a/tests/unit/test_request_defaults.py b/tests/unit/test_request_defaults.py
+new file mode 100644
+index 0000000..f612e6c
+--- /dev/null
++++ b/tests/unit/test_request_defaults.py
+@@ -0,0 +1,75 @@
++"""
++The model's default reasoning effort is filled into a request that names none
++
++`request_defaults.fill_reasoning_effort` returns the body to forward, or None
++when the request goes as sent: it names an effort or a thinking switch of its
++own (Strata's rule), the model has no default, or the path or body is not a
++Chat Completions or Responses one.
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from request_defaults import default_effort, fill_reasoning_effort
++
++pytestmark = pytest.mark.unit
++
++CFG = {"reasoning_effort": {"options": ["low", "medium", "xhigh"], "default": "xhigh"}}
++MSG = [{"role": "user", "content": "hi"}]
++
++
++@pytest.mark.parametrize("path", ["/v1/chat/completions", "/chat/completions"])
++def test_chat_without_an_effort_gets_the_default(path: str) -> None:
++    body = {"model": "m", "messages": MSG}
++    assert fill_reasoning_effort(path, body, CFG) == {"model": "m", "messages": MSG, "reasoning_effort": "xhigh"}
++    assert "reasoning_effort" not in body, "the caller's body was mutated"
++
++
++@pytest.mark.parametrize("own", [
++    {"reasoning_effort": "low"},
++    {"reasoning_effort": "none"},
++    {"reasoning": {"effort": "low"}},
++    {"chat_template_kwargs": {"enable_thinking": False}},
++    {"chat_template_kwargs": {"reasoning_effort": "medium"}},
++])
++def test_chat_that_names_its_own_effort_or_switch_goes_as_sent(own: dict) -> None:
++    assert fill_reasoning_effort("/v1/chat/completions", {"model": "m", "messages": MSG, **own}, CFG) is None
++
++
++@pytest.mark.parametrize("empty", [{"reasoning_effort": None}, {"reasoning_effort": ""},
++                                   {"chat_template_kwargs": {"other": 1}}])
++def test_chat_with_an_empty_effort_or_unrelated_kwargs_gets_the_default(empty: dict) -> None:
++    out = fill_reasoning_effort("/v1/chat/completions", {"model": "m", **empty}, CFG)
++    assert out is not None and out["reasoning_effort"] == "xhigh"
++
++
++@pytest.mark.parametrize("path", ["/v1/responses", "/responses"])
++def test_responses_without_reasoning_gets_the_default_effort(path: str) -> None:
++    assert fill_reasoning_effort(path, {"model": "m", "input": "hi"}, CFG)["reasoning"] == {"effort": "xhigh"}
++
++
++def test_responses_keeps_its_reasoning_options_and_adds_the_effort() -> None:
++    out = fill_reasoning_effort("/v1/responses", {"model": "m", "reasoning": {"summary": "auto"}}, CFG)
++    assert out["reasoning"] == {"summary": "auto", "effort": "xhigh"}
++
++
++def test_responses_with_its_own_effort_goes_as_sent() -> None:
++    assert fill_reasoning_effort("/v1/responses", {"model": "m", "reasoning": {"effort": "low"}}, CFG) is None
++
++
++@pytest.mark.parametrize("path", ["/v1/messages", "/v1/completions", "/props", "/v1/embeddings"])
++def test_other_paths_go_as_sent(path: str) -> None:
++    assert fill_reasoning_effort(path, {"model": "m"}, CFG) is None
++
++
++@pytest.mark.parametrize("cfg", [None, {}, {"reasoning_effort": {"options": ["low"]}},
++                                 {"reasoning_effort": {"options": ["low"], "default": None}}])
++def test_a_model_with_no_default_fills_nothing(cfg: dict | None) -> None:
++    assert default_effort(cfg) is None
++    assert fill_reasoning_effort("/v1/chat/completions", {"model": "m"}, cfg) is None
++
++
++@pytest.mark.parametrize("body", [None, [], "text", 3])
++def test_a_body_that_is_not_an_object_goes_as_sent(body: object) -> None:
++    assert fill_reasoning_effort("/v1/chat/completions", body, CFG) is None

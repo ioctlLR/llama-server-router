@@ -1,0 +1,21 @@
+diff --git a/src/footprint/gguf_meta.py b/src/footprint/gguf_meta.py
+index 94dd1a0..e899d89 100644
+--- a/src/footprint/gguf_meta.py
++++ b/src/footprint/gguf_meta.py
+@@ -288,15 +288,7 @@ def read_gguf_meta(path: Path | str) -> GGUFMeta:
+ 
+     tensor_bytes: dict[str, int] = _gap_bytes(first.tensors, first.data_start,
+                                              st.st_size)
+-    for shard in files[1:]:
+-        shard_st = shard.stat()  # FileNotFoundError if a shard is absent
+-        if not stat.S_ISREG(shard_st.st_mode):
+-            raise ValueError(f"{shard}: not a GGUF file (not a regular file)")
+-        shard_size = shard_st.st_size
+-        with open(shard, "rb") as f:
+-            head = _read_header(f, str(shard), shard_size)
+-            tensor_bytes.update(_gap_bytes(head.tensors, head.data_start,
+-                                           shard_size))
++    # a split model is read from its first shard
+ 
+     # split.tensors.count is the whole model's tensor count, written by
+     # gguf-split into every shard (tools/gguf-split/gguf-split.cpp:245). A

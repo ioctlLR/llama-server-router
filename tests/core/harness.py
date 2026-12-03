@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -19,8 +20,25 @@ from typing import Any, BinaryIO
 
 import httpx
 
+from core import tomlw
+
+# The router's API key (P2.8-3), for a router started with a keys file; the GPU tier's own router has none
+ROUTER_HEADERS = {"Authorization": f"Bearer {os.environ['ROUTER_API_KEY']}"} if os.environ.get("ROUTER_API_KEY") else {}
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = REPO_ROOT / "tests" / "configs.toml"
+
+
+def free_port() -> int:
+    """
+    Asks the OS for a port nobody is listening on
+
+    Returns:
+        The port number, free at call time (bind-then-release).
+    """
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def load_config() -> dict[str, Any]:
@@ -107,72 +125,57 @@ def llama_server(cfg: dict[str, Any]) -> str:
     Returns:
         The path the generated router config will spawn.
     """
-    return os.environ.get("LLAMA_SERVER", str(cfg["Router"]["llama_server"]))
-
-
-def _ini_value(value: bool | int | float | str) -> str:
-    """
-    Renders one preset value the way llama.cpp's INI parser expects it
-
-    Args:
-        value: A bool, number or string from the test configuration.
-
-    Returns:
-        The string written to the right of the equals sign.
-    """
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
+    return os.path.expanduser(os.environ.get("LLAMA_SERVER", str(cfg["Router"]["llama_server"])))
 
 
 def write_configs(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path]:
     """
-    Writes the router JSON and the llama.cpp presets INI the test router boots from
+    Writes the router.toml and the models/<id>.toml files the test router boots from
 
     Each model is emitted once per slot count, so changing the slot count is a
-    model swap and never an edit to a file a live process already read.
+    model swap and never an edit to a file a live process already read. One
+    llama.cpp engine, "llama", carries the [Presets] keys as its defaults.
 
     Args:
         cfg: The parsed test configuration.
-        work_dir: The directory both generated files land in.
+        work_dir: The directory both land in (models/ beneath it).
 
     Returns:
-        The (config.json, presets.ini) paths.
+        The (router.toml, models directory) paths.
     """
     slot_counts = sorted(set(int(n) for n in cfg["Models"]["slot_counts"]))
-    llm: dict[str, Any] = {}
-    sections: list[tuple[str, dict[str, Any]]] = []
+    models_dir = work_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    for stale in models_dir.glob("*.toml"):
+        stale.unlink()
     for index in (0, 1):
         model = cfg["Models"][f"model_{index}"]
         for slots in slot_counts:
             name = model_id(cfg, index, slots)
-            llm[name] = {"num_instance": 1, "gpus": list(model["gpus"])}
-            sections.append((name, {
-                "model": str(weights_path(cfg, index)),
-                "c": int(cfg["Models"]["per_slot_ctx"]) * slots,
-                "b": int(model["b"]),
-                "ub": int(model["ub"]),
-                "parallel": slots,
-            }))
+            tomlw.write(models_dir / f"{name}.toml", {
+                "engine": "llama",
+                "gpus": list(model["gpus"]),
+                "instances": 1,
+                "args": {
+                    "model": str(weights_path(cfg, index)),
+                    "c": int(cfg["Models"]["per_slot_ctx"]) * slots,
+                    "b": int(model["b"]),
+                    "ub": int(model["ub"]),
+                    "parallel": slots,
+                },
+            })
 
-    router_config = {
-        "LLM": llm,
-        "ROUTER": cfg["Router"]["settings"],
-        "API-port": int(cfg["Router"]["api_port"]),
-        "LLM-base-port": int(cfg["Router"]["llm_base_port"]),
-        "llama-server-executable": llama_server(cfg),
-    }
-    config_path = work_dir / "config.json"
-    config_path.write_text(json.dumps(router_config, indent=2) + "\n")
-
-    lines = ["[*]"]
-    lines += [f"{key} = {_ini_value(value)}" for key, value in cfg["Presets"].items()]
-    for name, section in sections:
-        lines += ["", f"[{name}]"]
-        lines += [f"{key} = {_ini_value(value)}" for key, value in section.items()]
-    presets_path = work_dir / "presets.ini"
-    presets_path.write_text("\n".join(lines) + "\n")
-    return config_path, presets_path
+    router_path = tomlw.write(work_dir / "router.toml", {
+        "router": {
+            "api_port": int(cfg["Router"]["api_port"]),
+            "llm_base_port": int(cfg["Router"]["llm_base_port"]),
+            **cfg["Router"]["settings"],
+        },
+        "engines": {
+            "llama": {"type": "llama.cpp", "binary": llama_server(cfg), "defaults": dict(cfg["Presets"])},
+        },
+    })
+    return router_path, models_dir
 
 
 class RouterProcess:
@@ -199,15 +202,15 @@ class RouterProcess:
 
     def start(self) -> None:
         """
-        Generates the config pair, spawns the router and waits for its API
+        Generates the router.toml and model files, spawns the router and waits for its API
 
         Raises:
             RuntimeError: If the router exits early or never answers /router.
         """
-        config_path, presets_path = write_configs(self.cfg, self.work_dir)
+        router_path, models_dir = write_configs(self.cfg, self.work_dir)
         env = dict(os.environ)
-        env["ROUTER_CONFIG_PATH"] = str(config_path)
-        env["LLAMA_PRESETS_PATH"] = str(presets_path)
+        env["ROUTER_CONFIG_PATH"] = str(router_path)
+        env["MODELS_DIR"] = str(models_dir)
         env["ROUTER_HOST"] = self.host
         env["HISTORY_DB_PATH"] = str(self.work_dir / "monitor" / "history.db")
         self._log = open(self.log_path, "wb")
@@ -229,12 +232,13 @@ class RouterProcess:
             RuntimeError: If the router exits early or never becomes reachable.
         """
         deadline = time.monotonic() + float(self.cfg["Router"]["startup_timeout"])
-        with httpx.Client() as client:
+        with httpx.Client(headers=ROUTER_HEADERS) as client:
             while time.monotonic() < deadline:
                 if self._proc is not None and self._proc.poll() is not None:
                     raise RuntimeError(f"router exited during startup\n{self.tail_log()}")
                 try:
-                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code == 200:
+                    # a 401 is a router with a keys file answering: up, whatever key this run holds
+                    if client.get(f"{self.base_url}/router", timeout=2.0).status_code in (200, 401):
                         return
                 except httpx.HTTPError:
                     pass
@@ -425,7 +429,7 @@ async def stream_chat(
     record = StreamRecord(index=index, model=model, prompt=prompt)
     record.t_send = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, headers=ROUTER_HEADERS) as client:
             async with client.stream(
                 "POST", f"{base_url}/v1/chat/completions", json=body
             ) as resp:
@@ -455,7 +459,7 @@ async def router_state(base_url: str) -> dict[str, Any]:
     Returns:
         The parsed /router body.
     """
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, headers=ROUTER_HEADERS) as client:
         resp = await client.get(f"{base_url}/router")
         resp.raise_for_status()
         return resp.json()
@@ -473,7 +477,7 @@ async def load_model(base_url: str, model: str, timeout: float) -> None:
     Raises:
         RuntimeError: If the router reports the load failed.
     """
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, headers=ROUTER_HEADERS) as client:
         resp = await client.post(f"{base_url}/models/load", json={"model": model})
     if resp.status_code != 200 or not resp.json().get("success"):
         raise RuntimeError(f"loading {model} failed: HTTP {resp.status_code} {resp.text[:400]}")
@@ -488,7 +492,7 @@ async def unload_model(base_url: str, model: str, timeout: float) -> None:
         model: The model id to evict.
         timeout: Seconds allowed for the unload.
     """
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, headers=ROUTER_HEADERS) as client:
         await client.post(f"{base_url}/models/unload", json={"model": model})
 
 
@@ -510,62 +514,69 @@ async def replica_port(base_url: str, model: str) -> int | None:
 
 def _busy(slot: dict[str, Any]) -> bool:
     """
-    Decides whether one slot from llama.cpp's /slots is generating
+    Decides whether one slot from GET /status is generating
 
     Args:
-        slot: One entry of the /slots array.
+        slot: One entry of a replica's stats.slots.items.
 
     Returns:
         True while the slot holds a task.
     """
-    if "is_processing" in slot:
-        return bool(slot["is_processing"])
-    return int(slot.get("state", 0)) != 0
+    return bool(slot.get("busy"))
 
 
 async def slots_snapshot(
-    client: httpx.AsyncClient, port: int, model: str
+    client: httpx.AsyncClient, base_url: str, port: int | None, model: str
 ) -> list[dict[str, Any]] | None:
     """
-    Reads one replica's slot array, which is keyed by model on this llama.cpp build
+    Reads one replica's slots from the router's GET /status
 
-    The spawned process is llama.cpp's own router, so /slots without a model name
-    is a 400 and the reply describes the child that actually holds the weights.
+    A replica refuses a request without the router's key, which only the
+    router holds, so the slots come from the stats the router reads itself
+    (replicas[].stats.slots.items: id, n_ctx, busy, phase, ...). The replica
+    is the one on port, or the first of model's when port is None. The router
+    caches a replica's stats for a second, so a faster poll sees repeats.
 
     Args:
         client: The client used for the probe.
-        port: The replica's port.
+        base_url: The router's API root.
+        port: The replica's port, or None for any replica of model.
         model: The model id whose slots to read.
 
     Returns:
-        The slot entries, or None when the endpoint does not answer.
+        The slot entries, or None when the replica is not ready or reports none.
     """
     try:
-        resp = await client.get(f"http://127.0.0.1:{port}/slots", params={"model": model})
+        resp = await client.get(f"{base_url}/status")
     except httpx.HTTPError:
         return None
     if resp.status_code != 200:
         return None
     try:
-        slots = resp.json()
+        replicas = resp.json().get("replicas") or []
     except json.JSONDecodeError:
         return None
-    return slots if isinstance(slots, list) and slots else None
+    replica = next((r for r in replicas if r.get("model") == model
+                    and (port is None or r.get("port") == port)), None)
+    slots = ((replica or {}).get("stats") or {}).get("slots") or {}
+    items = slots.get("items")
+    return items if isinstance(items, list) and items else None
 
 
-async def slot_count(port: int, model: str) -> int | None:
+async def slot_count(base_url: str, port: int, model: str) -> int | None:
     """
     Reads how many server slots one replica actually came up with
 
     Args:
+        base_url: The router's API root.
         port: The replica's port.
         model: The model id whose slots to count.
 
     Returns:
         The slot count, or None when the replica does not report them.
     """
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        slots = await slots_snapshot(client, port, model)
+    async with httpx.AsyncClient(timeout=5.0, headers=ROUTER_HEADERS) as client:
+        slots = await slots_snapshot(client, base_url, port, model)
     return len(slots) if slots is not None else None
 
 
@@ -575,9 +586,11 @@ class SlotMonitor:
 
     A router that serializes leaves one slot busy while the rest sit idle, so
     this separates a stalled queue from a replica that only has one slot.
+    It reads GET /status (slots_snapshot), whose stats are at most a second old.
     """
 
-    def __init__(self, port: int | None, model: str, interval: float = 0.1) -> None:
+    def __init__(self, base_url: str, port: int | None, model: str, interval: float = 0.1) -> None:
+        self.base_url = base_url
         self.port = port
         self.model = model
         self.interval = interval
@@ -592,9 +605,9 @@ class SlotMonitor:
         """Polls the replica until the block it guards exits."""
         if self.port is None:
             return
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(headers=ROUTER_HEADERS) as client:
             while True:
-                slots = await slots_snapshot(client, self.port, self.model)
+                slots = await slots_snapshot(client, self.base_url, self.port, self.model)
                 if slots is not None:
                     busy = sum(1 for slot in slots if _busy(slot))
                     self.available = True

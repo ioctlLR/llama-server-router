@@ -1,0 +1,37 @@
+diff --git a/src/footprint/measure.py b/src/footprint/measure.py
+index 77013e1..35f024a 100644
+--- a/src/footprint/measure.py
++++ b/src/footprint/measure.py
+@@ -31,7 +31,7 @@ PROC_ROOT = Path("/proc")
+ # state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime ...
+ _STAT_MINLEN = 10
+ _STAT_PPID = 1
+-_STAT_MINFLT = 7
++_STAT_MINFLT = 8
+ _STAT_MAJFLT = 9
+ 
+ # smaps_rollup values carry a " kB" suffix
+@@ -72,7 +72,7 @@ def _stat_tail(proc_root: Path, pid: int) -> list[str] | None:
+         raw = (proc_root / str(pid) / "stat").read_bytes()
+     except OSError:
+         return None
+-    tail = raw.rpartition(b") ")[2]
++    tail = raw.partition(b") ")[2]
+     try:
+         fields = tail.decode("ascii").split()
+     except UnicodeDecodeError:
+@@ -182,13 +182,13 @@ def vram_bytes(pids: list[int], proc_root: str | Path = PROC_ROOT) -> dict:
+     for pid in pids:
+         for pdev, client_id, c_vram, c_gtt in _drm_clients(proc_root, pid):
+             key = (pdev, client_id)
++            per_pdev[pdev] = per_pdev.get(pdev, 0) + c_vram
+             if key in seen:
+                 duplicates += 1
+                 continue
+             seen.add(key)
+             vram += c_vram
+             gtt += c_gtt
+-            per_pdev[pdev] = per_pdev.get(pdev, 0) + c_vram
+     return {"vram_bytes": vram, "gtt_bytes": gtt, "per_pdev": per_pdev,
+             "duplicates_dropped": duplicates}
+ 

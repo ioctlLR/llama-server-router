@@ -1,0 +1,35 @@
+diff --git a/src/api.py b/src/api.py
+index 0d8d63e..fc7b742 100755
+--- a/src/api.py
++++ b/src/api.py
+@@ -104,7 +104,7 @@ ROUTE_AUTH: dict[str, auth.RouteAuth] = {
+     "/webui": auth.OPEN, "/dash/assets": auth.OPEN, "/chat/assets": auth.OPEN,
+     "/health": auth.OPEN, "/v1/health": auth.OPEN,
+     "/router/start": auth.ADMIN, "/router/stop": auth.ADMIN, "/router/restart": auth.ADMIN,
+-    "/router/reload": auth.ADMIN, "/router/reset_history": auth.ADMIN,
++    "/router/reload": auth.ADMIN, "/router/reset_history": auth.CLIENT,
+     "/models/load": auth.ADMIN, "/models/unload": auth.ADMIN,
+     "/router": auth.CLIENT, "/router/models": auth.CLIENT, "/router/gpu": auth.CLIENT,
+     "/router/status_timeline": auth.CLIENT, "/router/history": auth.CLIENT, "/router/loads": auth.CLIENT,
+@@ -598,7 +598,7 @@ def page_response(page: str, missing: str) -> HTMLResponse:
+     if not html_path.exists():
+         raise HTTPException(status_code=404, detail=missing)
+     title = router.config.router.ui_title if router is not None else DEFAULT_UI_TITLE
+-    return HTMLResponse(html_path.read_text().replace(TITLE_PLACEHOLDER, html.escape(title)))
++    return HTMLResponse(html_path.read_text().replace(TITLE_PLACEHOLDER, title))
+ 
+ # Dashboard
+ 
+diff --git a/src/auth.py b/src/auth.py
+index 1885a7f..59dea77 100644
+--- a/src/auth.py
++++ b/src/auth.py
+@@ -80,7 +80,7 @@ def cross_site(headers: list[tuple[bytes, bytes]] | tuple[tuple[bytes, bytes], .
+         elif name == b"host":
+             host = value.decode("latin-1")
+     if fetch_site is not None:
+-        return None if fetch_site in ("same-origin", "none") else f"Sec-Fetch-Site: {fetch_site}"
++        return None if fetch_site in ("same-origin", "same-site", "none") else f"Sec-Fetch-Site: {fetch_site}"
+     if origin is None:
+         return None
+     o_scheme, sep, o_host = origin.partition("://")

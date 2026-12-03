@@ -1,19 +1,33 @@
-result
-result-*
 __pycache__/
 *.pyc
 
-# docker deployment dirs (created at deploy time; see README "Usage with Docker")
-/models/
+# deployment dirs (created at deploy time; run.sh reads configs/ and writes webui/)
 /configs/
 /webui/
-# local deploy override (host-specific mounts); ship the .example instead
-/docker-compose.override.yml
 .venv/
-.direnv/
 
 # benchmark outputs (instance-specific, regenerable via scripts/)
 /outputs/
 
 # pytest state (tests/pytest.ini keeps rootdir in tests/)
 .pytest_cache/
+.hypothesis/
+
+# run.sh's log
+/router.log
+
+# local tool state
+.claude/
+.unipi/
+.esa/
+
+# fiction bench items: built from a private manuscript, kept out of the repo
+/bench/items/fiction/
+/bench/build/fiction/build.py
+/bench/build/fiction/texts/
+
+# run logs and one-off drivers, kept local
+/bench/agentic/queues/*.q.log
+/bench/rerun-q4.sh
+/bench/run-q4-effort.sh
+/docs/alt27B.md

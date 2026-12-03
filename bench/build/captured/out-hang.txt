@@ -1,0 +1,16 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0 -- ~/src/vendor/llama-server-router/.venv/bin/python
+hypothesis profile 'default'
+rootdir: /tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-p35/tests
+configfile: pytest.ini
+plugins: anyio-4.15.1, hypothesis-6.168.5
+collecting ... collected 15 items
+
+tests/unit/test_strata_log.py::test_swift_real_log PASSED                [  6%]
+tests/unit/test_strata_log.py::test_low_log PASSED                       [ 13%]
+tests/unit/test_strata_log.py::test_reserve_adapted_log 
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! KeyboardInterrupt !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+/tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-p35/src/footprint/strata_log.py:93: KeyboardInterrupt
+(to show a full traceback on KeyboardInterrupt use --full-trace)
+============================== 2 passed in 29.98s ==============================

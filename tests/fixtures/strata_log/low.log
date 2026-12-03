@@ -1,0 +1,14 @@
+[strata] 2026-10-18 09:00:01 engine started: /opt/strata/engine/strata --serve --pack /srv/ai/strata-data/packs/swift-iq3_s --expert-cache auto --prefill auto --max-context 50000 --kv int8 --vram-reserve-mib 620
+strata generate: GPU 0: AMD Radeon AI PRO R9700 (gfx1201)
+strata generate: expert cache auto: 25.91 GiB free, 620 MiB reserved (+218 MiB for the draft head) -> 10117 slots
+strata generate: expert cache 13215 slots, 25.09 GiB of VRAM; policy is
+strata generate: session is up (engine 0.1.41)
+strata serve: 510 MiB of VRAM free with everything loaded
+strata serve: decode expert cache hit rate: 93.9% (13975 hits / 14880 lookups)
+[strata] 2026-10-18 09:10:42 engine started: /opt/strata/engine/strata --serve --pack /srv/ai/strata-data/packs/swift-iq3_s --expert-cache auto --prefill auto --max-context 50000 --kv int8 --vram-reserve-mib 300
+strata generate: GPU 0: AMD Radeon AI PRO R9700 (gfx1201)
+strata generate: expert cache auto: 25.91 GiB free, 300 MiB reserved (+218 MiB for the draft head) -> 10241 slots
+strata generate: expert cache 13377 slots, 25.40 GiB of VRAM; policy is
+strata generate: session is up (engine 0.1.41)
+strata serve: 190 MiB of VRAM free with everything loaded - LOW: requests may stall; add --vram-reserve-mib 622 to the config's args (or lower --max-context)
+strata serve: decode expert cache hit rate: 94.1% (14003 hits / 14880 lookups)

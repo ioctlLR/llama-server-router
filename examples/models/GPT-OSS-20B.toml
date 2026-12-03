@@ -1,0 +1,11 @@
+engine = "vulkan"
+gpus = [0, 1]
+instances = 1
+
+[args]
+model = "/models/gpt-oss-20b-F16.gguf"
+c = 131072
+b = 16384
+ub = 1024
+parallel = 4
+

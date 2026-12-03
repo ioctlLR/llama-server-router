@@ -1,0 +1,26 @@
+# User unit for a checkout in /opt/llama-server-router. Install:
+#   cp examples/llama-server-router.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now llama-server-router
+# Starting at boot without a login needs `loginctl enable-linger $USER`.
+[Unit]
+Description=llama-server-router
+
+[Service]
+Type=simple
+# ROCR_VISIBLE_DEVICES (run.sh refuses to start without it), HF_HOME.
+EnvironmentFile=/etc/environment
+# The journal has the log; run.sh's tee would only duplicate it.
+Environment=ROUTER_LOG=
+ExecStart=/opt/llama-server-router/run.sh
+# run.sh execs python, so MAINPID is the router; stdin is /dev/null, so SIGHUP reloads.
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM to the router alone: its stop() kills the replicas; SIGKILL to the rest only at the timeout.
+KillMode=mixed
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=5
+# Exit 2 is a ConfigError: restarting would fail the same way.
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "<string>", line 2, in <module>
+    from footprint.strata_log import sizing; print(sizing('/tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/tr1/strata-swift.log'))
+                                                   ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/claude-1000/-home-user-src-vendor-llama-server-router/866894ce-5215-4c9d-894c-28e953f043da/scratchpad/wt-p35/src/footprint/strata_log.py", line 137, in sizing
+    lines = f.read().decode("utf-8").splitlines()
+            ~~~~~~~~~~~~~~~^^^^^^^^^
+UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 21-22: invalid continuation byte

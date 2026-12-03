@@ -1,0 +1,14 @@
+engine = "vulkan"
+gpus = "all"
+instances = 1
+
+[args]
+# gpus = "all" = every GPU visible; llama.cpp shards across them
+model = "/models/big-model.gguf"
+c = 262144
+b = 4096
+ub = 512
+parallel = 1
+# Long window and a cache that grows on most layers, so it gets its own cap
+cram = 32768
+

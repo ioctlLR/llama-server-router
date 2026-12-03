@@ -3,6 +3,12 @@ Checks that concurrent users really do generate at the same time on one model
 
 Every user streams, so concurrency is read off token arrival times and off the
 replica's own slot occupancy, which separates a router stall from a busy replica
+
+The overlap, slot and first-token checks are the router's. The speedup check is
+model dependent: how much P batched streams beat one is the engine's, the model's
+and the card's business, and the bars in configs.toml were set on other weights.
+Take a speedup failure lightly until the previous branch, run with the same model
+and parameters, passes where this one fails; only then is it a regression.
 """
 
 import asyncio
@@ -55,7 +61,7 @@ async def _run_stage(router: RouterProcess, users: int, slots: int) -> dict[str,
     model = model_id(CFG, 0, slots)
     await load_model(base_url, model, float(CFG["Router"]["load_timeout"]))
     port = await replica_port(base_url, model)
-    reported_slots = await slot_count(port, model) if port is not None else None
+    reported_slots = await slot_count(base_url, port, model) if port is not None else None
 
     max_tokens = int(CONCURRENCY["max_tokens"])
     baseline = await stream_chat(
@@ -68,7 +74,7 @@ async def _run_stage(router: RouterProcess, users: int, slots: int) -> dict[str,
             base_url, model, variant_prompt(CFG, PROMPT, index), max_tokens, index=index
         )
 
-    async with SlotMonitor(port, model) as monitor:
+    async with SlotMonitor(base_url, port, model) as monitor:
         records = list(await asyncio.gather(*[user(i) for i in range(users)]))
 
     return {
@@ -87,6 +93,8 @@ def _check_stage(stage: dict[str, Any], users: int, slots: int, min_speedup: flo
 
     The speedup is wall clock against the same users run one at a time, because a
     long shared prompt puts prefill between the waves and dilutes a token rate.
+    It is model dependent (see the module docstring): a failure is a regression
+    only once the previous branch passes with the same model and parameters.
 
     Args:
         stage: The measurements from one stage.
@@ -160,7 +168,9 @@ def _check_stage(stage: dict[str, Any], users: int, slots: int, min_speedup: flo
 
     assert speedup >= min_speedup, (
         f"{users} users took {batch_wall:.1f}s against {serial_wall:.1f}s one at a time, "
-        f"a speedup of {speedup:.2f} where {min_speedup} was wanted, so the slots did not batch"
+        f"a speedup of {speedup:.2f} where {min_speedup} was wanted, so the slots did not batch. "
+        f"This bar is model dependent: confirm a regression by running the previous branch "
+        f"with the same model and parameters before treating it as one"
     )
 
     started = sorted(

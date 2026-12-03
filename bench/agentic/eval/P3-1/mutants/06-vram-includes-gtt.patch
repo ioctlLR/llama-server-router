@@ -1,0 +1,16 @@
+diff --git a/src/footprint/measure.py b/src/footprint/measure.py
+index 77013e1..5808695 100644
+--- a/src/footprint/measure.py
++++ b/src/footprint/measure.py
+@@ -186,9 +186,9 @@ def vram_bytes(pids: list[int], proc_root: str | Path = PROC_ROOT) -> dict:
+                 duplicates += 1
+                 continue
+             seen.add(key)
+-            vram += c_vram
++            vram += c_vram + c_gtt
+             gtt += c_gtt
+-            per_pdev[pdev] = per_pdev.get(pdev, 0) + c_vram
++            per_pdev[pdev] = per_pdev.get(pdev, 0) + c_vram + c_gtt
+     return {"vram_bytes": vram, "gtt_bytes": gtt, "per_pdev": per_pdev,
+             "duplicates_dropped": duplicates}
+ 
