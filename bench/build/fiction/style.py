@@ -1,7 +1,7 @@
-# Copied read-only from a private manuscript repo draft/style.py at fe08926a (restart-from-ch1) for bench/score.py.
-# Do not edit: re-copy with `git -C a private manuscript repo show fe08926a:draft/style.py`. Its style-allow.txt has no entries at that revision, so running without it is identical.
+# Copied read-only from the fiction items' source manuscript (draft/style.py at fe08926a) for bench/score.py.
+# Do not edit. Its style-allow.txt has no entries at that revision, so running without it is identical.
 #!/usr/bin/env python3
-"""Style gate for the the source manuscript (canon D20).
+"""Style gate for the source manuscript (canon D20).
 
 The Prologue and Ch. 1 are the approved voice. This script measures a file against them.
 It reads the file type from its name: chapter prose, a .staging.md ledger, a .handoff.md

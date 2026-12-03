@@ -2024,7 +2024,7 @@ Added 2026-10-18. Not scoped, not sequenced.
   router does all routing. Router mode's startup does work we don't want: it
   scans the HF cache (`HF_HOME`/`LLAMA_CACHE`), and an unreadable cache is
   fatal. That surfaced 2026-10-18 when the router moved to its own user and
-  `/etc/environment`'s `HF_HOME=/srv/ai/cache` was the operator's user-only. Group access
+  `/etc/environment`'s `HF_HOME=/srv/ai/cache` was the operator's alone. Group access
   to that cache was not enough; the workaround is the engine's `env` pointing
   `HF_HOME`/`LLAMA_CACHE` at directories of the router's own.
 - Plain serve mode (`-m` plus flags, one model per process) drops the

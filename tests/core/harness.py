@@ -125,7 +125,7 @@ def llama_server(cfg: dict[str, Any]) -> str:
     Returns:
         The path the generated router config will spawn.
     """
-    return os.environ.get("LLAMA_SERVER", str(cfg["Router"]["llama_server"]))
+    return os.path.expanduser(os.environ.get("LLAMA_SERVER", str(cfg["Router"]["llama_server"])))
 
 
 def write_configs(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path]:

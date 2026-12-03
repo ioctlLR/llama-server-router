@@ -15,3 +15,13 @@ __pycache__/
 
 # run.sh's log
 /router.log
+
+# local tool state
+.claude/
+.unipi/
+.esa/
+
+# fiction bench items: built from a private manuscript, kept out of the repo
+/bench/items/fiction/
+/bench/build/fiction/build.py
+/bench/build/fiction/texts/

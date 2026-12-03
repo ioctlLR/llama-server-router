@@ -9,7 +9,7 @@ PASS=${1:-A}; REPS=1; [ "$PASS" = B ] && REPS=2
 LOG=bench/results/run-all.log
 log() { echo "$(date '+%m-%d %H:%M:%S') $*" | tee -a "$LOG"; }
 stop() { [ -e bench/STOP ] && { log "STOP file seen"; exit 0; }; }
-FIC=$(ls bench/items/fiction/*.json | xargs -n1 basename | sed 's/.json//' | paste -sd,)
+FIC=$(ls bench/items/fiction/*.json 2>/dev/null | xargs -n1 basename | sed 's/.json//' | paste -sd,)
 SWE=$(ls bench/items/swe/*.json | xargs -n1 basename | sed 's/.json//' | paste -sd,)
 PLANTED=fic-continuity-01,fic-continuity-02,fic-copyeditor-01,fic-copyeditor-02,fic-chapter-reviewer-01,fic-chapter-reviewer-02,swe-reviewer-01,swe-reviewer-02,swe-reviewer-03
 items() {  # model concurrency only-list

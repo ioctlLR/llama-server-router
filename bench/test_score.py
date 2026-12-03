@@ -4,12 +4,17 @@ Run: .venv/bin/python -m pytest bench/test_score.py
 """
 import json, pathlib, sys
 
+import pytest
+
 BENCH = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH))
 import score  # noqa: E402
 
 ITEMS = score.load_items(str(BENCH / "items/*/*.json"))
 MODEL = "Secret-Model-X"
+# the fiction items come from a private manuscript and are gitignored; their tests skip without them
+FICTION = any(i.startswith("fic-") for i in ITEMS)
+needs_fiction = pytest.mark.skipif(not FICTION, reason="bench/items/fiction is private")
 
 
 def perfect(item):
@@ -53,6 +58,7 @@ def scores(res):
     return score.read_jsonl(res / "scores.jsonl")
 
 
+@needs_fiction
 def test_style_copy_matches_the_anchor_measures():
     t = score.style.clean(ITEMS["fic-copyeditor-01"]["key"]["original_text"])
     asl, fk, short = score.style.measure(t)
@@ -75,7 +81,7 @@ def test_perfect_auto_answers_score_one_and_garbage_zero(tmp_path):
     assert len(scores(tmp_path)) == n  # idempotent
 
     # garbage, an error and an empty reply, now as later answers (new ts) of the same rows
-    bad = [(i, "lol no", {}) for i in ITEMS if i not in ("swe-qa-01", "fic-copyeditor-01")] + [("swe-qa-01", "", {"error": "HTTPError"}), ("fic-copyeditor-01", "", {"finish_reason": "length"})]
+    bad = [(i, "lol no", {}) for i in ITEMS if i not in ("swe-qa-01", "fic-copyeditor-01")] + [("swe-qa-01", "", {"error": "HTTPError"})] + ([("fic-copyeditor-01", "", {"finish_reason": "length"})] if FICTION else [])
     (tmp_path / "answers" / f"{MODEL}@high.jsonl").unlink()
     write_answers(tmp_path, bad)
     score.main(["auto", "--results", str(tmp_path)])
@@ -86,10 +92,12 @@ def test_perfect_auto_answers_score_one_and_garbage_zero(tmp_path):
                                           if r["id"] not in ("fic-continuity-01", "fic-continuity-02", "fic-chapter-reviewer-01", "fic-chapter-reviewer-02"))
     assert all(r["score"] == 0 for r in new)  # unparseable findings: no hits
     reasons = {r["id"]: r["metric"].get("reason") for r in new}
-    assert reasons["fic-copyeditor-01"] == "length" and reasons["swe-qa-01"] == "error"
-    assert reasons["fic-bible-summarizer-01"] == "format" and reasons["swe-reviewer-01"] == "format"
+    assert reasons["swe-qa-01"] == "error" and reasons["swe-reviewer-01"] == "format"
+    if FICTION:
+        assert reasons["fic-copyeditor-01"] == "length" and reasons["fic-bible-summarizer-01"] == "format"
 
 
+@needs_fiction
 def test_judge_prompts_are_blind_complete_and_ingest(tmp_path):
     rev, quiz, upd = ITEMS["fic-chapter-reviewer-02"], ITEMS["fic-bible-summarizer-02"], ITEMS["fic-bible-updater-02"]
     summary = "<<<BEGIN SUMMARY>>>\nThe keeper is 58.\n<<<END SUMMARY>>>"
@@ -130,6 +138,7 @@ def test_judge_prompts_are_blind_complete_and_ingest(tmp_path):
     assert (tmp_path / "role-table.md").read_text().startswith("| role |")
 
 
+@needs_fiction
 def test_bold_markdown_parses_like_plain():
     """**VERDICT:**, **QUOTE:**, **file:line** and a bold verdict word score as the plain forms; no verdict is recorded."""
     for i in ("fic-chapter-reviewer-01", "fic-continuity-02", "swe-reviewer-01", "swe-reviewer-03"):

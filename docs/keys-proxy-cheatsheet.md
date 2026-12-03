@@ -1,12 +1,12 @@
 # Cheatsheet: API keys and the reverse proxy (P2.8-3)
 
-What changed with P2.8-3, how to set it up on this box, and the commands for
+What changed with P2.8-3, how to set it up on a single host, and the commands for
 everyday use. The reasons are in the README ("API keys") and `phased-plan.md`
 (P2.8-3). Written 2026-10-18 and deployed the same day. The router ran as
-its own user (`llama-router`) for a few hours and went back to the operator's user the
-same night: see "Who the router runs as".
+its own user (`llama-router`) for a few hours and went back to the operator's
+account the same night: see "Who the router runs as".
 
-The box: my-host, `192.0.2.10` on `eth0`; the router on `127.0.0.1:11434`.
+The example host: `my-host`, LAN address `192.0.2.10` on `eth0`; the router on `127.0.0.1:11434`.
 The commands assume a LAN name `router.lan`; substitute your own.
 
 ## What is different
@@ -56,7 +56,7 @@ The boundary sits around the agents instead:
   its sandbox children, so a local-model agent can't read or edit the
   router's config, keys file or weights, or learn which files it loads;
 - fleetd will run in its own account, with a `client` key;
-- until then, anything that runs unsandboxed as the operator's user is trusted with the
+- until then, anything that runs unsandboxed as that user is trusted with the
   router. Same-uid processes can read the router's environment and its
   replicas' (`/proc/<pid>/environ` holds the replica key), signal them, and
   edit `configs/`. That covers your shell and Claude Code sessions, never a
@@ -71,16 +71,15 @@ chmod -R go-rwx /opt/llama-server-router/configs
 chmod 600 /opt/strata/strata-swift-iq3_s.json
 ```
 
-the operator's user is in the `lxd` group. LXD isn't installed, but if it ever is, that
-membership is root-equivalent.
+Check that user's groups too: membership in `lxd` or `docker` is root-equivalent.
 
 ### Reverting the router's own user (2026-10-18)
 
 ```bash
 # 1. stop the router: Ctrl-C in its terminal tab
 # 2. hand everything back
-sudo chown -R the operator:the operator /opt/llama-server-router /opt/llama /opt/strata
-sudo chgrp the operator /srv/ai
+sudo chown -R "$USER:$USER" /opt/llama-server-router /opt/llama /opt/strata
+sudo chgrp "$USER" /srv/ai
 # 3. anything else the router's user made or was given (HF cache dirs, group grants)
 sudo find / /srv/ai -xdev \( -user llama-router -o -group llama-router \) -print 2>/dev/null
 # 4. drop the temporary benchmark key
@@ -102,7 +101,7 @@ mode 0600:
 ```bash
 cd /opt/llama-server-router
 .venv/bin/python scripts/router-key.py add proxy-ui --scope admin --file configs/api-keys.toml
-.venv/bin/python scripts/router-key.py add andrew --scope admin --file configs/api-keys.toml
+.venv/bin/python scripts/router-key.py add me --scope admin --file configs/api-keys.toml
 .venv/bin/python scripts/router-key.py add external-subagents --scope client --file configs/api-keys.toml
 .venv/bin/python scripts/router-key.py add fleetd --scope client --file configs/api-keys.toml
 .venv/bin/python scripts/router-key.py list --file configs/api-keys.toml
@@ -112,7 +111,7 @@ cd /opt/llama-server-router
   reads it; the router keeps only the hash.
 - Rotate a key with `remove` then `add`, then reload.
 - `remove` rewrites the file and drops its comments; `add` appends.
-- Keep admin keys (`andrew`, `proxy-ui`) out of anything an agent can read:
+- Keep admin keys (`me`, `proxy-ui`) out of anything an agent can read:
   out of the paths ESA's sandbox children see, and out of fleetd's account.
   A client key in an agent's config is acceptable: that's what the scope is
   for.
@@ -126,7 +125,7 @@ cd /opt/llama-server-router
 | fleetd (`~/src/cc-orchestrator-mod`) | a client key on its `/status` and `/router` reads | **to check** |
 | Prometheus | `authorization: {credentials: <key>}` in the scrape job, if one exists | only if used |
 | Ollama-style apps | the key in their API-key field. One that can't send a key can't use the router once auth is on | check `router.log` for 401s |
-| your shell | `export ROUTER_API_KEY=<andrew key>` in a file only you read | — |
+| your shell | `export ROUTER_API_KEY=<your admin key>` in a file only you read | — |
 
 Browser-based clients (extensions, Electron renderers) that call the router
 directly may now be refused as cross-site (403 `cross_site_request`). After
@@ -152,7 +151,7 @@ router.lan {
 	bind 192.0.2.10
 	tls internal
 	basic_auth {
-		andrew <the hash from caddy hash-password>
+		me <the hash from caddy hash-password>
 	}
 	reverse_proxy 127.0.0.1:11434 {
 		header_up Authorization "Bearer {env.ROUTER_UI_KEY}"
@@ -261,8 +260,8 @@ curl -s -H "$H" 'http://127.0.0.1:11434/router/history?limit=5' | jq '.[] | {mod
 ## Deploying
 
 ```bash
-git -C ~/src/vendor/llama-server-router log --oneline "$(git -C /opt/llama-server-router rev-parse HEAD)"..amd-monitoring-param-tags
-git -C /opt/llama-server-router pull --ff-only ~/src/vendor/llama-server-router amd-monitoring-param-tags
+git -C ~/src/vendor/llama-server-router log --oneline "$(git -C /opt/llama-server-router rev-parse HEAD)"..main
+git -C /opt/llama-server-router pull --ff-only ~/src/vendor/llama-server-router main
 /opt/llama-server-router/.venv/bin/pip install -r /opt/llama-server-router/requirements.txt   # if it changed
 ```
 

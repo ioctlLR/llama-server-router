@@ -5,6 +5,8 @@
 
 ## Read this first
 
+- **The fiction items are not in this repo.** They were built from a private manuscript, so the fiction-role scores below can't be reproduced from here; the software items and the agentic cards can.
+
 - **27B is the best all-round local model.** Counting either quant, it has the highest score, or ties for it, in 12 of the 14 single-shot roles (Gemma leads the summarizer, Flash-Next-Q4 the reviser), and every one of its 15 agentic runs (12 Q5, 3 IQ4) passed the card's tests. Flash-Next-Q4 (Strata) matches it as implementer and fixer and is a little better at writing tests, drafting and revising, but it holds about 40 GB of the box's 60 GB of RAM.
 - **27B at IQ4_XS keeps the lead and is the better deployment:** quality within noise of Q5_K_M (better on reviewer 0.88, chapter reviewer 0.77, drafter 0.60; slightly lower on the bible updater and writer), 20% faster (52.6 tok/s alone), and 3 slots of 128Ki instead of 72k. Its one weakness: it ignores word limits (3 of 4 summaries over the limit, scored 0; the one under it scored 0.89, the best summary of the bench). On P3-3 it passed implement in 11 min (53/66 on the reference tests, the best of any model), wrote 30 tests with a 100% kill rate, and fixed the planted bugs in 3 min with no other changes.
 - **Local is good enough for:** implementer, fixer, test-writer, triage, the QA defect list, copyeditor, continuity checker, chapter reviewer, reviser, review writer and bible summarizer.
